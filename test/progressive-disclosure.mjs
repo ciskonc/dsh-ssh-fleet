@@ -287,7 +287,7 @@ test("loading the fleet-ops skill unlocks both families", async () => {
   ctx.emit("tools/result", { agent, name: "skill", arguments: { name: "fleet-ops" } }, { isError: false });
   await settle();
   assert.equal(agent.restrictions.every((entry) => entry.lifted === true), true);
-  assert.deepEqual(table.rows.get(normalizeDisclosureSessionId(agent.id))?.released.sort(), ["db", "remote-ops"]);
+  assert.deepEqual(table.rows.get(normalizeDisclosureSessionId(agent.id))?.released.sort(), ["db", "ftp", "remote-ops"]);
   controller.dispose();
 });
 

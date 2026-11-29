@@ -71,6 +71,8 @@ import {
 import { registerSshSessionTools } from "./tools/ssh-session.js";
 import { registerSftpTools } from "./tools/sftp.js";
 import { registerScpTools } from "./tools/scp.js";
+import { registerFtpTools } from "./tools/ftp.js";
+import { createFtpHub } from "./ftp.js";
 import { registerTunnelTools } from "./tools/tunnel.js";
 import { registerBatchTools } from "./tools/batch.js";
 import { registerDbTools } from "./tools/db.js";
@@ -702,6 +704,8 @@ export default class SshOpsService extends TypertRemoteService {
     } catch (error) {
       this.log?.(`progressive disclosure unavailable: ${error instanceof Error ? error.message : String(error)}`);
     }
+    this.ftpHub = createFtpHub();
+    this.ctx.effect(() => () => this.ftpHub?.disposeAll(), "ssh-fleet: ftp hub dispose");
     // The model must know which of its tools reach which filesystem. Announced
     // only for a bound workspace, so an ordinary local workspace keeps the
     // system prompt it always had (issue #38).
@@ -6264,6 +6268,7 @@ export default class SshOpsService extends TypertRemoteService {
     registerSshSessionTools(ctx, this);
     registerSftpTools(ctx, this);
     registerScpTools(ctx, this);
+    registerFtpTools(ctx, this.ftpHub ?? (this.ftpHub = createFtpHub()));
     const groups = this.configuredToolGroups();
     if (groups.tunnelTools) registerTunnelTools(ctx, this);
     registerBatchTools(ctx, this);

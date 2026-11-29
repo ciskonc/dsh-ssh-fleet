@@ -8,7 +8,9 @@
 - 凭据环境变量名保持不变（`DSH_SSH_OPS_<ID>_PASSWORD` / `DSH_SSH_OPS_SHARED_*` / `DSH_SSH_OPS_<ID>_JUMP_<N>_*` / `DSH_DB_OPS_*`）：它们是已保存资源里的稳定凭据标识，改名会让既有凭据静默失效。
 - 浏览器本地数据（终端字号、快捷命令、SFTP 收藏、数据库查询历史）优先读新键，旧键仅作回退读取，不会写回；下载断点续传（IndexedDB）不迁移。
 - 收录 fork 期间的多 Agent 连接归属改造：每个 Agent 会话拥有独立的默认连接与读取游标；面板按连接归属显示「由 Agent 建立」徽标，Agent 新建的连接以背景标签出现、不抢占当前观看；普通主机上多个 Agent 连同一台服务器各建独立连接；操作者点击标签即可观看 Agent 终端。
-- 工具族渐进式披露（默认开启）：核心 SSH 五件套（`ssh_exec` / `ssh_connect` / `ssh_connect_profile` / `ssh_read` / `ssh_list`）常驻，其余工具按「远程运维」「数据库」两个族按需放行。首条消息命中关键词自动放行对应族；加载 `fleet-ops` 技能或聊天中点名（如「放行 db 工具族」）即时生效；SSH 面板底部的工具条提供总开关、自动放行开关与按会话的放行/重新隐藏。放行状态按会话持久化（存储域 `ssh_fleet_disclosure`），主开关关闭时全量回退到旧的常驻行为。
+- 工具族渐进式披露（默认开启）：核心 SSH 五件套（`ssh_exec` / `ssh_connect` / `ssh_connect_profile` / `ssh_read` / `ssh_list`）常驻，其余工具按「远程运维」「数据库」「FTP 文件传输」三个族按需放行。首条消息命中关键词自动放行对应族；加载 `fleet-ops` 技能或聊天中点名（如「放行 db 工具族」）即时生效；SSH 面板底部的工具条提供总开关、自动放行开关与按会话的放行/重新隐藏。放行状态按会话持久化（存储域 `ssh_fleet_disclosure`），主开关关闭时全量回退到旧的常驻行为。
+- 新增 `scp_upload` / `scp_download` Agent 工具：走 fleet 连接体系的同一归属路由（显式 connection_id、调用者默认连接或被 pin 的连接；借用他人连接按归属规则拒绝），面向没有 SFTP 子系统的主机走 legacy SCP 单文件传输，已并入「远程运维」族。
+- 新增 FTP 协议族：`ftp_connect` / `ftp_list` / `ftp_upload` / `ftp_download` / `ftp_delete` / `ftp_mkdir` / `ftp_disconnect`（依赖 `basic-ftp`，支持显式/隐式 FTPS）。FTP 连接沿用数据库连接的中枢模型——`ftp_connect` 返回连接 id，其余工具引用之；作为独立的「FTP 文件传输」族参与渐进式披露。
 
 ## 0.4.14 - 2026-11-28
 

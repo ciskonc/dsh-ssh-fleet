@@ -107,6 +107,23 @@ export const DISCLOSURE_PACKS = Object.freeze([
       "数据库", "mysql", "postgres", "postgresql", "sqlite", "redis", "mongodb", // i18n-ignore
       "mongo", "clickhouse", "sql", "表结构", "慢查询", "建表", "database" // i18n-ignore
     ])
+  },
+  {
+    id: "ftp",
+    zhLabel: "FTP 文件传输", // i18n-ignore
+    enLabel: "FTP file transfer",
+    tools: Object.freeze([
+      "ftp_connect",
+      "ftp_list",
+      "ftp_upload",
+      "ftp_download",
+      "ftp_delete",
+      "ftp_mkdir",
+      "ftp_disconnect"
+    ]),
+    keywords: Object.freeze([
+      "ftp", "ftps", "文件服务器", "匿名ftp" // i18n-ignore
+    ])
   }
 ]);
 
@@ -225,23 +242,27 @@ const SKILL_NAME = "fleet-ops";
 const SKILL_CONTENT = [
   "# fleet-ops — Fleet 高级工具族解锁", // i18n-ignore
   "",
-  "加载本技能会解锁 dsh-ssh-fleet 的两个按需工具族（本会话立即生效）：", // i18n-ignore
+  "加载本技能会解锁 dsh-ssh-fleet 的三个按需工具族（本会话立即生效）：", // i18n-ignore
   "",
   "- **远程运维**：ssh_write / ssh_disconnect / ssh_batch / ssh_shell_integration /", // i18n-ignore
   "  ssh_terminal_sessions / ssh_terminal_context / ssh_session_log_* /",
   "  sftp_list / sftp_read / sftp_write / sftp_mkdir / sftp_delete / sftp_rename /",
-  "  sftp_upload_file / sftp_upload_dir / sftp_download_dir / tunnel_*",
+  "  sftp_upload_file / sftp_upload_dir / sftp_download_dir / scp_upload /",
+  "  scp_download / tunnel_*",
   "- **数据库**：db_connect / db_list_connections / db_query / db_execute /", // i18n-ignore
   "  db_list_tables / db_describe_table / db_preview / db_explain / db_export /",
   "  db_tx_* / db_run / db_disconnect",
+  "- **FTP 文件传输**：ftp_connect / ftp_list / ftp_upload / ftp_download /", // i18n-ignore
+  "  ftp_delete / ftp_mkdir / ftp_disconnect（独立 FTP/FTPS 服务器用，非 SSH）", // i18n-ignore
   "",
   "核心 SSH 五件套（ssh_exec / ssh_connect / ssh_connect_profile / ssh_read /", // i18n-ignore
   "ssh_list）不受本技能影响，始终可用。", // i18n-ignore
   "",
   "## 何时加载", // i18n-ignore
   "",
-  "任务需要执行远端命令之外的写操作、文件传输、隧道、终端观察、审计日志或", // i18n-ignore
-  "数据库访问时加载本技能；纯只读探测用核心五件套即可，不必加载。" // i18n-ignore
+  "任务需要执行远端命令之外的写操作、文件传输（SFTP/SCP/FTP）、隧道、终端", // i18n-ignore
+  "观察、审计日志或数据库访问时加载本技能；纯只读探测用核心五件套即可，", // i18n-ignore
+  "不必加载。" // i18n-ignore
 ].join("\n");
 
 /**

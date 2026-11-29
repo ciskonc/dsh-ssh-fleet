@@ -56,8 +56,10 @@ export function DisclosureStrip({ api, chatSessionId }) {
 
   const load = React.useCallback(async () => {
     try {
+      // api.call() unwraps both envelopes (gateway + service) and resolves to
+      // the payload itself — no { ok, value } wrapper survives here.
       const next = await api.disclosureGet(chatSessionId ?? undefined);
-      if (next?.ok) setState(next.value ?? next);
+      if (next && typeof next === "object" && Array.isArray(next.packs)) setState(next);
     } catch {
       /* controller off (older host build) — keep the strip quiet */
     }
@@ -69,7 +71,7 @@ export function DisclosureStrip({ api, chatSessionId }) {
     setBusy(true);
     try {
       const next = await api.disclosureSet({ ...(chatSessionId ? { sessionId: chatSessionId } : {}), ...patch });
-      if (next?.ok) setState(next.value ?? next);
+      if (next && typeof next === "object" && Array.isArray(next.packs)) setState(next);
     } catch {
       /* keep previous state on failure */
     } finally {

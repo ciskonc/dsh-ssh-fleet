@@ -37,12 +37,12 @@ const bodyStyles = {
   }
 };
 
-export function SshSidebarBody({ api, credentials, useTabInfo }) {
+export function SshSidebarBody({ api, credentials, useTabInfo, sessionId }) {
   // The seat always injects useTabInfo; the branch keeps the body renderable in
   // a host that registers the tab type without it.
   return useTabInfo === undefined
     ? <div style={bodyStyles.root} data-dsh-ssh-fleet-sidebar-body="true"><SshPanel api={api} credentials={credentials} /></div>
-    : <SidebarPaneBody api={api} credentials={credentials} useTabInfo={useTabInfo} />;
+    : <SidebarPaneBody api={api} credentials={credentials} useTabInfo={useTabInfo} sessionId={sessionId} />;
 }
 
 /** The chat session id the seat attaches to the tab record, if any. */
@@ -55,9 +55,11 @@ const chatSessionIdOf = (tabInfo) => String(tabInfo?.tab?.sessionId ?? tabInfo?.
  * signal reports the record disappearing, which is a different event from a
  * remount and is what releases the pane's connection references.
  */
-function SidebarPaneBody({ api, credentials, useTabInfo }) {
+function SidebarPaneBody({ api, credentials, useTabInfo, sessionId }) {
   const tabInfo = useTabInfo();
-  const chatSessionId = chatSessionIdOf(tabInfo);
+  // props.sessionId is injected by the seat rendering system (official
+  // FilesBody contract); the tab record is the fallback when a host omits it.
+  const chatSessionId = String(sessionId ?? "") || chatSessionIdOf(tabInfo);
   return (
     <div style={bodyStyles.root} data-dsh-ssh-fleet-sidebar-body="true">
       {/* The workspace declares height:100%, so it gets a flex-sized wrapper

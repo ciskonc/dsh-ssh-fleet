@@ -363,10 +363,18 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   assert.equal(result.ok, true);
   assert.equal(service.agentScope().ownerOf(result.value.connectionId), "A");
   assert.equal(service.agentScope().defaultConnectionOf("A"), result.value.connectionId);
+  // Visibility is the safeguard: the browser only shows a server an agent
+  // connected once its poll sees a reveal token (the host viewing pointer no
+  // longer moves for agents), and the one-shot cold-start adoption is spent as
+  // soon as the operator has opened one server of their own.
+  assert.equal(typeof service.connections.get(result.value.connectionId).agentRevealId, "string", "an agent's ssh_connect must be revealed to the panel");
+  assert.notEqual(service.activeConnectionId, result.value.connectionId, "an agent's connect must not move the viewing pointer");
   // The panel connects without an owner.
   const panel = await service.connect({ host: "10.0.0.9", username: "root", auth: { kind: "password", password: "x" } });
   assert.equal(panel.ok, true);
   assert.equal(service.agentScope().ownerOf(panel.value.connectionId), null);
+  assert.equal(service.connections.get(panel.value.connectionId).agentRevealId, undefined, "the panel's own connect places the server itself and needs no reveal token");
+  assert.equal(service.activeConnectionId, panel.value.connectionId, "the panel's own connect remains the viewing pointer");
 }
 
 // ── disconnect clears the ownership entry; the panel profileConnect still reuses ──

@@ -1357,7 +1357,16 @@ export default class SshOpsService extends TypertRemoteService {
     if (!isAgentKey(agentKey)) this.activeConnectionId = id;
     // The calling agent owns the connection and it becomes that agent's
     // default — never anyone else's.
-    if (isAgentKey(agentKey)) this.agentScope().setDefaultConnection(agentKey, id);
+    if (isAgentKey(agentKey)) {
+      this.agentScope().setDefaultConnection(agentKey, id);
+      // Visibility is the safeguard (same contract as agentConnectProfile): an
+      // agent's `ssh_connect` must show up in the panel as a server that agent
+      // owns, not live on as an invisible transport. Without the viewing
+      // pointer moving (above), this token is the only thing the browser's
+      // poll acts on — and the one-shot cold-start adoption is already spent
+      // once the operator has opened and closed a single server.
+      record.agentRevealId = randomUUID();
+    }
     return {
       ok: true,
       value

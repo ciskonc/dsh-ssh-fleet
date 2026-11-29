@@ -112,6 +112,25 @@ export function openInView(viewId, connectionId) {
   });
 }
 
+/**
+ * Show `connectionId` in this view as a background tab. The operator's
+ * selection is kept: a connection an agent opened in the background appears
+ * beside the terminal the operator is watching, not in front of it (decision
+ * 8). Only a view that shows nothing else selects the new tab, since there is
+ * nothing to take the selection away from. Revealing a connection the view
+ * already shows is a no-op — a re-announcement after a page reload must not
+ * pull the selection either.
+ */
+export function revealInView(viewId, connectionId) {
+  const view = viewSession(viewId);
+  if (view.connectionIds.includes(connectionId)) return;
+  addReference(viewId, connectionId);
+  setView(viewId, {
+    connectionIds: [...view.connectionIds, connectionId],
+    activeConnectionId: view.activeConnectionId ?? connectionId
+  });
+}
+
 /** Select an already-visible connection without changing the visible set. */
 export function selectInView(viewId, connectionId) {
   const view = viewSession(viewId);
@@ -201,9 +220,15 @@ export function resetPaneSessions() {
 const pendingOpens = [];
 let pendingRevision = 0;
 
-/** Queue one connection for whichever pane renders next. */
-export function requestPaneOpen(connectionId) {
-  pendingOpens.push(connectionId);
+/**
+ * Queue one connection for whichever pane renders next. `select: false` asks
+ * for a background tab (see `revealInView`): what an agent connected uses, so
+ * the operator's own selection survives. The default selects the tab, which is
+ * what the operator's own connect from a surface without a pane expects.
+ * @param {{ select?: boolean }} [options]
+ */
+export function requestPaneOpen(connectionId, { select = true } = {}) {
+  pendingOpens.push({ connectionId, select });
   pendingRevision += 1;
   emit();
 }
@@ -217,7 +242,11 @@ export function paneOpenRequestsRevision() {
   return pendingRevision;
 }
 
-/** Take every queued connection; the first pane to call this owns them. */
+/**
+ * Take every queued request (`{ connectionId, select }`); the first pane to
+ * call this owns them.
+ * @returns {Array<{ connectionId: string, select: boolean }>}
+ */
 export function claimPendingOpens() {
   return pendingOpens.splice(0, pendingOpens.length);
 }

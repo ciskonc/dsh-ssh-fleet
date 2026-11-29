@@ -373,6 +373,7 @@ export const en = {
   "会话日志": "Session logs",
   "会话日志不存在：${request.sessionId}": "Session log does not exist: ${request.sessionId}",
   "会话已关闭": "Session closed",
+  "尚未打开终端": "No terminal opened yet",
   "活动连接 ${t.connections}": "Active connections ${t.connections}",
   "计划任务：当前用户": "Scheduled tasks: current user",
   "计划任务：systemd 定时器": "Scheduled tasks: systemd timers",

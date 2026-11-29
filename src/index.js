@@ -1057,6 +1057,9 @@ export default class SshOpsService extends TypertRemoteService {
         connected: !c.dead && !c.closing,
         sessions: [...c.sessions]
       };
+      // Lets the panel word an empty terminal area as "never opened" rather
+      // than "closed" (an agent's ssh_connect opens no terminal by design).
+      if (c.terminalOpened === true) connection.terminalOpened = true;
       // Strict Typert results must be JSON-safe: optional fields must be
       // absent, rather than present with an `undefined` value.
       if (c.name !== undefined) connection.name = c.name;
@@ -1268,6 +1271,10 @@ export default class SshOpsService extends TypertRemoteService {
       name: request.name,
       profileId,
       sessions: new Set(),
+      // Whether any terminal was ever opened on this connection. The panel
+      // tells "a terminal was opened and has since closed" from "no terminal
+      // was ever opened" (an agent's ssh_connect opens none by design).
+      terminalOpened: false,
       sftp: null,
       tunnels: new Map(),
       // Transport health / self-healing state: keep the auth config around so
@@ -2811,6 +2818,7 @@ export default class SshOpsService extends TypertRemoteService {
         else conn.client.shell({ term: "xterm-256color", cols, rows }, opened);
       });
       session.stream = stream;
+      conn.terminalOpened = true;
       stream.on("data", (chunk) => {
         this.appendSessionOutput(session, chunk.toString("utf8"));
       });

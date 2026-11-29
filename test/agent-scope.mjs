@@ -403,10 +403,15 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   service.connections.get("c1").client = {
     shell: (_options, callback) => { opened.push("shell"); callback(null, { on() {}, end() {} }); }
   };
+  // The panel words an empty terminal area by this flag: "no terminal opened
+  // yet" before the first terminal, "session closed" only once one existed
+  // (an agent's ssh_connect opens none by design, and must not read as broken).
+  assert.equal("terminalOpened" in (await service.list()).value.connections[0], false, "a connection without any terminal so far carries no flag");
   const result = await service.openSession({ connectionId: "c1", openedBy: "agent", agentKey: "A" });
   assert.equal(result.ok, true);
   assert.equal(service.sessions.get(result.value.sessionId).openedByAgent, "A");
   assert.equal(service.activeConnectionId, null, "an AGENT-opened terminal leaves the panel's viewing pointer alone (decision 8)");
+  assert.equal((await service.list()).value.connections[0].terminalOpened, true, "once a terminal was opened the list says so — it stays true after the terminal closes");
   const panelSession = await service.openSession({ connectionId: "c1" });
   assert.equal(service.sessions.get(panelSession.value.sessionId).openedByAgent, null);
   assert.equal(service.activeConnectionId, "c1", "the OPERATOR's own terminal is what the panel watches");

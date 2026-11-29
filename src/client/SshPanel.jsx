@@ -43,6 +43,7 @@ import {
   paneOpenRequestsRevision,
   reconcileViews,
   resolvePaneActiveConnection,
+  revealInView,
   selectInView,
   subscribePaneSessions,
   visiblePaneConnections,
@@ -1147,14 +1148,20 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
     adoptIntoView(viewId, ui.connections);
   }, [ui.connections, viewId]);
 
-  // A surface that owns no pane (the resources page) queues what it connected.
-  // The first pane to render claims it, so an operator-initiated connect lands
-  // in exactly one pane — not none, and not mirrored into every pane. This
+  // A surface that owns no pane (the resources page, or the poll announcing an
+  // agent's connection) queues what it connected. The first pane to render
+  // claims it, so an operator-initiated connect lands in exactly one pane —
+  // not none, and not mirrored into every pane. An operator's own request
+  // selects the tab; an agent's arrives as a background tab so the terminal
+  // the operator is watching keeps the selection (decision 8). This
   // subscribes to the queue's revision rather than the view snapshot, which is
   // identity-stable and would not re-render for a queue-only change.
   const paneOpenRequests = useSyncExternalStore(subscribePaneSessions, paneOpenRequestsRevision);
   useEffect(() => {
-    for (const connectionId of claimPendingOpens()) openInView(viewId, connectionId);
+    for (const request of claimPendingOpens()) {
+      if (request.select) openInView(viewId, request.connectionId);
+      else revealInView(viewId, request.connectionId);
+    }
   }, [paneOpenRequests, viewId]);
 
   // The host aborts this signal when the tab record disappears (or the plugin
@@ -1436,7 +1443,9 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
                       <XtermView api={api} sessionId={sessionId} connectionId={conn.connectionId} />
                     ) : (
                       <div style={panelStyles.emptyState}>
-                        {t("会话已关闭")}
+                        {/* A connection an agent made with ssh_connect carries no
+                            terminal by design; "closed" would read as a failure. */}
+                        {conn.terminalOpened ? t("会话已关闭") : t("尚未打开终端")}
                         {isActive && (
                           <button onClick={openSession} disabled={ui.busy} style={{ ...panelStyles.btnTiny, marginTop: 8 }}>
                             {ui.busy ? t("忙…") : t("打开终端")}

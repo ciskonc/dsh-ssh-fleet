@@ -16,6 +16,7 @@ import {
   requestPaneOpen,
   resetPaneSessions,
   resolvePaneActiveConnection,
+  revealInView,
   selectInView,
   subscribePaneSessions,
   visiblePaneConnections,
@@ -143,14 +144,14 @@ const idleSnapshot = viewSession("tab-left");
 requestPaneOpen("x");
 assert.notEqual(paneOpenRequestsRevision(), revisionBefore, "queuing advances the revision panes subscribe to");
 assert.equal(viewSession("tab-left"), idleSnapshot, "queuing alone does not touch a view snapshot");
-assert.deepEqual(claimPendingOpens(), ["x"], "the first pane to render claims the connection");
+assert.deepEqual(claimPendingOpens(), [{ connectionId: "x", select: true }], "the first pane to render claims the connection, and an operator's own request selects it");
 assert.deepEqual(claimPendingOpens(), [], "the queue is drained, so a second pane gets nothing");
 
 // Two queued connects both land, and the queue is per-request, not per-pane.
 requestPaneOpen("x");
-requestPaneOpen("y");
-assert.deepEqual(claimPendingOpens(), ["x", "y"]);
-assert.deepEqual(claimPendingOpens(), []);
+requestPaneOpen("y", { select: false });
+assert.deepEqual(claimPendingOpens(), [{ connectionId: "x", select: true }, { connectionId: "y", select: false }]);
+assert.deepEqual(claimPendingOpens(), [], "the queue is drained");
 
 // Teardown must not leave a stale request that the next pane would adopt.
 requestPaneOpen("z");
@@ -159,6 +160,29 @@ assert.deepEqual(claimPendingOpens(), []);
 assert.deepEqual(viewSession("tab-left").connectionIds, []);
 
 console.log("pane selection: split-pane visibility survives remount, new panes start empty, last close disconnects, queued connects land in one pane: passed");
+
+// ── an agent's connection is a background tab (decision 8) ───────────────────
+// What an agent connected must show up beside the operator's tabs, but the
+// operator's selection stays where it is: a background connect must not yank
+// the terminal the operator is watching. Only an empty pane selects the tab,
+// because there is nothing to take the selection away from.
+resetPaneSessions();
+openInView("tab-left", "a");
+revealInView("tab-left", "b");
+assert.deepEqual(viewSession("tab-left").connectionIds, ["a", "b"], "the agent's connection appears as a tab beside the operator's");
+assert.equal(viewSession("tab-left").activeConnectionId, "a", "the operator's selection is untouched");
+revealInView("tab-left", "b");
+assert.equal(viewSession("tab-left").activeConnectionId, "a", "re-announcing a connection the pane already shows changes nothing");
+revealInView("tab-right", "c");
+assert.equal(viewSession("tab-right").activeConnectionId, "c", "a pane that showed nothing selects the revealed tab — there was no selection to keep");
+revealInView("tab-left", "c");
+assert.equal(viewSession("tab-left").activeConnectionId, "a", "a tab may be revealed into a second pane without selecting it there either");
+closeInView("tab-left", "a");
+assert.equal(viewSession("tab-left").activeConnectionId, "b", "closing the watched tab still falls through to a neighbour");
+assert.equal(closeInView("tab-left", "c"), false, "a connection revealed into two panes is not orphaned by closing it in the first");
+assert.equal(closeInView("tab-right", "c"), true, "the second pane's close is the last one, so the host may disconnect it");
+resetPaneSessions();
+assert.deepEqual(viewSession("tab-left").connectionIds, []);
 
 // ── agent-connected servers announce themselves (issue #25) ──────────────────
 // ssh_connect_profile opens transport + session host-side; the browser learns
@@ -174,14 +198,14 @@ console.log("pane selection: split-pane visibility survives remount, new panes s
     { connectionId: "agent-2", agentSession: true }
   ];
   assert.equal(sshUiAnnounceAgentConnections(listed), true, "fresh agent connections announce");
-  assert.deepEqual(claimPendingOpens(), ["agent-1", "agent-2"], "only agent-opened connections are queued, humans never");
+  assert.deepEqual(claimPendingOpens(), [{ connectionId: "agent-1", select: false }, { connectionId: "agent-2", select: false }], "only agent-opened connections are queued, humans never — and as background tabs");
   assert.equal(sshUiAnnounceAgentConnections(listed), false, "re-announcing the same connections is a no-op");
   assert.deepEqual(claimPendingOpens(), [], "the dedupe did not re-queue anything");
   assert.equal(sshUiAnnounceAgentConnections([{ connectionId: "agent-1", agentSession: true }]), false, "per-connection memory survives later polls");
   assert.equal(sshUiAnnounceAgentConnections([{ connectionId: "agent-1", agentRevealId: "request-1" }]), true, "a saved-resource request reopens an existing human session");
-  assert.deepEqual(claimPendingOpens(), ["agent-1"]);
+  assert.deepEqual(claimPendingOpens(), [{ connectionId: "agent-1", select: false }]);
   assert.equal(sshUiAnnounceAgentConnections([{ connectionId: "agent-1", agentRevealId: "request-1" }]), false, "the same request is not replayed each poll");
   assert.equal(sshUiAnnounceAgentConnections([{ connectionId: "agent-1", agentRevealId: "request-2" }]), true, "a later request can reopen a closed pane");
-  assert.deepEqual(claimPendingOpens(), ["agent-1"]);
+  assert.deepEqual(claimPendingOpens(), [{ connectionId: "agent-1", select: false }]);
   resetPaneSessions();
 }

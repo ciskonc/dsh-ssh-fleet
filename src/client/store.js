@@ -75,8 +75,11 @@ export function sshUiSetConnections(connections) {
  * metadata carries `agentRevealId` (a saved-resource request) or `agentSession`
  * (a live agent-opened session) are queued for
  * the pane (a new server tab beside the current ones) and the SSH surface is
- * revealed. Idempotent per request id for the page lifetime; after a page
- * reload a re-announcement dedupes into a plain selection pane-side.
+ * revealed. The tab is a background one: it never takes the selection away
+ * from the terminal the operator is watching (decision 8) — only a pane that
+ * shows nothing else selects it. Idempotent per request id for the page
+ * lifetime; after a page reload a re-announcement is a no-op for every pane
+ * that already shows the connection.
  */
 const announcedAgentConnections = new Set();
 
@@ -91,7 +94,7 @@ export function sshUiAnnounceAgentConnections(connections) {
     fresh.push(connection.connectionId);
   }
   if (fresh.length === 0) return false;
-  for (const connectionId of fresh) requestPaneOpen(connectionId);
+  for (const connectionId of fresh) requestPaneOpen(connectionId, { select: false });
   sshUiRequestSurface();
   return true;
 }

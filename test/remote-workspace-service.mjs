@@ -61,9 +61,15 @@ function makeService({ agentAutoConnect = true, connections = [] } = {}) {
   return service;
 }
 
-/** A tool-exec stand-in with the real DSH Session header shape. */
-function exec(directory) {
-  return { agent: { session: { header: { cwd: directory } } } };
+/**
+ * A tool-exec stand-in with the real DSH Session header shape. `agentKey` is
+ * the calling agent's session id (multi-agent scoping); omit it for the panel
+ * context, which keeps the historical reuse behavior.
+ */
+function exec(directory, agentKey = "agent-main") {
+  return agentKey === null
+    ? { agent: { session: { header: { cwd: directory } } } }
+    : { agent: { id: agentKey, session: { header: { cwd: directory } } } };
 }
 
 /** Wire `workingDirectory` to the session's own committed directory. */
@@ -128,7 +134,9 @@ function withDirectory(service, fallback) {
 
 // ── path/connection resolution for one tool call ───────────────────────────
 {
+  // c1 is the CALLER'S OWN default connection to the bound server.
   const service = withDirectory(makeService({ connections: [["c1", connection("c1", PROFILE_ID)]] }), "/Users/me/work/app");
+  service.agentScope().setDefaultConnection("agent-main", "c1");
   await service.remoteWorkspaceSave({ workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/app" });
 
   const unbound = await makeService().resolveRemoteToolPath({ path: "/etc/hosts" }, exec("/tmp/other"));
@@ -145,6 +153,7 @@ function withDirectory(service, fallback) {
 
   const fallback = makeService({ connections: [["c1", connection("c1", PROFILE_ID)]] });
   await fallback.remoteWorkspaceSave({ workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/app" });
+  fallback.agentScope().setDefaultConnection("agent-main", "c1");
   assert.equal(
     (await fallback.resolveRemoteToolPath({ path: "README.md" }, exec("/Users/me/work/app"))).path,
     "/srv/app/README.md",
@@ -162,6 +171,7 @@ function withDirectory(service, fallback) {
     service.resolveRemoteToolPath({ path: "/etc/passwd" }, exec("/Users/me/work/app")),
     (error) => error.code === REMOTE_WORKSPACE_OUTSIDE
   );
+  // An explicit id that does not exist is a no-connection, not a binding error.
   await assert.rejects(
     service.resolveRemoteToolPath({ path: "a.txt", connectionId: "other" }, exec("/Users/me/work/app")),
     (error) => error.code === REMOTE_WORKSPACE_OFFLINE
@@ -186,38 +196,68 @@ function withDirectory(service, fallback) {
     (error) => error.code === REMOTE_WORKSPACE_OFFLINE
   );
   assert.equal(connectCalls, 0);
-  assert.equal(service.activeConnectionId, null);
+  assert.equal(service.activeConnectionId, null, "a refused target never moves the panel's viewing pointer");
 }
 
+// An explicit live connection to the bound resource is honored when it is the
+// caller's own; another agent's connection to the same server is a borrow.
 {
   const service = withDirectory(makeService({ connections: [
     ["c1", connection("c1", PROFILE_ID)],
     ["c2", connection("c2", PROFILE_ID)]
   ] }), "/Users/me/work/app");
+  service.agentScope().setOwner("c1", "agent-main");
+  service.agentScope().setOwner("c2", "agent-other");
   await service.remoteWorkspaceSave({ workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/app" });
-  const resolved = await service.resolveRemoteToolPath({ path: "a.txt", connectionId: "c2" }, exec("/Users/me/work/app"));
-  assert.equal(resolved.connectionId, "c2", "an explicit live connection to the bound resource is honored");
+  const resolved = await service.resolveRemoteToolPath({ path: "a.txt", connectionId: "c1" }, exec("/Users/me/work/app"));
+  assert.equal(resolved.connectionId, "c1", "an explicit live connection of the caller's to the bound resource is honored");
+  await assert.rejects(
+    service.resolveRemoteToolPath({ path: "a.txt", connectionId: "c2" }, exec("/Users/me/work/app")),
+    (error) => error.code === "borrow-required",
+    "another agent's connection to the same server needs borrowing (step one: refused)"
+  );
+  // The panel context may still address either one.
+  assert.equal((await service.resolveRemoteToolPath({ path: "a.txt", connectionId: "c2" }, exec("/Users/me/work/app", null))).connectionId, "c2");
 }
 
-// ── offline binding: reuse, auto-connect gate, operator switch ──────────────
+// ── offline binding: own default, auto-connect gate, operator switch ────────
 {
+  // The caller's OWN live connection is used even with auto-connect off.
   const live = withDirectory(makeService({ connections: [["c1", connection("c1", PROFILE_ID)]] }), "/Users/me/work/app");
+  live.agentScope().setDefaultConnection("agent-main", "c1");
   await live.remoteWorkspaceSave({ workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/app", autoConnect: false });
-  assert.equal((await live.resolveRemoteToolPath({ path: "a" }, exec("/Users/me/work/app"))).connectionId, "c1", "a live connection is reused even with auto-connect off");
+  assert.equal((await live.resolveRemoteToolPath({ path: "a" }, exec("/Users/me/work/app"))).connectionId, "c1", "the caller's own live connection is used even with auto-connect off");
+
+  // Another agent's live connection is NOT reused: the caller is told the
+  // workspace is offline instead of silently riding someone else's transport.
+  const foreign = withDirectory(makeService({ connections: [["c1", connection("c1", PROFILE_ID)]] }), "/Users/me/work/app");
+  foreign.agentScope().setOwner("c1", "agent-other");
+  await foreign.remoteWorkspaceSave({ workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/app", autoConnect: false });
+  let foreignConnects = 0;
+  foreign.profileConnect = async () => { foreignConnects += 1; throw new Error("must not connect"); };
+  await assert.rejects(
+    foreign.resolveRemoteToolPath({ path: "a" }, exec("/Users/me/work/app")),
+    (error) => error.code === REMOTE_WORKSPACE_OFFLINE && /connect .*web-prod/.test(error.message),
+    "a sub-agent without its own connection is guided to open one, never to reuse another agent's"
+  );
+  assert.equal(foreignConnects, 0);
+  // The panel context still reuses the live connection.
+  assert.equal((await foreign.resolveRemoteToolPath({ path: "a" }, exec("/Users/me/work/app", null))).connectionId, "c1", "the panel keeps the historical reuse");
 
   const noPty = withDirectory(
     makeService({ connections: [["c1", connection("c1", PROFILE_ID, { sessions: new Set() })]] }),
     "/Users/me/work/app"
   );
+  noPty.agentScope().setDefaultConnection("agent-main", "c1");
   await noPty.remoteWorkspaceSave({ workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/app", autoConnect: false });
   const reopened = [];
-  noPty.openSession = async ({ connectionId, openedBy }) => {
-    reopened.push(`${connectionId}:${openedBy}`);
+  noPty.openSession = async ({ connectionId, openedBy, agentKey }) => {
+    reopened.push(`${connectionId}:${openedBy}:${agentKey}`);
     noPty.connections.get(connectionId).sessions.add("s1");
     return { ok: true, value: { sessionId: "s1" } };
   };
   await noPty.resolveRemoteToolPath({ path: "a" }, exec("/Users/me/work/app"));
-  assert.deepEqual(reopened, ["c1:agent"], "a reused transport without a live PTY opens the visible terminal");
+  assert.deepEqual(reopened, ["c1:agent:agent-main"], "the caller's own transport without a live PTY opens a terminal labeled with its agent");
 
   const offline = withDirectory(makeService({ connections: [] }), "/Users/me/work/app");
   await offline.remoteWorkspaceSave({ workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/app", autoConnect: false });
@@ -234,20 +274,30 @@ function withDirectory(service, fallback) {
     (error) => error.code === REMOTE_WORKSPACE_OFFLINE
   );
 
-  // autoConnect on and the switch on: connect, open a terminal, reveal it.
-  const auto = withDirectory(makeService({ agentAutoConnect: true }), "/Users/me/work/app");
+  // autoConnect on and the switch on: the caller gets a NEW connection of its
+  // own, a terminal, and the browser is told to reveal it. Another agent's
+  // live connection to the same server is left untouched.
+  const auto = withDirectory(makeService({ connections: [["other-1", connection("other-1", PROFILE_ID)]] }), "/Users/me/work/app");
+  auto.agentScope().setOwner("other-1", "agent-other");
+  auto.activeConnectionId = "other-1";
   await auto.remoteWorkspaceSave({ workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/app", autoConnect: true });
   const opened = [];
-  auto.profileConnect = async () => {
+  const connectRequests = [];
+  auto.profileConnect = async (request) => {
+    connectRequests.push(request);
     auto.connections.set("c9", connection("c9", PROFILE_ID, { sessions: new Set() }));
     return { ok: true, value: { connectionId: "c9", host: "10.0.0.5", port: 22, username: "deploy" } };
   };
-  auto.openSession = async ({ connectionId, openedBy }) => { opened.push(`${connectionId}:${openedBy}`); auto.connections.get(connectionId).sessions.add("s9"); return { ok: true, value: { sessionId: "s9" } }; };
-  auto.selectConnection = async () => ({ ok: true, value: {} });
+  auto.openSession = async ({ connectionId, openedBy, agentKey }) => { opened.push(`${connectionId}:${openedBy}:${agentKey}`); auto.connections.get(connectionId).sessions.add("s9"); return { ok: true, value: { sessionId: "s9" } }; };
   const resolved = await auto.resolveRemoteToolPath({ path: "a" }, exec("/Users/me/work/app"));
-  assert.equal(resolved.connectionId, "c9");
-  assert.deepEqual(opened, ["c9:agent"], "auto-connect opens an agent terminal so the operator sees the machine");
+  assert.equal(resolved.connectionId, "c9", "a brand-new connection of the caller's, not the other agent's live one");
+  assert.deepEqual(connectRequests.map((request) => request.reuseExisting), [false], "reuse is explicitly off");
+  assert.deepEqual(opened, ["c9:agent:agent-main"], "auto-connect opens an agent terminal so the operator sees the machine");
   assert.equal(auto.connections.get("c9").agentRevealId !== undefined, true, "the browser is told to reveal the connection");
+  assert.equal(auto.agentScope().ownerOf("c9"), "agent-main", "the new connection belongs to the caller");
+  assert.equal(auto.agentScope().defaultConnectionOf("agent-main"), "c9", "and becomes its default");
+  assert.equal(auto.agentScope().ownerOf("other-1"), "agent-other", "the other agent's connection is untouched");
+  assert.equal(auto.activeConnectionId, "other-1", "revealing never rewrites the panel's viewing pointer");
 }
 
 // ── a deleted resource leaves the binding visible but unusable ─────────────

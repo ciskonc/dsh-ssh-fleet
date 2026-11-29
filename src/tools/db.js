@@ -14,6 +14,7 @@
  */
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { backupSummary, pickSshConnectionId } from "../db-ops.js";
+import { agentKeyOf } from "../agent-scope.js";
 import { t } from "../i18n/core.js";
 
 /**
@@ -78,7 +79,7 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       password: { type: "string", description: "Database password." },
       ssl: { type: "string", enum: ["disabled", "preferred", "verify"], description: "'disabled' (default): plain TCP. 'preferred': TLS without certificate verification. 'verify': TLS with CA verification." },
       ssh_connection_id: { type: "string", description: "Tunnel via this SSH ID. Overrides via_ssh." },
-      via_ssh: { type: "string", enum: ["auto", "yes", "no"], description: "Without an SSH ID: 'auto' (default) tunnels localhost/127.0.0.1 via the active server if connected; 'yes' requires that tunnel; 'no' connects directly." },
+      via_ssh: { type: "string", enum: ["auto", "yes", "no"], description: "Without an SSH ID: 'auto' (default) tunnels localhost/127.0.0.1 via your default server if you have one; 'yes' requires that tunnel (fails when you have no default connection); 'no' connects directly." },
       query_timeout_ms: { type: "integer", description: "Statement deadline in ms: default 35000, range 1000–1800000. 0 disables it, subject to the tool-call limit." },
       name: { type: "string", description: "Optional display name." }
     },
@@ -96,11 +97,20 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       }
     },
     async execute(args, exec) {
+      const agentKey = agentKeyOf(exec);
+      // An explicit SSH id must be the caller's own connection: routing a
+      // database tunnel through another agent's connection is a borrow.
+      if (args.ssh_connection_id !== undefined && args.ssh_connection_id !== null) {
+        const owned = service.resolveConnection(args.ssh_connection_id, agentKey);
+        if (!owned.ok) throw new Error(`db_connect failed: ${owned.error.message}`);
+      }
+      // Tunnel through the CALLER's default connection only. Another agent's
+      // connection is never picked up as a fallback (multi-agent scoping).
       const routed = pickSshConnectionId({
         sshConnectionId: args.ssh_connection_id,
         viaSsh: args.via_ssh,
         host: args.host,
-        resolveActive: () => service.resolveConnection(undefined)
+        resolveActive: () => service.resolveConnection(undefined, agentKey)
       });
       if (routed.error) throw new Error(`db_connect failed: ${routed.error.message}`);
       const result = await service.dbConnect({

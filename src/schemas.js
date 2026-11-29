@@ -125,7 +125,14 @@ export const connectionInfoSchema = z.object({
   // True while the connection has a live session opened by the agent
   // (ssh_connect_profile); the browser auto-reveals the SSH surface for it.
   agentSession: z.boolean().optional(),
-  agentRevealId: z.string().optional()
+  agentRevealId: z.string().optional(),
+  // Ownership/status (multi-agent scoping). All optional; absent for an
+  // unowned connection. `owner` is a short agent label, never a title.
+  owner: z.string().optional(),
+  ownerWorking: z.boolean().nullable().optional(),
+  restrictedHost: z.boolean().optional(),
+  lastUsedAt: z.string().optional(),
+  lastUsedAgoMs: z.number().optional()
 });
 
 // A saved SSH resource as the agent sees it (issue #25): coordinates only —

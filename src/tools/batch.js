@@ -30,7 +30,7 @@ export function registerBatchTools(ctx, service) {
           : t(`已创建批量任务，请在右侧 SSH 面板勾选服务器后执行：${value.command}（任务 ${value.batchId}）`) }];
       }
     },
-    async execute(args) {
+    async execute(args, _exec) {
       const result = await service.batchPlan({ command: args.command, timeoutMs: args.timeout_ms });
       if (!result.ok) throw new Error(`ssh_batch failed: ${result.error.message}`);
       return { batchId: result.value.task.batchId, command: result.value.task.command, dangerous: result.value.task.dangerous, reason: result.value.task.reason };

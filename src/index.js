@@ -8,7 +8,8 @@ import { createTerminalOutput } from "./terminal-output.js";
 import { extractCliPrompt, promptReturned, cliPageRequested, stripCliOutput, sanitizeCliCommand } from "./network-cli.js";
 import { createHash, randomUUID } from "node:crypto";
 import { findReusableProfileConnection } from "./profile-connection.js";
-import { resolveProfileRef, noConnectionGuidance, AUTO_CONNECT_DISABLED_MESSAGE } from "./agent-connect.js";
+import { resolveProfileRef, noConnectionGuidance, AUTO_CONNECT_DISABLED_MESSAGE, formatSavedResources } from "./agent-connect.js";
+import { agentKeyOf, createAgentScope, isAgentKey } from "./agent-scope.js";
 import net from "node:net";
 import ssh2 from "ssh2";
 import { Service } from "@deepseek-ai/cordis";
@@ -469,7 +470,12 @@ export default class SshOpsService extends TypertRemoteService {
   batchTasks = new Map();
   transferTasks = new TransferTasks({ journalPath: joinPath(homedir(), ".dsh", "ssh-ops-transfer-journal.json") });
 
-  /** The connection currently represented by the right-side terminal panel. */
+  /**
+   * The connection the right-side panel is WATCHING. It is a pure viewing
+   * pointer: it never routes an agent tool call (each agent has its own
+   * default connection, see agentScope()), and the panel-context fallback in
+   * resolveConnection is the only place that still reads it.
+   */
   activeConnectionId = null;
   /**
    * Agent auto-connect switch (issue #25): when true the agent may connect
@@ -560,6 +566,8 @@ export default class SshOpsService extends TypertRemoteService {
       }
       this.operatorApprovals.clear();
       this.activeConnectionId = null;
+      this.pinnedConnections?.clear();
+      this.agentScopeStore?.clear();
       try { this.dbOps?.closeAll().catch(() => {}); } catch {}
     }, "ssh-ops: cleanup");
     this.dbOps = new DbOpsManager(this, this.config.maxDbRows);
@@ -779,12 +787,20 @@ export default class SshOpsService extends TypertRemoteService {
 
   /**
    * Resolve one SFTP tool request for the calling session. Unbound sessions
-   * keep the historical behaviour (absolute path, current/omitted connection).
-   * A bound session resolves relative paths under its remote root, defaults to
-   * the bound server, refuses escapes, and never silently talks to another
-   * server than the one the binding names. A session that sits in a
-   * subdirectory of the workspace maps that subdirectory under the remote
-   * root, so `.` means the same place on both sides.
+   * keep the historical behaviour (absolute path, caller's default
+   * connection). A bound session resolves relative paths under its remote
+   * root, refuses escapes, and never silently talks to another server than
+   * the one the binding names. A session that sits in a subdirectory of the
+   * workspace maps that subdirectory under the remote root, so `.` means the
+   * same place on both sides.
+   *
+   * Multi-agent scoping — the connection, in order: explicit id (must be the
+   * bound server AND the caller's own), else the caller's own default
+   * connection when it is the bound server, else a NEW connection to the
+   * bound server owned by the caller (binding autoConnect permitting). No
+   * scanning for, and no reuse of, another agent's connection. The panel
+   * context (no agent key) keeps reusing any live connection to the bound
+   * server, as before.
    * @param {{connectionId?: string, path: string}} request - tool arguments.
    * @param {object|undefined} exec - tool execution context.
    * @returns {Promise<{connectionId: string|undefined, path: string, bound: boolean}>} resolved target.
@@ -794,6 +810,7 @@ export default class SshOpsService extends TypertRemoteService {
     const sessionDirectory = this.sessionDirectoryOf(exec);
     const binding = this.remoteBindingFor(sessionDirectory);
     if (binding === undefined) return { connectionId: request.connectionId, path: request.path, bound: false };
+    const agentKey = agentKeyOf(exec);
     const record = binding.record;
     const subdirectory = binding.relative === undefined ? workspaceRelativePart(record.workspacePath, sessionDirectory) : binding.relative;
     const base = subdirectory === null || subdirectory === "" ? record.remotePath : `${record.remotePath}/${subdirectory}`;
@@ -804,22 +821,22 @@ export default class SshOpsService extends TypertRemoteService {
       throw new RemoteWorkspacePathError(error.message, REMOTE_WORKSPACE_OUTSIDE);
     }
     let connection;
-    if (request.connectionId === undefined) {
-      connection = await this.requireRemoteWorkspaceConnection(record);
-    } else {
-      const selected = this.connections.get(request.connectionId);
-      const reusable = selected === undefined ? null
-        : findReusableProfileConnection([selected], record.profileId, { reuseExisting: true });
-      if (reusable === null) {
+    if (request.connectionId !== undefined) {
+      const selected = this.resolveConnection(request.connectionId, agentKey);
+      if (!selected.ok) {
+        throw new RemoteWorkspacePathError(selected.error.message, selected.error.code === "borrow-required" ? "borrow-required" : REMOTE_WORKSPACE_OFFLINE);
+      }
+      const matchesBinding = selected.connection.profileId === record.profileId
+        && findReusableProfileConnection([selected.connection], record.profileId, { reuseExisting: true }) !== null;
+      if (!matchesBinding) {
         throw new RemoteWorkspacePathError(
-          `this workspace is bound to ${record.remotePath} on another server; omit connection_id or pass a live connection to its saved SSH resource`,
+          `this workspace is bound to ${record.remotePath} on another server; omit connection_id or pass your own live connection to its saved SSH resource`,
           REMOTE_WORKSPACE_OFFLINE
         );
       }
-      connection = await this.revealRemoteWorkspaceConnection(reusable, {
-        reused: true,
-        previousActiveConnectionId: this.activeConnectionId
-      });
+      connection = selected.connection;
+    } else {
+      connection = await this.requireRemoteWorkspaceConnection(record, agentKey);
     }
     await this.assertRemoteWorkspaceTarget(connection, record.remotePath, resolvedPath);
     return { connectionId: connection.id ?? connection.connectionId, path: resolvedPath, bound: true, workspaceRoot: record.remotePath };
@@ -828,9 +845,11 @@ export default class SshOpsService extends TypertRemoteService {
   /**
    * Make a workspace connection visibly usable in the right-side panel. A
    * healthy transport without a live PTY is not enough: the operator must see
-   * the server the agent is reading or writing.
+   * the server the agent is reading or writing. Revealing never moves the
+   * panel's viewing pointer (that is the operator's click alone) — the
+   * `agentRevealId` token is what lets the browser open the pane.
    * @param {object} connection - live connection record.
-   * @param {{reused: boolean, previousActiveConnectionId: string|null}} state - rollback context.
+   * @param {{reused: boolean, agentKey: string|null}} state - rollback context.
    * @returns {Promise<object>} the same connection after its terminal is open.
    */
   async revealRemoteWorkspaceConnection(connection, state) {
@@ -843,39 +862,54 @@ export default class SshOpsService extends TypertRemoteService {
     const rollback = async (error) => {
       if (!state.reused) await this.disconnect({ connectionId }).catch(() => {});
       else if (openedSessionId !== null) await this.closeSession({ sessionId: openedSessionId }).catch(() => {});
-      this.activeConnectionId = state.previousActiveConnectionId;
       throw new RemoteWorkspacePathError(error.message, REMOTE_WORKSPACE_OFFLINE);
     };
     if (!liveSession) {
-      const opened = await this.openSession({ connectionId, openedBy: "agent" });
+      const opened = await this.openSession({ connectionId, openedBy: "agent", agentKey: state.agentKey ?? null });
       if (!opened.ok) return rollback(opened.error);
       openedSessionId = opened.value.sessionId;
     }
-    const selected = await this.selectConnection({ connectionId });
-    if (!selected.ok) return rollback(selected.error);
     connection.agentRevealId = randomUUID();
     return connection;
   }
 
   /**
-   * The live connection a binding works through: reuse one that is already up,
-   * otherwise honor the binding's auto-connect flag — still inside the
-   * operator-wide agentAutoConnect switch, exactly like ssh_connect_profile.
-   * Either way the server becomes visible in the right-side panel, so the
-   * operator can always see whose files the agent is editing.
+   * The live connection a binding works through for one caller.
+   *
+   * Agent caller: its OWN default connection when that is the bound server;
+   * otherwise a new connection to the bound server, owned by the caller —
+   * inside the operator-wide agentAutoConnect switch and the binding's own
+   * autoConnect flag, exactly like ssh_connect_profile. Another agent's live
+   * connection to the same server is never picked up.
+   *
+   * Panel caller (agentKey null): reuse any live connection to the bound
+   * server, otherwise honor the binding's auto-connect flag (historical
+   * behavior, unchanged).
    * @param {object} record - binding record.
+   * @param {string|null} agentKey - calling agent's session id, or null.
    * @returns {Promise<object>} live connection record.
    * @throws {RemoteWorkspacePathError} when it cannot be brought up.
    */
-  async requireRemoteWorkspaceConnection(record) {
-    const previousActiveConnectionId = this.activeConnectionId;
-    const reusable = findReusableProfileConnection([...this.connections.values()], record.profileId, { reuseExisting: true });
-    if (reusable !== null) {
-      return this.revealRemoteWorkspaceConnection(reusable, { reused: true, previousActiveConnectionId });
+  async requireRemoteWorkspaceConnection(record, agentKey = null) {
+    if (!isAgentKey(agentKey)) {
+      const reusable = findReusableProfileConnection([...this.connections.values()], record.profileId, { reuseExisting: true });
+      if (reusable !== null) return this.revealRemoteWorkspaceConnection(reusable, { reused: true, agentKey: null });
+      const connected = await this.profileConnect({ profileId: record.profileId, reuseExisting: true });
+      if (!connected.ok) throw new RemoteWorkspacePathError(`remote workspace is offline: ${connected.error.message}`, REMOTE_WORKSPACE_OFFLINE);
+      const connection = this.connections.get(connected.value.connectionId);
+      if (connection === undefined) throw new RemoteWorkspacePathError("remote workspace connection disappeared while connecting", REMOTE_WORKSPACE_OFFLINE);
+      return this.revealRemoteWorkspaceConnection(connection, { reused: false, agentKey: null });
     }
     const profile = this.requireProfileTable().get(record.profileId);
     if (profile === undefined) {
       throw new RemoteWorkspacePathError(`the SSH resource bound to this workspace no longer exists`, REMOTE_WORKSPACE_OFFLINE);
+    }
+    const scope = this.agentScope();
+    const defaultId = scope.defaultConnectionOf(agentKey);
+    const own = defaultId === undefined ? undefined : this.connections.get(defaultId);
+    if (own !== undefined && own.profileId === record.profileId
+      && findReusableProfileConnection([own], record.profileId, { reuseExisting: true }) !== null) {
+      return this.revealRemoteWorkspaceConnection(own, { reused: true, agentKey });
     }
     if (record.autoConnect !== true) {
       throw new RemoteWorkspacePathError(`remote workspace is offline: connect ${JSON.stringify(profile.name)} in the SSH panel, or enable auto-connect for this workspace`, REMOTE_WORKSPACE_OFFLINE);
@@ -883,8 +917,8 @@ export default class SshOpsService extends TypertRemoteService {
     if (!this.agentAutoConnect) {
       throw new RemoteWorkspacePathError(t(AUTO_CONNECT_DISABLED_MESSAGE), REMOTE_WORKSPACE_OFFLINE);
     }
-    const knownConnectionIds = new Set(this.connections.keys());
-    const connected = await this.profileConnect({ profileId: record.profileId, reuseExisting: true });
+    // Always the caller's own, new connection: never another agent's live one.
+    const connected = await this.profileConnect({ profileId: record.profileId, reuseExisting: false });
     if (!connected.ok) {
       throw new RemoteWorkspacePathError(`remote workspace is offline: ${connected.error.message}`, REMOTE_WORKSPACE_OFFLINE);
     }
@@ -892,10 +926,8 @@ export default class SshOpsService extends TypertRemoteService {
     if (connection === undefined) {
       throw new RemoteWorkspacePathError("remote workspace connection disappeared while connecting", REMOTE_WORKSPACE_OFFLINE);
     }
-    return this.revealRemoteWorkspaceConnection(connection, {
-      reused: knownConnectionIds.has(connection.connectionId),
-      previousActiveConnectionId
-    });
+    scope.setDefaultConnection(agentKey, connected.value.connectionId);
+    return this.revealRemoteWorkspaceConnection(connection, { reused: false, agentKey });
   }
 
   /**
@@ -1031,6 +1063,9 @@ export default class SshOpsService extends TypertRemoteService {
       // also reveals reused connections whose existing PTY was human-opened.
       if ([...c.sessions].some((sessionId) => this.sessions?.get(sessionId)?.openedBy === "agent")) connection.agentSession = true;
       if (c.agentRevealId !== undefined) connection.agentRevealId = c.agentRevealId;
+      // Ownership/status (multi-agent scoping). Optional: absent rather than
+      // `undefined`, and never present on the historical shape's own keys.
+      Object.assign(connection, this.connectionScopeFields(connectionId));
       connections.push(connection);
     }
     const value = { connections, activeConnectionId: this.activeConnectionId };
@@ -1043,6 +1078,37 @@ export default class SshOpsService extends TypertRemoteService {
       } catch {}
     }
     return { ok: true, value };
+  }
+
+  /**
+   * The agent-facing list (ssh_list). Default mode: one row per agent that
+   * has a default connection, plus the caller's own row marked as such.
+   * `detail: "full"`: the complete list() value with the same ownership
+   * fields. Conversation titles are never included (decision 51).
+   */
+  async listAgentView(agentKey = null, { detail = "default" } = {}) {
+    const base = await this.list();
+    if (!base.ok) return base;
+    if (detail === "full") return base;
+    const scope = this.agentScope();
+    const rows = [];
+    for (const [ownerKey, connectionId] of scope.entries().defaults) {
+      const connection = this.connections.get(connectionId);
+      if (connection === undefined) continue;
+      rows.push({
+        ...this.connectionScopeFields(connectionId),
+        connectionId,
+        host: connection.host,
+        port: connection.port,
+        username: connection.username,
+        owner: ownerKey === agentKey ? "you" : `agent-${ownerKey.slice(-8)}`,
+        mine: ownerKey === agentKey,
+        restrictedHost: connection.restrictedHost === true,
+        // Strict Typert results: an absent name is omitted, never null.
+        ...(connection.name !== undefined ? { name: connection.name } : {})
+      });
+    }
+    return { ok: true, value: { agentKey, defaultConnections: rows, activeConnectionId: base.value.activeConnectionId } };
   }
 
   /**
@@ -1079,11 +1145,11 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /**
-   * Point the agent at one connection. Split panes are independent, so the
-   * operator's click is what decides which of them an agent tool call targets:
-   * tools that omit `connection_id` resolve `activeConnectionId` at call time.
-   * A refused switch leaves the previous binding intact — clearing it would
-   * strand the agent with no target while the panel still shows one.
+   * Point the PANEL at one connection. This is a pure viewing pointer: it
+   * decides which terminal the right-side pane shows and nothing else. No
+   * agent's default connection changes here — each agent routes through its
+   * own default (agentScope()), so a click can no longer retarget a tool
+   * call in flight. A refused switch leaves the previous pointer intact.
    */
   async selectConnection(request) {
     const connection = this.connections.get(request.connectionId);
@@ -1121,8 +1187,14 @@ export default class SshOpsService extends TypertRemoteService {
     });
   }
 
+  /**
+   * Open an SSH connection. `agentKey` (the calling agent's session id) makes
+   * the caller the connection's owner and its default connection; the panel
+   * passes none and the connection stays unowned.
+   */
   async connect(request) {
     let resolvedRequest = request;
+    const agentKey = isAgentKey(request.agentKey) ? request.agentKey : null;
     if (request.credentialId !== undefined) {
       try {
         const credential = this.requireCredentialTable().get(request.credentialId);
@@ -1147,13 +1219,13 @@ export default class SshOpsService extends TypertRemoteService {
           if (auth === undefined) return { ok: false, error: fail("credential-missing", `jump host "${profile.name}" has no saved credential`) };
           proxyJump.push({ host: profile.host, port: profile.port, username: profile.username, hostKeyMode: profile.hostKeyMode, auth });
         }
-        return await this.connectInternal({ ...resolvedRequest, proxyJump });
+        return await this.connectInternal({ ...resolvedRequest, proxyJump }, undefined, agentKey);
       } catch (error) { return { ok: false, error: fail("profile-jump-connect-failed", error.message) }; }
     }
-    return this.connectInternal(resolvedRequest);
+    return this.connectInternal(resolvedRequest, undefined, agentKey);
   }
 
-  async connectInternal(request, profileId = undefined) {
+  async connectInternal(request, profileId = undefined, agentKey = null) {
     const id = request.name ? `${request.name}-${randomUUID().slice(0, 8)}` : randomUUID();
     const connectConfig = {
       host: request.host,
@@ -1240,12 +1312,16 @@ export default class SshOpsService extends TypertRemoteService {
       try { record.client?.end(); } catch {}
       for (const hop of record.hops) { try { hop.end(); } catch {} }
       this.connections.delete(id);
-      return { ok: false, error: fail("connect-failed", error?.message ?? String(error)) };
+      return { ok: false, error: fail("connect-failed", `${error?.message ?? String(error)}${this.connectFailureGuidance(agentKey)}`) };
     } finally {
       record.connecting = false;
     }
     if (!connected.ok) {
       this.connections.delete(id);
+      // An agent's failed attempt must not loop on retries (decision 50).
+      if (isAgentKey(agentKey) && connected.error?.message !== undefined) {
+        return { ...connected, error: fail(connected.error.code ?? "connect-failed", `${connected.error.message}${this.connectFailureGuidance(agentKey)}`) };
+      }
       return connected;
     }
     this.attachTransportHandlers(record);
@@ -1273,9 +1349,14 @@ export default class SshOpsService extends TypertRemoteService {
       warnings.push(t(`对端的 SSH 横幅不符合 RFC 4253，ssh2 会直接拒绝这条连接；本次已按规范化后的横幅完成握手。${record.bannerRepairNote ?? ""}`));
     }
     if (warnings.length > 0) value.warning = warnings.join("\n");
-    // A newly connected server is the natural target for the conversation,
-    // even if the browser has not rendered its PTY yet.
-    this.activeConnectionId = id;
+    // A newly connected server is what the panel watches next, even if the
+    // browser has not rendered its PTY yet. Pure viewing pointer. Only the
+    // OPERATOR's own connect moves it: an agent connecting in the background
+    // must not yank the terminal the operator is looking at (decision 8).
+    if (!isAgentKey(agentKey)) this.activeConnectionId = id;
+    // The calling agent owns the connection and it becomes that agent's
+    // default — never anyone else's.
+    if (isAgentKey(agentKey)) this.agentScope().setDefaultConnection(agentKey, id);
     return {
       ok: true,
       value
@@ -2482,15 +2563,19 @@ export default class SshOpsService extends TypertRemoteService {
   /**
    * Connect a saved SSH resource by name/id at the agent's request. The
    * operator's switch gates the whole verb (the risk is waking a machine, not
-   * switching between live ones). A live connection for the same profile is
-   * reused, the result becomes the active connection so later ssh_exec calls
-   * land on it, and a terminal is opened so the operator can always see which
-   * machine the agent moved to in the right-side panel.
+   * switching between live ones).
+   *
+   * Multi-agent scoping: an agent NEVER reuses a live connection for that
+   * profile (decision 41) — it always opens its own, becomes that
+   * connection's owner and makes it its default. `reused` is therefore always
+   * false. The panel's profileConnect keeps the reuse behavior. A terminal is
+   * opened so the operator can always see which machine the agent uses.
    */
   async agentConnectProfile(request) {
     if (!this.agentAutoConnect) {
       return { ok: false, error: fail("auto-connect-disabled", t(AUTO_CONNECT_DISABLED_MESSAGE)) };
     }
+    const agentKey = isAgentKey(request.agentKey) ? request.agentKey : null;
     let resolved;
     try {
       resolved = resolveProfileRef(
@@ -2501,34 +2586,39 @@ export default class SshOpsService extends TypertRemoteService {
       return { ok: false, error: fail("profile-list-failed", error.message) };
     }
     if (!resolved.ok) return { ok: false, error: fail(resolved.code, resolved.message) };
-    const knownConnectionIds = new Set(this.connections.keys());
-    const previousActiveConnectionId = this.activeConnectionId;
-    const connected = await this.profileConnect({ profileId: resolved.profileId, reuseExisting: true });
+    // Always a fresh physical connection: never reuse another agent's (or
+    // even one's own) live connection for the same profile.
+    const connected = await this.profileConnect({ profileId: resolved.profileId, reuseExisting: false });
     if (!connected.ok) return connected;
     const connectionId = connected.value.connectionId;
-    const reused = knownConnectionIds.has(connectionId);
-    const rollback = async (error, openedSessionId = null) => {
-      if (!reused) await this.disconnect({ connectionId }).catch(() => {});
-      else if (openedSessionId !== null) await this.closeSession({ sessionId: openedSessionId }).catch(() => {});
-      this.activeConnectionId = previousActiveConnectionId;
+    const rollback = async (error) => {
+      // Undo the default/owner this attempt set, then drop the transport.
+      if (isAgentKey(agentKey)) this.agentScope().clearDefaultConnection(agentKey, connectionId);
+      await this.disconnect({ connectionId }).catch(() => {});
       return { ok: false, error };
     };
     let terminalOpened = false;
     const connection = this.connections.get(connectionId);
     if (connection === undefined) return rollback(fail("no-connection", `connection "${connectionId}" disappeared before its terminal opened`));
+    // The calling agent owns the new connection and it becomes its default.
+    if (isAgentKey(agentKey)) this.agentScope().setDefaultConnection(agentKey, connectionId);
     // Visibility is the safeguard: the agent's target machine must appear in
     // the right-side panel, not just exist as an invisible transport.
-    let openedSessionId = null;
     if (connection.sessions.size === 0) {
-      const opened = await this.openSession({ connectionId, openedBy: "agent" });
+      const opened = await this.openSession({ connectionId, openedBy: "agent", agentKey });
       if (!opened.ok) return rollback(opened.error);
-      openedSessionId = opened.value.sessionId;
       terminalOpened = true;
     }
-    const selected = await this.selectConnection({ connectionId });
-    if (!selected.ok) return rollback(selected.error, openedSessionId);
-    // A new token on every request lets the browser re-open a reused server
-    // after its pane was closed, even when its existing PTY was human-opened.
+    // Only the operator's own path moves the viewing pointer. An agent's
+    // connect must not switch the terminal the operator is looking at
+    // (decision 8); visibility comes from agentRevealId below, which lets
+    // the panel SHOW the new server without switching to it.
+    if (!isAgentKey(agentKey)) {
+      const selected = await this.selectConnection({ connectionId });
+      if (!selected.ok) return rollback(selected.error);
+    }
+    // A new token on every request lets the browser open the new server
+    // after its pane was closed.
     connection.agentRevealId = randomUUID();
     return {
       ok: true,
@@ -2539,7 +2629,7 @@ export default class SshOpsService extends TypertRemoteService {
         host: connected.value.host,
         port: connected.value.port,
         username: connected.value.username,
-        reused,
+        reused: false,
         terminalOpened,
         ...(connected.value.warning !== undefined ? { warning: connected.value.warning } : {})
       }
@@ -2666,6 +2756,9 @@ export default class SshOpsService extends TypertRemoteService {
       connectionId: request.connectionId,
       openedAt: new Date().toISOString(),
       openedBy: request.openedBy ?? "panel",
+      // Which agent opened this terminal session (null: the panel). It only
+      // labels the session; step two builds per-agent terminal binding on it.
+      openedByAgent: isAgentKey(request.agentKey) ? request.agentKey : null,
       cols,
       rows,
       buffer: "",
@@ -2722,10 +2815,10 @@ export default class SshOpsService extends TypertRemoteService {
       stream.on("error", () => {
         this.recordExit(session, { code: 1, reason: "channel-error" });
       });
-      // The panel opens this session immediately after a successful manual
-      // connection. Remember it so agent tools can act on the same server
-      // without making the model discover an opaque connection id first.
-      this.activeConnectionId = request.connectionId;
+      // The panel watches the session it just opened. Pure viewing pointer:
+      // no agent's default connection changes here (see selectConnection).
+      // An agent-opened terminal leaves the pointer alone (decision 8).
+      if (!isAgentKey(request.agentKey)) this.activeConnectionId = request.connectionId;
       {
         const conn = this.connections.get(request.connectionId);
         // Recording starts with the session's FIRST output, not with the
@@ -3154,6 +3247,8 @@ export default class SshOpsService extends TypertRemoteService {
     if (this.activeConnectionId === request.connectionId) {
       this.activeConnectionId = null;
     }
+    // Drop the ownership record and every agent default that pointed here.
+    this.agentScope().forgetConnection(request.connectionId);
     try { conn.client.end(); } catch {}
     for (const hop of conn.hops ?? []) { try { hop.end(); } catch {} }
     conn.hops = [];
@@ -3809,13 +3904,23 @@ export default class SshOpsService extends TypertRemoteService {
     processTerminalInput(session, text, null);
   }
 
-  /** Current buffered text of a connection's first live shell session. */
-  readConnectionOutput(connectionId, mode) {
+  /**
+   * Buffered text of a connection's first live shell session.
+   *
+   * `agentKey` picks WHOSE read position applies (multi-agent scoping): every
+   * agent keeps its own cursor, so one agent reading must not swallow output
+   * another agent has not seen yet. The panel context (null) keeps the
+   * historical session-level cursor and its pending-buffer continuation.
+   */
+  readConnectionOutput(connectionId, mode, agentKey = null) {
     const conn = this.connections.get(connectionId);
     if (conn === void 0) return { ok: false, error: fail("no-connection", `connection "${connectionId}" does not exist`) };
     const first = [...conn.sessions].map((id) => this.sessions.get(id)).find((s) => s !== void 0 && s.exited === null);
     if (first === void 0) {
       return { ok: true, value: { data: "", hasSession: false, truncated: false, redacted: false } };
+    }
+    if (mode !== "tail" && isAgentKey(agentKey)) {
+      return this.readConnectionOutputForAgent(first, agentKey);
     }
     // Default "new": hand back only what arrived since the previous read —
     // re-sending the whole tail would make the model re-pay for output it
@@ -3856,16 +3961,231 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /**
-   * Select the connection represented by the right-side terminal. For a
-   * single connection, fall back to it so a normal conversational request
-   * never has to expose an implementation-only UUID to the user.
+   * Per-agent incremental read. The cursor is the redacted text this agent
+   * has already consumed; the unread view is the current capture minus that
+   * prefix. Each agent's cursor lives in the scope module, so two agents on
+   * the same terminal each receive the same new output once. When the capture
+   * rolled over (the cursor no longer prefixes it) the agent gets the whole
+   * current capture, flagged truncated.
    */
-  resolveConnection(connectionId) {
+  readConnectionOutputForAgent(session, agentKey) {
+    const scope = this.agentScope();
+    const complete = redactForModel(session.captureBuffer).text;
+    const previous = scope.readCursorOf(agentKey, session.id);
+    const continuous = typeof previous === "string" && complete.startsWith(previous);
+    const data = continuous ? complete.slice(previous.length) : complete;
+    scope.setReadCursor(agentKey, session.id, complete);
+    return {
+      ok: true,
+      value: {
+        data,
+        hasSession: true,
+        truncated: !continuous && session.captureHasDropped === true,
+        redacted: redactForModel(data).redacted
+      }
+    };
+  }
+
+  // ── Agent scope (multi-agent ownership) ───────────────────────────────────
+
+  /**
+   * Per-agent ownership state, created on first use. Deliberately NOT a class
+   * field: the upstream tests build services from the prototype alone, and a
+   * field initializer would never run there.
+   */
+  agentScope() {
+    if (this.agentScopeStore === undefined || this.agentScopeStore === null) {
+      this.agentScopeStore = createAgentScope();
+    }
+    return this.agentScopeStore;
+  }
+
+  /**
+   * Remember the connection an approval pre-execute hook resolved for one tool
+   * call, so the tool body uses exactly that connection instead of resolving
+   * a second time (decision 56: one call resolves once).
+   *
+   * The pin is bound to the CALLER that resolved it: call ids are not a
+   * secret between agents, so a pin another agent left behind must never let
+   * this one skip the ownership check.
+   */
+  pinResolvedConnection(callId, connectionId, agentKey = null) {
+    if (callId === undefined || callId === null) return false;
+    if (this.pinnedConnections === undefined || this.pinnedConnections === null) this.pinnedConnections = new Map();
+    if (this.pinnedConnections.size >= 256) this.pinnedConnections.clear();
+    this.pinnedConnections.set(callId, { connectionId, agentKey: isAgentKey(agentKey) ? agentKey : null });
+    return true;
+  }
+
+  /**
+   * Take (and drop) the connection pinned for one call of one caller; null
+   * when none was pinned, or when the pin belongs to a different caller.
+   */
+  takePinnedConnection(callId, agentKey = null) {
+    const pinned = this.peekPinnedConnection(callId, agentKey);
+    if (pinned === null) return null;
+    this.pinnedConnections.delete(callId);
+    return pinned;
+  }
+
+  /** The connection pinned for one call of one caller, WITHOUT consuming it. */
+  peekPinnedConnection(callId, agentKey = null) {
+    if (callId === undefined || callId === null || this.pinnedConnections === undefined) return null;
+    const pinned = this.pinnedConnections.get(callId);
+    if (pinned === undefined) return null;
+    const expected = isAgentKey(agentKey) ? agentKey : null;
+    if (pinned.agentKey !== expected) return null;
+    return typeof pinned === "string" ? pinned : pinned.connectionId;
+  }
+
+  /** Short, stable label for a connection in agent-facing lists. */
+  shortConnectionLabel(connectionId) {
+    return typeof connectionId === "string" && connectionId.length > 8 ? `#${connectionId.slice(-8)}` : `#${String(connectionId)}`;
+  }
+
+  /** Whether an agent's owner is currently working. Step one has no status feed yet. */
+  agentWorkingState(_agentKey) {
+    return null;
+  }
+
+  /**
+   * Ownership/status fields attached to each entry of list() and used by the
+   * no-default-connection guidance. Optional and JSON-safe: undefined fields
+   * are omitted, never emitted as `undefined`.
+   */
+  connectionScopeFields(connectionId) {
+    const scope = this.agentScope();
+    const owner = scope.ownerOf(connectionId);
+    const lastUsedAt = scope.lastUsedAt(connectionId);
+    const fields = { restrictedHost: false };
+    if (owner !== null) {
+      fields.owner = this.shortConnectionLabel(owner).replace("#", "agent-");
+      fields.ownerWorking = this.agentWorkingState(owner);
+    }
+    if (lastUsedAt !== null) {
+      fields.lastUsedAt = new Date(lastUsedAt).toISOString();
+      fields.lastUsedAgoMs = Math.max(0, Date.now() - lastUsedAt);
+    }
+    return fields;
+  }
+
+  /** "3m", "2h", "5s": coarse age for agent-facing text. */
+  formatAgo(ms) {
+    if (ms === null || ms === undefined) return t("未知");
+    const seconds = Math.floor(ms / 1000);
+    if (seconds < 60) return t(`${seconds} 秒`);
+    const minutes = Math.floor(seconds / 60);
+    if (minutes < 60) return t(`${minutes} 分钟`);
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return t(`${hours} 小时`);
+    return t(`${Math.floor(hours / 24)} 天`);
+  }
+
+  /**
+   * Guidance appended when an AGENT's attempt to open a new connection fails
+   * (decision 50). The plugin already retried the handshake internally
+   * (CONNECT_RETRIES), so the message must not send the agent into another
+   * retry loop — repeated failed logins can trip the server's account
+   * lockout. A host that refuses a second login is one of the common causes,
+   * so the agent is pointed at the connections that already exist instead.
+   * Only the agent path gets this; the panel keeps its plain error.
+   * @param {string|null} agentKey - the calling agent, or null for the panel.
+   */
+  connectFailureGuidance(agentKey) {
+    if (!isAgentKey(agentKey)) return "";
+    const scope = this.agentScope();
+    const lines = [];
+    for (const [connectionId, connection] of this.connections) {
+      if (connection.dead || connection.closing) continue;
+      const owner = scope.ownerOf(connectionId);
+      const ownership = owner === null ? t("无归属") : owner === agentKey ? t("属于你") : `${t("对话")} ${this.shortConnectionLabel(owner)}`;
+      lines.push(t(`- ${this.shortConnectionLabel(connectionId)}（${connection.host}:${connection.port}）归属：${ownership}；id：${connectionId}`));
+    }
+    const existing = lines.length === 0
+      ? t("当前没有其他已打开的连接可改用。")
+      : [t("可改用的已有连接："), ...lines].join("\n");
+    return [
+      "",
+      t("插件已自动重试过这次连接，请不要再重试：连续登录失败可能导致账号被服务器锁定。"),
+      t("该主机可能只允许一个登录会话（或暂时不可达）。"),
+      existing,
+      t("改用时带上 connection_id；借用功能将在后续版本开放。")
+    ].join("\n");
+  }
+
+  /**
+   * The "you have no default connection yet" message. Shows every live
+   * connection's short id, ownership, restricted-host flag, whether the owner
+   * is working and the time since last use — and never a conversation title
+   * (visibility boundary, decision 51). Guides toward opening one's own.
+   */
+  noDefaultConnectionGuidance(agentKey) {
     const resourceNames = this.savedResourceNameList();
-    if (connectionId !== undefined) {
+    const lines = [];
+    let index = 0;
+    for (const [connectionId, connection] of this.connections) {
+      index += 1;
+      const scope = this.agentScope();
+      const owner = scope.ownerOf(connectionId);
+      const ownership = owner === null
+        ? t("无归属")
+        : owner === agentKey
+          ? t("属于你")
+          : `${t("对话")} ${this.shortConnectionLabel(owner)}`;
+      const working = owner === null ? "—" : this.agentWorkingState(owner) === null ? t("未知") : (this.agentWorkingState(owner) ? t("工作中") : t("空闲"));
+      const restricted = connection.restrictedHost === true ? t("是") : t("未标记");
+      const ago = this.formatAgo(scope.lastUsedAt(connectionId) === null ? null : Date.now() - scope.lastUsedAt(connectionId));
+      lines.push(t(`${index}. ${this.shortConnectionLabel(connectionId)}（${connection.host}:${connection.port}）归属：${ownership}；受限主机：${restricted}；拥有者状态：${working}；上次使用距今：${ago}；id：${connectionId}`));
+    }
+    if (lines.length === 0) lines.push(t("当前没有任何已打开的 SSH 连接。"));
+    const resources = !this.agentAutoConnect
+      ? ""
+      : resourceNames.length > 0
+        ? t(` 已保存的服务器：${formatSavedResources(resourceNames)}。`)
+        : t(" 操作者还没有保存任何服务器。");
+    return fail("no-default-connection", [
+      t("你（本对话中的这个 Agent）还没有自己的默认 SSH 连接。"),
+      ...lines,
+      this.agentAutoConnect
+        ? t(`${resources}请新建自己的连接：ssh_connect_profile <资源名>（或 ssh_connect），新连接会成为你的默认连接；不要使用别人的连接。`)
+        : t(`${resources}请新建自己的连接（ssh_connect），或请操作者在 SSH 面板连接目标服务器。`)
+    ].join("\n"));
+  }
+
+  /**
+   * Resolve the connection a tool call targets (see 第一步实施约定).
+   *
+   *  - explicit id, live, unowned / own / caller is the panel → that connection
+   *  - explicit id owned by ANOTHER agent → borrow-required (step one: placeholder)
+   *  - omitted, caller is an agent, default alive → the default
+   *  - omitted, caller is an agent, no default → clear a stale default, then
+   *    no-default-connection with the ownership list
+   *  - omitted, caller is the panel → the historical fallback (viewing
+   *    pointer, then the single connection), unchanged
+   */
+  resolveConnection(connectionId, agentKey = null) {
+    const resourceNames = this.savedResourceNameList();
+    const scope = this.agentScope();
+    if (connectionId !== undefined && connectionId !== null && connectionId !== "") {
       const connection = this.connections.get(connectionId);
-      if (connection !== undefined) return { ok: true, connectionId, connection };
-      return { ok: false, error: fail("no-connection", noConnectionGuidance(connectionId, resourceNames, this.agentAutoConnect)) };
+      if (connection === undefined) return { ok: false, error: fail("no-connection", noConnectionGuidance(connectionId, resourceNames, this.agentAutoConnect)) };
+      if (!scope.isOwn(connectionId, agentKey)) {
+        return { ok: false, error: fail("borrow-required", t(`连接 ${this.shortConnectionLabel(connectionId)} 属于对话 ${this.shortConnectionLabel(scope.ownerOf(connectionId))}，不是你建立的。借用功能将在后续版本开放；请改用自己的连接（省略 connection_id，或新建一条）。`)) };
+      }
+      scope.touch(connectionId);
+      return { ok: true, connectionId, connection };
+    }
+    if (isAgentKey(agentKey)) {
+      const defaultId = scope.defaultConnectionOf(agentKey);
+      if (defaultId !== undefined) {
+        const connection = this.connections.get(defaultId);
+        if (connection !== undefined) {
+          scope.touch(defaultId);
+          return { ok: true, connectionId: defaultId, connection };
+        }
+        scope.clearDefaultConnection(agentKey, defaultId);
+      }
+      return { ok: false, error: this.noDefaultConnectionGuidance(agentKey) };
     }
     if (this.activeConnectionId !== null) {
       const connection = this.connections.get(this.activeConnectionId);
@@ -3911,7 +4231,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** List one remote directory: entries with type, size, mtime, and mode. */
   async sftpList(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -3958,7 +4278,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Stat one remote path. */
   async sftpStat(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -3986,7 +4306,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Read a remote file as base64 (bounded; large files spill a hint). */
   async sftpReadFile(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -4017,7 +4337,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Write base64 content to a remote file. */
   async sftpWriteFile(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -4036,7 +4356,7 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   async sftpEditorSave(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -4663,7 +4983,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Download one file through SCP when the SSH server has no SFTP subsystem. */
   async scpReadFile(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const maxBytes = request.maxBytes ?? MAX_FILE_READ_BYTES;
     let stream;
@@ -4681,7 +5001,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Upload one file through SCP when the SSH server has no SFTP subsystem. */
   async scpWriteFile(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     let stream;
     try {
@@ -4696,7 +5016,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Create a remote directory (mkdir -p semantics via mkdir + stat). */
   async sftpMkdir(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -4715,7 +5035,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Delete a remote file (or empty directory). */
   async sftpDelete(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -4752,8 +5072,8 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /** Move a single approved target to a unique trash path using SFTP, without a shell. */
-  async moveSftpToTrash(connectionId, path) {
-    const selected = this.resolveConnection(connectionId);
+  async moveSftpToTrash(connectionId, path, agentKey = null) {
+    const selected = this.resolveConnection(connectionId, agentKey);
     if (!selected.ok) return selected;
     let trashPath;
     let renameStarted = false;
@@ -4784,7 +5104,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Rename a remote file or directory. */
   async sftpRename(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -4924,7 +5244,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Agent upload: a unique remote partial and a verified in-memory checkpoint. */
   async sftpUploadLocalFile(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const conn = selected.connection;
     const tasks = this.transferTasks;
@@ -5033,7 +5353,7 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   async sftpTransferDiscard(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     let claimedTask;
     let candidate;
@@ -5109,7 +5429,7 @@ export default class SshOpsService extends TypertRemoteService {
    * in the result instead of aborting the batch.
    */
   async sftpUploadDir(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -5210,7 +5530,7 @@ export default class SshOpsService extends TypertRemoteService {
    * policy as sftpUploadDir.
    */
   async sftpDownloadDir(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -5253,7 +5573,7 @@ export default class SshOpsService extends TypertRemoteService {
    * (ssh2 Client.forwardOut semantics). Returns the assigned local endpoint.
    */
   async tunnelStartLocal(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const conn = selected.connection;
     if (!(await this.ensureAlive(conn))) {
@@ -5340,7 +5660,7 @@ export default class SshOpsService extends TypertRemoteService {
    * GatewayPorts-capable sshd.
    */
   async tunnelStartRemote(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const conn = selected.connection;
     if (!(await this.ensureAlive(conn))) {
@@ -5405,7 +5725,7 @@ export default class SshOpsService extends TypertRemoteService {
    * whatever that server can reach.
    */
   async tunnelStartDynamic(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const conn = selected.connection;
     if (!(await this.ensureAlive(conn))) {
@@ -5450,7 +5770,7 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   async tunnelStop(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const conn = selected.connection;
     const tunnel = conn.tunnels.get(request.tunnelId);
@@ -5473,7 +5793,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** List tunnels on a connection. */
   async tunnelList(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const tunnels = [...selected.connection.tunnels.values()].map((t) => {
       const entry = {
@@ -5552,9 +5872,32 @@ export default class SshOpsService extends TypertRemoteService {
     return { ok: true, value: { deleted, remaining: (await store.list()).length } };
   }
 
-  /** Execute a command on the explicit or current SSH connection. */
+  /**
+   * The connection one tool call acts on, resolved ONCE per call: a pinned
+   * connection (recorded by the approval pre-execute hook for this call and
+   * this caller) wins, otherwise resolveConnection for the caller.
+   *
+   * A pin narrows WHICH connection the body uses; it never widens WHO may use
+   * it. When the pinned connection exists but the caller may not use it, the
+   * call FAILS with that reason: silently falling back to another connection
+   * would retarget a command the operator may already have approved elsewhere.
+   */
+  resolveCallConnection(request, agentKey = null) {
+    const pinned = request?.pinnedConnectionId ?? (request?.callId !== undefined ? this.takePinnedConnection(request.callId, agentKey) : null);
+    if (pinned !== null && pinned !== undefined) {
+      const connection = this.connections.get(pinned);
+      if (connection !== undefined) {
+        const resolved = this.resolveConnection(pinned, agentKey);
+        if (!resolved.ok) return resolved;
+        return resolved;
+      }
+    }
+    return this.resolveConnection(request?.connectionId, agentKey);
+  }
+
+  /** Execute a command on the caller's (explicit, pinned or default) SSH connection. */
   async executeCommand(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveCallConnection(request, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const result = await this.execOnConnection(selected.connectionId, request.command, request.timeoutMs, false, request.approvalToken);
     if (result.blocked) {
@@ -5592,11 +5935,11 @@ export default class SshOpsService extends TypertRemoteService {
     };
   }
 
-  /** Read terminal output from the explicit or current SSH connection. */
+  /** Read terminal output; the read position is the CALLING agent's own. */
   readCurrentConnection(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
-    const result = this.readConnectionOutput(selected.connectionId, request.mode);
+    const result = this.readConnectionOutput(selected.connectionId, request.mode, request?.agentKey ?? null);
     if (!result.ok) return result;
     return {
       ok: true,
@@ -5612,32 +5955,32 @@ export default class SshOpsService extends TypertRemoteService {
    * Make sure the target connection has a live PTY session so agent input can
    * actually be submitted. With multiple open connections and no terminal open
    * on the target yet, a plain write would otherwise drop the input (0 bytes
-   * written). Resolves the connection by id or the active one, then opens a
-   * session lazily when none is live.
+   * written). Resolves the connection by id or the caller's default, then
+   * opens a session lazily when none is live.
    */
-  async ensureSessionForWrite(connectionId) {
-    const selected = this.resolveConnection(connectionId);
+  async ensureSessionForWrite(connectionId, agentKey = null) {
+    const selected = this.resolveConnection(connectionId, agentKey);
     if (!selected.ok) return selected;
     const live = [...selected.connection.sessions].some((sessionId) => {
       const session = this.sessions.get(sessionId);
       return session !== void 0 && session.exited === null && session.stream !== null;
     });
     if (live) return { ok: true, connectionId: selected.connectionId };
-    const opened = await this.openSession({ connectionId: selected.connectionId, cols: 100, rows: 30, openedBy: "agent" });
+    const opened = await this.openSession({ connectionId: selected.connectionId, cols: 100, rows: 30, openedBy: "agent", agentKey });
     if (!opened.ok) return opened;
     return { ok: true, connectionId: selected.connectionId };
   }
 
-  /** Send tool input to the explicit or current SSH connection. */
+  /** Send tool input to the explicit or caller's default SSH connection. */
   writeCurrentConnection(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     return this.writeToConnection(selected.connectionId, request.input);
   }
 
-  /** Disconnect the explicit or current SSH connection. */
+  /** Disconnect the explicit or caller's default SSH connection. */
   async disconnectCurrentConnection(request) {
-    const selected = this.resolveConnection(request.connectionId);
+    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     return this.disconnect({ connectionId: selected.connectionId });
   }

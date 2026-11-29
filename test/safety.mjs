@@ -280,6 +280,25 @@ assert.equal(execution.value.host, "192.0.2.10");
 assert.equal(execution.value.cwd, "/root", "the interactive cwd travels with the result");
 assert.deepEqual(Object.keys(execution.value).sort(), ["commandId", "connectionId", "cwd", "durationMs", "exitCode", "finishedAt", "host", "redacted", "startedAt", "stderr", "stdout", "timedOut", "truncated"]);
 
+// The call above is the PANEL path (no caller): with a single connection it
+// falls back to it. An AGENT never takes that fallback — it runs on its OWN
+// default connection, and the panel's viewing pointer plays no part
+// (multi-agent scoping, step one).
+{
+  const second = { host: "192.0.2.20", port: 22, username: "root", sessions: new Set() };
+  service.connections.set("other", second);
+  const scope = service.agentScope();
+  scope.setDefaultConnection("agent-x", "other");
+  service.activeConnectionId = "active"; // the operator is looking at the first server
+  const agentRun = await service.executeCommand({ command: "uptime", agentKey: "agent-x" });
+  assert.equal(agentRun.ok, true);
+  assert.deepEqual(commandInvocation, { connectionId: "other", command: "uptime" }, "an agent's command lands on its own default, not on the watched connection");
+  const noDefault = await service.executeCommand({ command: "uptime", agentKey: "agent-new" });
+  assert.equal(noDefault.ok, false);
+  assert.equal(noDefault.error.code, "no-default-connection", "an agent without a default is told to open one, never handed another's");
+  assert.deepEqual(commandInvocation, { connectionId: "other", command: "uptime" }, "and nothing ran for it");
+}
+
 const registeredTools = [];
 service.registerTools({ tools: { register(tool) { registeredTools.push(tool); } } });
 assert.ok(registeredTools.some((tool) => tool.name === "ssh_exec"));

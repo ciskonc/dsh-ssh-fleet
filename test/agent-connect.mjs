@@ -254,23 +254,27 @@ function connection(id, overrides = {}) {
   service.profileConnect = async (request) => {
     service.profileConnectCalls = (service.profileConnectCalls ?? 0) + 1;
     assert.equal(request.profileId, "11111111-1111-1111-1111-111111111111");
-    assert.equal(request.reuseExisting, true, "an already-open connection for the same resource is reused, not duplicated");
+    assert.equal(request.reuseExisting, false, "multi-agent scoping: an agent never reuses a live connection for the same resource");
     // connectInternal always registers the live record before returning.
     service.connections.set("new-1", connection("new-1", { profileId: "11111111-1111-1111-1111-111111111111", sessions: new Set() }));
     return { ok: true, value: { connectionId: "new-1", host: "dev.example.test", port: 22, username: "deploy" } };
   };
   service.openSession = async (request) => {
     assert.equal(request.openedBy, "agent");
+    assert.equal(request.agentKey, "agent-main", "the terminal session records who opened it");
     return { ok: true, value: { sessionId: "s-new" } };
   };
-  const connected = await service.agentConnectProfile({ resource: "DEV" });
+  const connected = await service.agentConnectProfile({ resource: "DEV", agentKey: "agent-main" });
   assert.equal(connected.ok, true);
   assert.equal(connected.value.connectionId, "new-1");
   assert.equal(connected.value.name, "dev");
   assert.equal(connected.value.reused, false);
-  assert.equal(connected.value.terminalOpened, true, "the operator sees the machine the agent moved to");
-  assert.equal(typeof service.connections.get("new-1").agentRevealId, "string");
-  assert.equal(service.activeConnectionId, "new-1", "later connection-less tool calls land on the new machine");
+  assert.equal(connected.value.terminalOpened, true, "the agent's own new connection gets its own terminal");
+  assert.equal(typeof service.connections.get("new-1").agentRevealId, "string", "visibility: the panel can show the machine the agent connected to");
+  assert.equal(service.activeConnectionId, null, "decision 8: an agent's connect must not switch the terminal the panel is watching");
+  assert.equal(service.agentScope().ownerOf("new-1"), "agent-main", "the calling agent owns the new connection");
+  assert.equal(service.agentScope().defaultConnectionOf("agent-main"), "new-1", "and it is that agent's default, nobody else's");
+  assert.equal(service.agentScope().defaultConnectionOf("agent-other"), undefined);
 
   const unknown = await service.agentConnectProfile({ resource: "staging" });
   assert.equal(unknown.ok, false);
@@ -281,22 +285,35 @@ function connection(id, overrides = {}) {
   assert.equal(ambiguous.ok, false);
   assert.equal(ambiguous.error.code, "profile-ambiguous");
 
-  // Already-connected resource: reused, and no duplicate terminal is opened.
+  // Already-connected resource (someone else's live connection): the agent
+  // still opens its OWN connection; the live one is never reused or adopted.
   const reuseService = makeService({
     agentAutoConnect: true,
     connections: [["live-1", connection("live-1", { profileId: "33333333-3333-3333-3333-333333333333" })]]
   });
   reuseService.activeConnectionId = null;
-  reuseService.profileConnect = async () => ({ ok: true, value: { connectionId: "live-1", host: "10.1.0.1", port: 22, username: "root" } });
-  const reused = await reuseService.agentConnectProfile({ resource: "prod-1" });
+  reuseService.agentScope().setOwner("live-1", "agent-other");
+  const connectRequests = [];
+  reuseService.profileConnect = async (request) => {
+    connectRequests.push(request);
+    const id = `own-${connectRequests.length}`;
+    reuseService.connections.set(id, connection(id, { profileId: request.profileId, sessions: new Set() }));
+    return { ok: true, value: { connectionId: id, host: "10.1.0.1", port: 22, username: "root" } };
+  };
+  reuseService.openSession = async () => ({ ok: true, value: { sessionId: "s-own" } });
+  const reused = await reuseService.agentConnectProfile({ resource: "prod-1", agentKey: "agent-me" });
   assert.equal(reused.ok, true);
-  assert.equal(reused.value.reused, true);
-  assert.equal(reused.value.terminalOpened, false, "no second terminal for a resource that already has one");
-  assert.equal(reuseService.activeConnectionId, "live-1", "reuse still moves the agent binding to that machine");
-  const firstReveal = reuseService.connections.get("live-1").agentRevealId;
-  assert.equal(typeof firstReveal, "string", "a reused human session must still become visible");
-  await reuseService.agentConnectProfile({ resource: "prod-1" });
-  assert.notEqual(reuseService.connections.get("live-1").agentRevealId, firstReveal, "a later agent request can reopen a closed pane");
+  assert.equal(reused.value.connectionId, "own-1", "a brand-new connection, not the other agent's live one");
+  assert.equal(reused.value.reused, false, "reused is always false");
+  assert.equal(reused.value.terminalOpened, true, "the agent's own new connection gets its own terminal");
+  assert.equal(connectRequests.every((request) => request.reuseExisting === false), true);
+  assert.equal(reuseService.agentScope().ownerOf("live-1"), "agent-other", "the other agent's connection is left alone");
+  assert.equal(reuseService.agentScope().defaultConnectionOf("agent-me"), "own-1");
+  const firstReveal = reuseService.connections.get("own-1").agentRevealId;
+  assert.equal(typeof firstReveal, "string", "the new connection becomes visible to the browser");
+  await reuseService.agentConnectProfile({ resource: "prod-1", agentKey: "agent-me" });
+  assert.notEqual(reuseService.connections.get("own-2")?.agentRevealId, firstReveal, "a later agent request opens yet another connection with a fresh reveal token");
+  assert.equal(reuseService.agentScope().defaultConnectionOf("agent-me"), "own-2", "the latest connection becomes the default");
 
   const failedPty = makeService({ agentAutoConnect: true });
   failedPty.connections.set("previous", connection("previous"));
@@ -308,10 +325,10 @@ function connection(id, overrides = {}) {
   };
   failedPty.openSession = async () => ({ ok: false, error: { code: "shell-failed", message: "PTY refused" } });
   failedPty.disconnect = async ({ connectionId }) => { failedPty.connections.delete(connectionId); return { ok: true }; };
-  const invisible = await failedPty.agentConnectProfile({ resource: "dev" });
+  const invisible = await failedPty.agentConnectProfile({ resource: "dev", agentKey: "agent-x" });
   assert.equal(invisible.ok, false, "a connection without the promised terminal must fail");
   assert.equal(failedPty.connections.has("new-pty"), false, "a newly opened invisible transport is cleaned up");
-  assert.equal(failedPty.activeConnectionId, "previous", "the previous target is restored");
+  assert.equal(failedPty.agentScope().defaultConnectionOf("agent-x"), undefined, "a failed connect leaves no default behind");
 }
 
 // ── agent tool contract: output schemas accept the real service literals ────
@@ -323,35 +340,69 @@ function connection(id, overrides = {}) {
   const connectTool = tools.find((tool) => tool.name === "ssh_connect_profile");
   assert.ok(listTool && connectTool, "both tools are registered");
 
-  const listValue = JSON.parse(JSON.stringify({
+  // ssh_list now has two shapes (multi-agent scoping): the default per-agent
+  // rows, and detail:"full" carrying the complete list(). Both must satisfy
+  // the strict schema with every optional field both present and absent.
+  assert.ok(listTool && connectTool, "both tools are registered");
+
+  const fullValue = JSON.parse(JSON.stringify({
+    mode: "full",
+    agentKey: "agent-main",
+    defaultConnections: [],
     activeConnectionId: null,
     connections: [],
     resources: [{ profileId: "11111111-1111-1111-1111-111111111111", name: "dev", host: "dev.example.test", port: 2222, username: "deploy", connected: false }]
   }));
-  // The full ssh_list output schema predates this feature and uses a `oneOf`
-  // node the test-side validator cannot walk (DSH's runtime zod handles it
-  // fine). Pin the NEW field against the schema exactly as declared instead of
-  // re-describing it here.
   assert.deepEqual(
     validateJsonSchemaValue(
       { type: "object", additionalProperties: false, properties: { resources: listTool.output.schema.properties.resources } },
-      { resources: listValue.resources },
+      { resources: fullValue.resources },
       "value"
     ),
     [],
     "ssh_list.resources satisfies its declared tool-output schema"
   );
-  assert.deepEqual(validateJsonSchemaValue(listTool.output.schema, { activeConnectionId: null, connections: [] }, "value"), [], "the switch-off shape (no resources key) stays valid");
+  assert.deepEqual(validateJsonSchemaValue(listTool.output.schema, { mode: "full", agentKey: null, defaultConnections: [], activeConnectionId: null, connections: [] }, "value"), [], "the switch-off full shape (no resources key) stays valid");
+  assert.deepEqual(validateJsonSchemaValue(listTool.output.schema, { mode: "default", agentKey: null, defaultConnections: [], activeConnectionId: null }, "value"), [], "the default shape without any agent default stays valid");
+  const defaultValue = JSON.parse(JSON.stringify({
+    mode: "default",
+    agentKey: "agent-main",
+    defaultConnections: [{
+      connectionId: "c1", name: "dev", host: "dev.example.test", port: 22, username: "deploy",
+      owner: "you", mine: true, restrictedHost: false, ownerWorking: null, lastUsedAt: "2026-11-26T00:00:00.000Z", lastUsedAgoMs: 5
+    }],
+    activeConnectionId: "c1"
+  }));
+  assert.deepEqual(validateJsonSchemaValue(listTool.output.schema, defaultValue, "value"), [], "a default-mode row with every optional field satisfies the strict tool schema");
   const realAgentList = makeService({ agentAutoConnect: true, connections: [["agent-c", connection("agent-c", { sessions: new Set(["s1"]) })]] });
   realAgentList.sessions = new Map([["s1", { openedBy: "agent" }]]);
-  const actualListValue = JSON.parse(JSON.stringify((await realAgentList.list()).value));
-  assert.deepEqual(validateJsonSchemaValue(listTool.output.schema, actualListValue, "value"), [], "the actual agent-session list satisfies the strict tool schema");
+  realAgentList.agentScope().setDefaultConnection("agent-main", "agent-c");
+  const fullService = await realAgentList.listAgentView("agent-main", { detail: "full" });
+  // Register the same tools against a REAL service so execute() runs end to end.
+  const liveTools = [];
+  registerSshSessionTools({ tools: { register: (tool) => liveTools.push(tool) } }, realAgentList);
+  const liveListTool = liveTools.find((tool) => tool.name === "ssh_list");
+  const actualListValue = JSON.parse(JSON.stringify(await liveListTool.execute({ detail: "full" }, { agent: { id: "agent-main" } })));
+  assert.equal(actualListValue.mode, "full");
+  assert.equal(actualListValue.connections[0].owner, "agent-ent-main", "the full list carries the owner as a short agent label");
+  assert.deepEqual(validateJsonSchemaValue(listTool.output.schema, actualListValue, "value"), [], "the actual full list satisfies the strict tool schema");
   realAgentList.connections.get("agent-c").agentRevealId = "request-1";
-  const revealedListValue = JSON.parse(JSON.stringify((await realAgentList.list()).value));
+  const revealedListValue = JSON.parse(JSON.stringify(await liveListTool.execute({ detail: "full" }, { agent: { id: "agent-main" } })));
   assert.deepEqual(validateJsonSchemaValue(listTool.output.schema, revealedListValue, "value"), [], "a saved-resource reveal token also satisfies the strict tool schema");
-  const listRendered = listTool.output.render({}, listValue)[0].text;
+  const defaultActual = JSON.parse(JSON.stringify(await liveListTool.execute({}, { agent: { id: "agent-main" } })));
+  assert.equal(defaultActual.mode, "default");
+  assert.equal(defaultActual.defaultConnections.length, 1, "one row per agent default");
+  assert.equal(defaultActual.defaultConnections[0].mine, true);
+  assert.equal(defaultActual.defaultConnections[0].owner, "you");
+  assert.deepEqual(validateJsonSchemaValue(listTool.output.schema, defaultActual, "value"), [], "the actual default view satisfies the strict tool schema");
+  assert.equal(fullService.value.connections.length, 1);
+  const listRendered = listTool.output.render({}, fullValue)[0].text;
   assert.match(listRendered, /dev → deploy@dev\.example\.test:2222/);
   assert.match(listRendered, /ssh_connect_profile/);
+  const defaultRendered = listTool.output.render({}, defaultValue)[0].text;
+  assert.match(defaultRendered, /^\* dev: deploy@dev\.example\.test:22 — 归属 你 \(id: c1\)$/);
+  const emptyRendered = listTool.output.render({}, { mode: "default", agentKey: null, defaultConnections: [], activeConnectionId: null })[0].text;
+  assert.match(emptyRendered, /还没有任何 Agent 建立默认连接/);
 
   const connectValue = JSON.parse(JSON.stringify({
     connectionId: "c1", profileId: "11111111-1111-1111-1111-111111111111", name: "dev",
@@ -362,8 +413,10 @@ function connection(id, overrides = {}) {
   const connectRendered = connectTool.output.render({}, connectValue)[0].text;
   assert.match(connectRendered, /已连接保存的服务器「dev」/);
   assert.match(connectRendered, /可在右侧 SSH 面板查看/);
-  const reusedRendered = connectTool.output.render({}, { ...connectValue, reused: true })[0].text;
-  assert.match(reusedRendered, /复用了该服务器已有的连接/);
+  assert.match(connectRendered, /你的默认 SSH 连接/, "the result says the connection is the agent's own default");
+  assert.match(listTool.description, /OWN default connection|own default/i, "ssh_list describes per-agent defaults");
+  assert.match(connectTool.description, /never reused|always false/i, "ssh_connect_profile says connections are never reused");
+  assert.match(tools.find((tool) => tool.name === "ssh_connect").description, /YOUR default connection/i);
 }
 
 console.log("agent auto-connect: resolution, guidance, gating and tool contracts passed");

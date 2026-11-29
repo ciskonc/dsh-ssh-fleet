@@ -1309,9 +1309,13 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
       <div style={panelStyles.serverTabs}>
         {paneConnections.map((conn) => {
           const isActive = conn.connectionId === resolvedActiveConnectionId;
-          const isAgentTarget = conn.connectionId === ui.activeConnectionId;
+          // Multi-agent scoping: every agent has its own default connection, so
+          // there is no single "the agent's connection" any more. The badge
+          // marks a connection an AGENT opened (its owner); which terminal the
+          // operator is looking at is a separate thing and gets no badge.
+          const ownedByAgent = typeof conn.owner === "string" && conn.owner.length > 0;
           return (
-            <div key={conn.connectionId} style={{ ...panelStyles.serverTab, ...(isActive ? panelStyles.serverTabActive : {}), ...(isAgentTarget ? panelStyles.serverTabAgent : {}) }}>
+            <div key={conn.connectionId} style={{ ...panelStyles.serverTab, ...(isActive ? panelStyles.serverTabActive : {}), ...(ownedByAgent ? panelStyles.serverTabAgent : {}) }}>
               <button
                 type="button"
                 style={panelStyles.serverTabLabel}
@@ -1319,17 +1323,17 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
                   selectInView(viewId, conn.connectionId);
                   bindAgent(conn.connectionId);
                 }}
-                title={`${conn.username}@${conn.host}:${conn.port}${isAgentTarget ? t("（Agent 正在使用此连接）") : ""}`}
+                title={`${conn.username}@${conn.host}:${conn.port}${ownedByAgent ? t("（由 Agent 建立）") : ""}${conn.restrictedHost ? t("（单会话主机）") : ""}`}
               >
                 {conn.name || `${conn.username}@${conn.host}`}
               </button>
-              {isAgentTarget && (
+              {ownedByAgent && (
                 <span
                   style={panelStyles.agentBadge}
-                  data-dsh-ssh-ops-agent-target="true"
+                  data-dsh-ssh-ops-agent-owner={conn.owner}
                   role="img"
-                  title={t("Agent 的 ssh_exec / sftp_* / tunnel_* 默认作用于此连接；点击其他栏可切换")}
-                  aria-label={t("Agent 正在使用此连接")}
+                  title={t("此连接由 Agent 建立，是该 Agent 的默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。")}
+                  aria-label={t("由 Agent 建立")}
                 >
                   <IconRobot16 size={15} />
                 </span>

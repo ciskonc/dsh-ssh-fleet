@@ -44,7 +44,7 @@ export function registerSessionLogTools(ctx, service) {
         return [{ type: "text", text: lines.join("\n") }];
       }
     },
-    async execute(args) {
+    async execute(args, _exec) {
       const result = await service.sessionLogList();
       if (!result.ok) throw new Error(`ssh_session_log_list failed: ${result.error.message}`);
       const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 100);
@@ -75,7 +75,7 @@ export function registerSessionLogTools(ctx, service) {
         return [{ type: "text", text: lines.join("\n") + (value.stoppedEarly ? t("\n[到达命中上限，已停止]") : "") }];
       }
     },
-    async execute(args) {
+    async execute(args, _exec) {
       const data = await modelLogView(service, args.session_id);
       const query = String(args.query ?? "").toLowerCase();
       const maxHits = Math.min(Math.max(Number(args.max_hits) || 50, 1), 200);
@@ -117,7 +117,7 @@ export function registerSessionLogTools(ctx, service) {
         return [{ type: "text", text: value.data + tail }];
       }
     },
-    async execute(args) {
+    async execute(args, _exec) {
       const data = await modelLogView(service, args.session_id);
       let startOffset = Math.max(0, Math.min(Number(args.offset) || 0, data.length));
       // Do not split a UTF-8 character at an arbitrary cursor or page end.

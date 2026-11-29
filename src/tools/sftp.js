@@ -7,20 +7,21 @@
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { shellQuote } from "../safety.js";
 import { buildTrashCommand, parseSimpleDeleteCommand } from "../trash.js";
+import { agentKeyOf } from "../agent-scope.js";
 import { t } from "../i18n/core.js";
 import { posixLoginShell } from "../exec-cwd.js";
 import { askOperatorApproval } from "./ssh-session.js";
 
-const SSH_TARGET_DESCRIPTION = "SSH ID. In a bound workspace, use its server. Otherwise defaults to the active connection.";
+const SSH_TARGET_DESCRIPTION = "SSH ID. In a bound workspace, use its server (your own connection). Otherwise defaults to your own default connection (each agent has its own).";
 
 export function registerSftpTools(ctx, service) {
   /**
    * Resolve one SFTP request for the calling session (issue #38). When the
    * session's workspace is bound to a remote root, a relative path resolves
-   * under that root and an omitted connection_id means the bound server;
-   * otherwise the historical absolute-path/current-connection behavior is
-   * untouched. A path that escapes the bound root is refused here, before any
-   * I/O reaches the server.
+   * under that root and an omitted connection_id means the bound server
+   * (owned by the caller); otherwise an omitted connection_id means the
+   * caller's own default connection. A path that escapes the bound root is
+   * refused here, before any I/O reaches the server.
    */
   const resolveTarget = (exec, connectionId, path) => service.resolveRemoteToolPath({ connectionId, path }, exec);
   /** Second path of a rename must land on the same server as the first. */
@@ -34,15 +35,19 @@ export function registerSftpTools(ctx, service) {
   if (typeof ctx.on === "function") ctx.on("tools/pre-execute", (execution, next) => {
     if (execution?.name !== "sftp_delete") return typeof next === "function" ? next() : undefined;
     return (async () => {
+      const agentKey = agentKeyOf(execution);
       let preview;
       try {
         preview = await resolveTarget(execution, execution.arguments?.connection_id, execution.arguments?.path);
       } catch {
         return typeof next === "function" ? next() : undefined; // bad path: let the tool report the honest error
       }
-      const selected = service.resolveConnection(preview.connectionId);
+      // Resolve ONCE for this call and pin it: the body reuses the very same
+      // connection (decision 56), so no second resolution can drift.
+      const selected = service.resolveConnection(preview.connectionId, agentKey);
       if (!selected.ok) return { kind: "deny", reason: selected.error.message };
       const connectionId = selected.connectionId;
+      if (execution.callId !== undefined) service.pinResolvedConnection(execution.callId, connectionId, agentKey);
       const host = selected.connection?.host ?? connectionId;
       const command = `rm -rf ${shellQuote(preview.path)}`;
       const reason = t(`AI 请求删除 ${host} 上的：\n${preview.path}\n批准后优先执行移入回收站的可逆删除；拒绝则不会删除任何内容。`);
@@ -89,8 +94,9 @@ export function registerSftpTools(ctx, service) {
       }
     },
     async execute(args, exec) {
+      const agentKey = agentKeyOf(exec);
       const target = await resolveTarget(exec, args.connection_id, args.path);
-      const result = await service.sftpList({ connectionId: target.connectionId, path: target.path });
+      const result = await service.sftpList({ connectionId: target.connectionId, path: target.path, agentKey });
       if (!result.ok) throw new Error(`sftp_list failed: ${result.error.message}`);
       return result.value;
     }
@@ -122,8 +128,9 @@ export function registerSftpTools(ctx, service) {
       }
     },
     async execute(args, exec) {
+      const agentKey = agentKeyOf(exec);
       const target = await resolveTarget(exec, args.connection_id, args.path);
-      const result = await service.sftpReadFile({ connectionId: target.connectionId, path: target.path, maxBytes: args.max_bytes });
+      const result = await service.sftpReadFile({ connectionId: target.connectionId, path: target.path, maxBytes: args.max_bytes, agentKey });
       if (!result.ok) throw new Error(`sftp_read failed: ${result.error.message}`);
       return result.value;
     }
@@ -151,8 +158,9 @@ export function registerSftpTools(ctx, service) {
       }
     },
     async execute(args, exec) {
+      const agentKey = agentKeyOf(exec);
       const target = await resolveTarget(exec, args.connection_id, args.path);
-      const result = await service.sftpWriteFile({ connectionId: target.connectionId, path: target.path, data: Buffer.from(args.content, "utf8").toString("base64") });
+      const result = await service.sftpWriteFile({ connectionId: target.connectionId, path: target.path, data: Buffer.from(args.content, "utf8").toString("base64"), agentKey });
       if (!result.ok) throw new Error(`sftp_write failed: ${result.error.message}`);
       return result.value;
     }
@@ -170,8 +178,9 @@ export function registerSftpTools(ctx, service) {
       render(args, value) { return [{ type: "text", text: `Created directory ${value.path}` }]; }
     },
     async execute(args, exec) {
+      const agentKey = agentKeyOf(exec);
       const target = await resolveTarget(exec, args.connection_id, args.path);
-      const result = await service.sftpMkdir({ connectionId: target.connectionId, path: target.path });
+      const result = await service.sftpMkdir({ connectionId: target.connectionId, path: target.path, agentKey });
       if (!result.ok) throw new Error(`sftp_mkdir failed: ${result.error.message}`);
       return result.value;
     }
@@ -194,12 +203,16 @@ export function registerSftpTools(ctx, service) {
       }
     },
     async execute(args, exec) {
+      const agentKey = agentKeyOf(exec);
       // The pre-execute gate asked the operator and, on "allow", recorded a
       // voucher under this execution's id; it is consumed here exactly once.
       // In a remote workspace the ask always names the resolved absolute
-      // path, so the operator sees exactly what would be removed.
+      // path, so the operator sees exactly what would be removed. The
+      // connection is the one the gate pinned for this call, when present.
       const resolved = await resolveTarget(exec, args.connection_id, args.path);
-      const selected = service.resolveConnection(resolved.connectionId);
+      const pinned = exec?.callId !== undefined ? service.takePinnedConnection(exec.callId, agentKey) : null;
+      const targetConnectionId = pinned ?? resolved.connectionId;
+      const selected = service.resolveConnection(targetConnectionId, agentKey);
       if (!selected.ok) throw new Error(`sftp_delete failed: ${selected.error.message}`);
       const connectionId = selected.connectionId;
       const command = `rm -rf ${shellQuote(resolved.path)}`;
@@ -212,7 +225,7 @@ export function registerSftpTools(ctx, service) {
       // the path allows it; only a non-parseable path deletes for real.
       const shell = await service.resolveLoginShell(selected.connection);
       if (!posixLoginShell(shell)) {
-        const moved = await service.moveSftpToTrash(connectionId, resolved.path);
+        const moved = await service.moveSftpToTrash(connectionId, resolved.path, agentKey);
         if (!moved.ok) throw new Error(`sftp_delete failed: ${moved.error.message}`);
         return { path: resolved.path, trashPath: moved.value.trashPath };
       }
@@ -239,9 +252,10 @@ export function registerSftpTools(ctx, service) {
       render(args, value) { return [{ type: "text", text: `Renamed ${value.from} -> ${value.to}` }]; }
     },
     async execute(args, exec) {
+      const agentKey = agentKeyOf(exec);
       const file = await resolveTarget(exec, args.connection_id, args.from);
       const destination = await resolveTarget(exec, target(file, args.connection_id), args.to);
-      const result = await service.sftpRename({ connectionId: file.connectionId, from: file.path, to: destination.path });
+      const result = await service.sftpRename({ connectionId: file.connectionId, from: file.path, to: destination.path, agentKey });
       if (!result.ok) throw new Error(`sftp_rename failed: ${result.error.message}`);
       return result.value;
     }
@@ -264,8 +278,9 @@ export function registerSftpTools(ctx, service) {
       render(_args, value) { return [{ type: "text", text: `Uploaded ${value.bytes} bytes to ${value.target}${value.resumed ? ` (resumed at ${value.startOffset} bytes)` : ""}. Task: ${value.taskId}` }]; }
     },
     async execute(args, exec) {
+      const agentKey = agentKeyOf(exec);
       const target = await resolveTarget(exec, args.connection_id, args.remote_path);
-      const result = await service.sftpUploadLocalFile({ connectionId: target.connectionId, localPath: args.local_path, remotePath: target.path, resumeId: args.resume_id, signal: exec?.signal, ...(target.bound ? { remoteWorkspaceRoot: target.workspaceRoot } : {}) });
+      const result = await service.sftpUploadLocalFile({ connectionId: target.connectionId, localPath: args.local_path, remotePath: target.path, resumeId: args.resume_id, signal: exec?.signal, agentKey, ...(target.bound ? { remoteWorkspaceRoot: target.workspaceRoot } : {}) });
       if (!result.ok) throw new Error(`sftp_upload_file failed: ${result.error.message}`);
       return result.value;
     }
@@ -300,12 +315,14 @@ export function registerSftpTools(ctx, service) {
       }
     },
     async execute(args, exec) {
+      const agentKey = agentKeyOf(exec);
       const target = await resolveTarget(exec, args.connection_id, args.remote_path);
       const result = await service.sftpUploadDir({
         connectionId: target.connectionId,
         localPath: args.local_path,
         remotePath: target.path,
         signal: exec?.signal,
+        agentKey,
         ...(target.bound ? { remoteWorkspaceRoot: target.workspaceRoot } : {})
       });
       if (!result.ok) throw new Error(`sftp_upload_dir failed: ${result.error.message}`);
@@ -342,12 +359,14 @@ export function registerSftpTools(ctx, service) {
       }
     },
     async execute(args, exec) {
+      const agentKey = agentKeyOf(exec);
       const target = await resolveTarget(exec, args.connection_id, args.remote_path);
       const result = await service.sftpDownloadDir({
         connectionId: target.connectionId,
         remotePath: target.path,
         localPath: args.local_path,
-        signal: exec?.signal
+        signal: exec?.signal,
+        agentKey
       });
       if (!result.ok) throw new Error(`sftp_download_dir failed: ${result.error.message}`);
       return result.value;

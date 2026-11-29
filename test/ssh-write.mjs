@@ -103,6 +103,39 @@ function joined(writes) {
   assert.equal(ambiguous.error.code, "connection-selection-required");
 }
 
+// ── writeCurrentConnection for an AGENT: own default, own terminal, no borrowing ──
+// The block above exercises the PANEL path (no caller): its fallbacks are
+// unchanged. An agent never takes those fallbacks — without a connection_id it
+// writes to ITS OWN default connection only, and another agent's connection is
+// refused until borrowing exists (multi-agent scoping, step one).
+{
+  const service = makeService();
+  const a = attachSession(service, "conn-a", "sa");
+  const b = attachSession(service, "conn-b", "sb");
+  const scope = service.agentScope();
+  scope.setDefaultConnection("agent-1", "conn-a");
+  scope.setDefaultConnection("agent-2", "conn-b");
+
+  const own = service.writeCurrentConnection({ input: "whoami\r", agentKey: "agent-1" });
+  assert.equal(own.ok, true);
+  assert.equal(joined(a.writes), "whoami\r", "no connection_id: the agent writes to its own default");
+  assert.equal(joined(b.writes), "", "the other agent's terminal is untouched");
+  assert.equal(service.activeConnectionId, null, "and the panel's viewing pointer is not involved");
+
+  // Explicitly naming another agent's connection is not a shortcut around ownership.
+  const foreign = service.writeCurrentConnection({ connectionId: "conn-b", input: "reboot\r", agentKey: "agent-1" });
+  assert.equal(foreign.ok, false);
+  assert.equal(foreign.error.code, "borrow-required");
+  assert.equal(joined(b.writes), "", "nothing reached the borrowed-for terminal");
+
+  // An agent with no default of its own gets guidance, never someone else's terminal.
+  const none = service.writeCurrentConnection({ input: "ls\r", agentKey: "agent-3" });
+  assert.equal(none.ok, false);
+  assert.equal(none.error.code, "no-default-connection");
+  assert.equal(joined(a.writes), "whoami\r");
+  assert.equal(joined(b.writes), "");
+}
+
 // ── ensureSessionForWrite: live reuse vs lazy open ──
 {
   const service = makeService();

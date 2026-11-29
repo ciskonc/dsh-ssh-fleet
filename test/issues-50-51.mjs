@@ -98,16 +98,22 @@ test("SFTP trash move supports Windows-style SFTP home paths and refuses unsafe 
   assert.match(failure.error.message, /before retrying/);
 });
 
-test("approval cannot be reused if the active server changes before execution", async () => {
+test("a panel click after approval cannot retarget the approved deletion", async () => {
+  // Flipped semantics (multi-agent scoping): the gate resolves the connection
+  // ONCE and pins it for the call; the panel's viewing pointer no longer
+  // routes agent calls. So a click between approval and execution must not
+  // send the approved command anywhere else — it still runs on "one".
   const service = Object.create(SshOpsService.prototype);
   service.connections = new Map([["one", { id: "one", host: "one" }], ["two", { id: "two", host: "two" }]]);
   service.activeConnectionId = "one"; service.sessionDirectoryOf = () => ""; service.remoteBindingFor = () => undefined;
-  let ran = false; service.runPreparedExec = async () => { ran = true; throw new Error("must not run"); };
+  service.resolveLoginShell = async () => "bash";
+  const ran = [];
+  service.runPreparedExec = async (connectionId) => { ran.push(connectionId); return { ok: true, value: { exitCode: 0, stderr: "" } }; };
   const { tools, gate } = registered(registerSftpTools, service);
   const execution = { name: "sftp_delete", arguments: { path: "/tmp/a" }, agent: {}, callId: "switch" };
   await gate(execution, () => "next"); service.activeConnectionId = "two";
   const result = await tools.find((item) => item.name === "sftp_delete").execute(execution.arguments, execution);
-  assert.equal(result.blocked, true); assert.equal(ran, false);
+  assert.equal(result.blocked, undefined); assert.deepEqual(ran, ["one"], "the approved delete runs on the approved server only");
 });
 
 

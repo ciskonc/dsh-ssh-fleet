@@ -2,13 +2,16 @@
  * Agent tools for SSH port forwarding.
  */
 import { defineTool } from "@deepseek-ai/dsh-tools";
+import { agentKeyOf } from "../agent-scope.js";
+
+const CONNECTION_ID_DESCRIPTION = "SSH ID from ssh_connect. Default: your own default connection (each agent has its own).";
 
 export function registerTunnelTools(ctx, service) {
   ctx.tools.register(defineTool({
     name: "tunnel_start",
     description: "Start SSH forwarding and return a tunnel_id. Local (default): bind_addr:bind_port on DSH to remote_host:remote_port from the server. Remote: server listens on remote_host:remote_port and forwards to target_host:target_port on DSH. Dynamic: local SOCKS5 on bind_addr:bind_port, with destinations reached from the server.",
     parameters: {
-      connection_id: { type: "string", description: "SSH ID from ssh_connect. Default: active connection." },
+      connection_id: { type: "string", description: CONNECTION_ID_DESCRIPTION },
       kind: { type: "string", enum: ["local", "remote", "dynamic"], description: "Forward direction: 'local' (default), 'remote', or 'dynamic' (SOCKS5 proxy)." },
       bind_addr: { type: "string", description: "Local bind address (local kind), defaults to 127.0.0.1." },
       bind_port: { type: "integer", description: "Local bind port (local kind); 0 picks a free port." },
@@ -41,17 +44,18 @@ export function registerTunnelTools(ctx, service) {
         return [{ type: "text", text }];
       }
     },
-    async execute(args) {
+    async execute(args, exec) {
+      const agentKey = agentKeyOf(exec);
       let result;
       if (args.kind === "dynamic") {
-        result = await service.tunnelStartDynamic({ connectionId: args.connection_id, bindAddr: args.bind_addr, bindPort: args.bind_port });
+        result = await service.tunnelStartDynamic({ connectionId: args.connection_id, bindAddr: args.bind_addr, bindPort: args.bind_port, agentKey });
       } else if (args.kind === "remote") {
-        result = await service.tunnelStartRemote({ connectionId: args.connection_id, bindAddr: args.bind_addr, bindPort: args.bind_port, remoteHost: args.remote_host, remotePort: args.remote_port, targetHost: args.target_host ?? "127.0.0.1", targetPort: args.target_port });
+        result = await service.tunnelStartRemote({ connectionId: args.connection_id, bindAddr: args.bind_addr, bindPort: args.bind_port, remoteHost: args.remote_host, remotePort: args.remote_port, targetHost: args.target_host ?? "127.0.0.1", targetPort: args.target_port, agentKey });
       } else {
         if (args.remote_host === undefined || args.remote_port === undefined) {
           throw new Error("tunnel_start failed: remote_host and remote_port are required for the local kind");
         }
-        result = await service.tunnelStartLocal({ connectionId: args.connection_id, bindAddr: args.bind_addr, bindPort: args.bind_port, remoteHost: args.remote_host, remotePort: args.remote_port });
+        result = await service.tunnelStartLocal({ connectionId: args.connection_id, bindAddr: args.bind_addr, bindPort: args.bind_port, remoteHost: args.remote_host, remotePort: args.remote_port, agentKey });
       }
       if (!result.ok) throw new Error(`tunnel_start failed: ${result.error.message}`);
       return result.value;
@@ -60,9 +64,9 @@ export function registerTunnelTools(ctx, service) {
 
   ctx.tools.register(defineTool({
     name: "tunnel_list",
-    description: "List active forwards on the active or specified SSH connection.",
+    description: "List active forwards on your default or the specified SSH connection.",
     parameters: {
-      connection_id: { type: "string", description: "SSH ID from ssh_connect. Default: active connection." }
+      connection_id: { type: "string", description: CONNECTION_ID_DESCRIPTION }
     },
     output: {
       schema: {
@@ -87,8 +91,8 @@ export function registerTunnelTools(ctx, service) {
         return [{ type: "text", text: value.tunnels.map((t) => `${t.kind}: ${t.bindAddr}:${t.bindPort} -> ${t.remoteHost}:${t.remotePort} (${t.tunnelId})`).join("\n") }];
       }
     },
-    async execute(args) {
-      const result = await service.tunnelList({ connectionId: args.connection_id });
+    async execute(args, exec) {
+      const result = await service.tunnelList({ connectionId: args.connection_id, agentKey: agentKeyOf(exec) });
       if (!result.ok) throw new Error(`tunnel_list failed: ${result.error.message}`);
       return result.value;
     }
@@ -98,15 +102,15 @@ export function registerTunnelTools(ctx, service) {
     name: "tunnel_stop",
     description: "Stop a forward by tunnel_id from tunnel_list or tunnel_start.",
     parameters: {
-      connection_id: { type: "string", description: "SSH ID from ssh_connect. Default: active connection." },
+      connection_id: { type: "string", description: CONNECTION_ID_DESCRIPTION },
       tunnel_id: { type: "string", required: true, description: "The tunnel id returned by tunnel_start." }
     },
     output: {
       schema: { type: "object", additionalProperties: false, properties: { tunnelId: { type: "string", required: true }, stopped: { type: "boolean", required: true } } },
       render(args, value) { return [{ type: "text", text: `Stopped tunnel ${value.tunnelId}` }]; }
     },
-    async execute(args) {
-      const result = await service.tunnelStop({ connectionId: args.connection_id, tunnelId: args.tunnel_id });
+    async execute(args, exec) {
+      const result = await service.tunnelStop({ connectionId: args.connection_id, tunnelId: args.tunnel_id, agentKey: agentKeyOf(exec) });
       if (!result.ok) throw new Error(`tunnel_stop failed: ${result.error.message}`);
       return result.value;
     }

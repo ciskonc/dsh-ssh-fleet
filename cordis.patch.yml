@@ -1,5 +1,5 @@
-# dsh-ssh-ops bundle patch: registers the SSH ops plugin entry.
-# Install with: dsh plugin --profile web add dsh-ssh-ops
+# dsh-ssh-fleet bundle patch: registers the SSH fleet plugin entry.
+# Install with: dsh plugin --profile web add dsh-ssh-fleet
 - insert:
-    - id: ssh-ops
-      name: 'dsh-ssh-ops'
+    - id: ssh-fleet
+      name: 'dsh-ssh-fleet'

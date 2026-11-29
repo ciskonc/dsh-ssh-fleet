@@ -597,7 +597,19 @@ export default class SshOpsService extends TypertRemoteService {
     // name (header rewritten) before the first open. Every pair fails
     // independently and never blocks the service from starting.
     try {
+      // The migration must target the SAME root the storage backend serves:
+      // a profile patch can override dsh-storage-json's `root`, which no env
+      // variable can see. Ask the storage hub for the json backend and read
+      // its root; fall back to the env/home heuristic only when the hub is
+      // unavailable (tests, exotic assemblies).
+      let migrationRoot;
+      try {
+        const hub = this.ctx.get?.("storage") ?? this.ctx.storage;
+        const backend = hub?.backend?.get?.("json");
+        if (typeof backend?.root === "string" && backend.root.trim() !== "") migrationRoot = backend.root;
+      } catch {}
       const migratedDomains = migrateLegacyStorageDomains({
+        root: migrationRoot,
         log: (message) => this.ctx.logger?.warn?.(`[dsh-ssh-fleet] ${message}`)
       });
       if (migratedDomains > 0) this.ctx.logger?.warn?.(`[dsh-ssh-fleet] migrated ${migratedDomains} legacy storage domain(s)`);

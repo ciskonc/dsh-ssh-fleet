@@ -249,6 +249,12 @@ const SKILL_CONTENT = [
  */
 export function initDisclosure({ ctx, service, table }) {
   const stateBySession = new Map();
+  // Per-agent gates: restrictions bind to a concrete agent scope, and a
+  // resumed session gets a fresh agent that must be gated on its own. The
+  // WeakMap lets dead agents be collected; the Set keeps their gates
+  // reachable so the controller can still lift them on dispose.
+  const agentGates = new WeakMap();
+  const liveGates = new Set();
   // sessionId → pack ids the first-message rule suggested but did not
   // auto-release (auto-release switch off): the panel surfaces them.
   const suggestionsBySession = new Map();
@@ -283,7 +289,7 @@ export function initDisclosure({ ctx, service, table }) {
   const stateFor = (sessionKey) => {
     let state = stateBySession.get(sessionKey);
     if (state === undefined) {
-      state = { disposers: new Map(), scanned: false, released: new Set() };
+      state = { scanned: false, released: new Set() };
       stateBySession.set(sessionKey, state);
     }
     return state;
@@ -302,37 +308,71 @@ export function initDisclosure({ ctx, service, table }) {
 
   const restrictForAgent = (agent, names) => {
     const tools = agent?.ctx?.tools;
-    if (tools === undefined || typeof tools.restrict !== "function") return null;
+    if (tools === undefined || typeof tools.restrict !== "function") {
+      console.warn("[dsh-ssh-fleet] disclosure: agent.ctx.tools missing or restrict unavailable"); // i18n-ignore
+      return null;
+    }
     try {
       const disposer = tools.restrict({ deny: names });
-      return typeof disposer === "function" ? disposer : null;
-    } catch {
-      return null;
+            return typeof disposer === "function" ? disposer : null;
+    } catch (error) {
+        return null;
     }
   };
 
-  /** Apply the gate to one agent; idempotent per session. */
+  /** Deny list for one pack against one agent's visible registry. */
+  const packDenyNames = (agent, pack) => {
+    // Unregistered groups (operator-off tunnel/db) contribute no names.
+    const registered = typeof service?.registeredToolGroups === "object" && service.registeredToolGroups !== null ? service.registeredToolGroups : {};
+    if (pack.id === "db" && registered.dbTools === false) return [];
+    const visible = visibleNames(agent);
+    return pack.tools.filter((name) => visible === null ? true : visible.has(name));
+  };
+
+  /** (Re-)restrict every pack that is neither released nor already gated. */
+  const restrictMissingForAgent = (agent, sessionKey) => {
+    const state = stateFor(sessionKey);
+    let gate = agentGates.get(agent);
+    if (gate === undefined) {
+      gate = { disposers: new Map() };
+      agentGates.set(agent, gate);
+      liveGates.add(gate);
+    }
+    for (const pack of DISCLOSURE_PACKS) {
+      if (state.released.has(pack.id) || gate.disposers.has(pack.id)) continue;
+      const names = packDenyNames(agent, pack);
+      if (names.length === 0) continue;
+      const disposer = restrictForAgent(agent, names);
+      if (disposer !== null) gate.disposers.set(pack.id, disposer);
+    }
+  };
+
+  /** Apply the gate to one agent; idempotent per agent instance. */
   const enforceForAgent = async (agent) => {
     if (!enabled() || agent === null || agent === undefined) return;
     const sessionKey = normalizeDisclosureSessionId(agent?.id);
     if (sessionKey === "") return;
+    if (agentGates.has(agent)) {
+            return;
+    }
     const state = stateFor(sessionKey);
-    if (state.applied === true) return;
-    state.applied = true;
-    const persisted = await releasedFromStore(sessionKey);
-    for (const id of persisted) state.released.add(id);
-    const visible = visibleNames(agent);
+    const gate = { disposers: new Map() };
+    agentGates.set(agent, gate);
+    liveGates.add(gate);
+    // Restrict synchronously, BEFORE the awaited persistence read: the
+    // creation dispatch may not await async listeners, and the first prompt
+    // assembly must already see the families hidden. Everything not yet known
+    // to be released is denied now; persisted releases are reconciled right
+    // after and lift their restrictions.
     for (const pack of DISCLOSURE_PACKS) {
-      if (state.released.has(pack.id) || state.disposers.has(pack.id)) continue;
-      // Unregistered groups (operator-off tunnel/db) contribute no names.
-      const registered = typeof service?.registeredToolGroups === "object" && service.registeredToolGroups !== null ? service.registeredToolGroups : {};
-      const groupOn = pack.id !== "db" || registered.dbTools !== false;
-      if (!groupOn) continue;
-      const names = pack.tools.filter((name) => visible === null ? true : visible.has(name));
+      if (state.released.has(pack.id)) continue;
+      const names = packDenyNames(agent, pack);
       if (names.length === 0) continue;
       const disposer = restrictForAgent(agent, names);
-      if (disposer !== null) state.disposers.set(pack.id, disposer);
+      if (disposer !== null) gate.disposers.set(pack.id, disposer);
     }
+    const persisted = await releasedFromStore(sessionKey);
+    for (const id of persisted) await releaseForAgent(agent, [id], { persist: false });
     mountHintSection(agent);
   };
 
@@ -362,13 +402,14 @@ export function initDisclosure({ ctx, service, table }) {
     const sessionKey = normalizeDisclosureSessionId(agent?.id);
     if (sessionKey === "") return [];
     const state = stateFor(sessionKey);
+    const gate = agentGates.get(agent);
     const releasedNow = [];
     for (const id of packIds) {
       if (!PACK_IDS.includes(id) || state.released.has(id)) continue;
-      const disposer = state.disposers.get(id);
+      const disposer = gate?.disposers.get(id);
       if (typeof disposer === "function") {
         try { disposer(); } catch { /* already gone with the agent scope */ }
-        state.disposers.delete(id);
+        gate.disposers.delete(id);
       }
       state.released.add(id);
       releasedNow.push(id);
@@ -377,16 +418,23 @@ export function initDisclosure({ ctx, service, table }) {
     return releasedNow;
   };
 
-  const agentForSession = (sessionId) => {
+  const agentsForSession = (sessionId) => {
+    const sessionKey = normalizeDisclosureSessionId(sessionId);
+    const found = [];
+    const seen = new Set();
+    const push = (agent) => {
+      if (agent === null || agent === undefined || seen.has(agent)) return;
+      if (normalizeDisclosureSessionId(agent?.id) !== sessionKey) return;
+      seen.add(agent);
+      found.push(agent);
+    };
     try {
       const agents = ctx?.get?.("agents");
+      if (typeof agents?.list === "function") for (const agent of agents.list()) push(agent);
       const get = agents?.get;
-      if (typeof get !== "function") return null;
-      const live = typeof agents.list === "function" ? agents.list().find((agent) => agent?.id === sessionId) : undefined;
-      return live ?? get.call(agents, sessionId) ?? null;
-    } catch {
-      return null;
-    }
+      if (typeof get === "function") push(get.call(agents, sessionId));
+    } catch { /* registry unavailable */ }
+    return found;
   };
 
   /** session/event: the only legal decision window (design D2). */
@@ -405,9 +453,12 @@ export function initDisclosure({ ctx, service, table }) {
       const suggested = suggestPacksForText(userTexts[0]);
       if (suggested.length > 0) {
         if (autoRelease()) {
-          const agent = agentForSession(sessionId);
-          if (agent !== null && agent !== undefined) await releaseForAgent(agent, suggested, { persist: true });
-          else suggestionsBySession.set(sessionId, suggested);
+          const agents = agentsForSession(sessionId);
+          if (agents.length > 0) {
+            for (const agent of agents) await releaseForAgent(agent, suggested, { persist: true });
+          } else {
+            suggestionsBySession.set(sessionId, suggested);
+          }
         } else {
           suggestionsBySession.set(sessionId, suggested);
         }
@@ -417,9 +468,12 @@ export function initDisclosure({ ctx, service, table }) {
     const mentioned = userTexts.flatMap(mentionedPacksForText);
     const unique = [...new Set(mentioned)];
     if (unique.length === 0) return;
-    const agent = agentForSession(sessionId);
-    if (agent !== null && agent !== undefined) await releaseForAgent(agent, unique, { persist: true });
-    else suggestionsBySession.set(sessionId, unique);
+    const agents = agentsForSession(sessionId);
+    if (agents.length > 0) {
+      for (const agent of agents) await releaseForAgent(agent, unique, { persist: true });
+    } else {
+      suggestionsBySession.set(sessionId, unique);
+    }
   };
 
   /** Skill load path: the bundled fleet-ops skill unlocks both families. */
@@ -434,7 +488,10 @@ export function initDisclosure({ ctx, service, table }) {
   };
 
   const offAgentCreated = typeof ctx?.on === "function"
-    ? ctx.on("agent/created", (payload) => { void enforceForAgent(payload?.agent).catch(() => {}); })
+    // Return the promise so the serial creation dispatch awaits the enforce:
+    // the restriction must land before the first prompt assembly, or the
+    // model's initial tool catalog is resolved while every family is visible.
+    ? ctx.on("agent/created", (payload) => enforceForAgent(payload?.agent).catch(() => {}))
     : null;
   const offSessionEvent = typeof ctx?.on === "function"
     ? ctx.on("session/event", (session, event) => {
@@ -444,7 +501,9 @@ export function initDisclosure({ ctx, service, table }) {
       })
     : null;
   const offToolResult = typeof ctx?.on === "function"
-    ? ctx.on("tools/result", (payload, result) => { void handleToolResult(payload, result).catch(() => {}); })
+    ? ctx.on("tools/result", (payload, result) => {
+        void handleToolResult(payload, result).catch(() => {});
+      })
     : null;
 
   // Agents that predate this activation (resume after plugin reload): cover
@@ -486,10 +545,11 @@ export function initDisclosure({ ctx, service, table }) {
       const sessionKey = normalizeDisclosureSessionId(sessionId);
       if (sessionKey === "") return { ok: false, error: "invalid-session" };
       const wanted = Array.isArray(packs) ? packs.filter((id) => PACK_IDS.includes(id)) : [];
-      const agent = agentForSession(sessionId);
+      const agents = agentsForSession(sessionId);
       if (action === "release") {
-        if (agent !== null && agent !== undefined) await releaseForAgent(agent, wanted);
-        else {
+        if (agents.length > 0) {
+          for (const agent of agents) await releaseForAgent(agent, wanted);
+        } else {
           const state = stateFor(sessionKey);
           for (const id of wanted) state.released.add(id);
           await persistReleased(sessionKey, wanted);
@@ -497,14 +557,7 @@ export function initDisclosure({ ctx, service, table }) {
         suggestionsBySession.delete(sessionId);
       } else if (action === "rehide") {
         const state = stateFor(sessionKey);
-        for (const id of wanted) {
-          const disposer = state.disposers.get(id);
-          if (typeof disposer === "function") {
-            try { disposer(); } catch { /* scope gone */ }
-            state.disposers.delete(id);
-          }
-          state.released.delete(id);
-        }
+        for (const id of wanted) state.released.delete(id);
         // Persist the narrowed set (full replace, not merge).
         try {
           const previous = table.get(sessionKey);
@@ -514,13 +567,9 @@ export function initDisclosure({ ctx, service, table }) {
             updatedAt: new Date().toISOString()
           });
         } catch { /* best-effort */ }
-        // A live agent needs the restriction re-applied immediately.
-        if (agent !== null && agent !== undefined) {
-          state.applied = false;
-          stateBySession.delete(sessionKey);
-          stateFor(sessionKey);
-          await enforceForAgent(agent);
-        }
+        // Every live agent of the session needs the restriction re-applied
+        // (a boot-restored stale twin must not shadow the active one).
+        for (const agent of agents) restrictMissingForAgent(agent, sessionKey);
       } else {
         return { ok: false, error: "invalid-action" };
       }
@@ -529,12 +578,13 @@ export function initDisclosure({ ctx, service, table }) {
     dispose() {
       if (disposed) return;
       disposed = true;
-      for (const state of stateBySession.values()) {
-        for (const disposer of state.disposers.values()) {
+      for (const gate of liveGates) {
+        for (const disposer of gate.disposers.values()) {
           try { disposer(); } catch { /* scope gone */ }
         }
-        state.disposers.clear();
+        gate.disposers.clear();
       }
+      liveGates.clear();
       stateBySession.clear();
       suggestionsBySession.clear();
       try { offAgentCreated?.(); } catch { /* ignore */ }
@@ -547,11 +597,15 @@ export function initDisclosure({ ctx, service, table }) {
 /** Register the bundled `fleet-ops` skill (global layer, no name collisions). */
 export function registerFleetOpsSkill(ctx) {
   const skills = typeof ctx?.get === "function" ? ctx.get("skills") : ctx?.skills;
-  if (skills === null || skills === undefined || typeof skills.registerProvider !== "function") return null;
+  if (skills === null || skills === undefined || typeof skills.registerProvider !== "function") {
+    return null;
+  }
   try {
-    const dispose = skills.registerProvider(() => ({
+    const dispose = skills.registerProvider(() => {
+      return {
       name: "dsh-ssh-fleet",
-      list: async () => [{
+      list: async () => {
+        return [{
         name: SKILL_NAME,
         description: "解锁 dsh-ssh-fleet 的高级工具族（远程运维 / 数据库）。Unlock Fleet's advanced tool families.", // i18n-ignore
         invocation: { modelInvocable: true, userInvocable: true },
@@ -559,20 +613,24 @@ export function registerFleetOpsSkill(ctx) {
         provider: "dsh-ssh-fleet",
         rank: 300,
         locator: { name: SKILL_NAME }
-      }],
-      get: async (name) => name === SKILL_NAME
-        ? {
+      }];
+      },
+      get: async (candidate) => {
+        if (candidate?.name !== SKILL_NAME) return undefined;
+        return {
             name: SKILL_NAME,
             description: "解锁 dsh-ssh-fleet 的高级工具族（远程运维 / 数据库）。Unlock Fleet's advanced tool families.", // i18n-ignore
             invocation: { modelInvocable: true, userInvocable: true },
             source: "custom",
             provider: "dsh-ssh-fleet",
             content: SKILL_CONTENT
-          }
-        : undefined
-    }));
+          };
+      }
+      };
+    });
     return typeof dispose === "function" ? dispose : null;
-  } catch {
+  } catch (cause) {
+    console.warn(`[dsh-ssh-fleet] disclosure: fleet-ops provider registration threw: ${cause}`); // i18n-ignore
     return null;
   }
 }

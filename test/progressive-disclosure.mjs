@@ -136,7 +136,7 @@ test("fresh agent gets both packs restricted with intersected names", async () =
   agents.byId.set(agent.id, agent);
   ctx.emit("agent/created", { agent, source: "fresh" });
   await settle();
-  const denied = agent.restrictions.flatMap((entry) => entry.deny);
+  const denied = agent.restrictions.flatMap((entry) => entry.lifted ? [] : entry.deny);
   assert.equal(agent.restrictions.length, 2);
   assert.deepEqual(denied.filter((name) => name === "ssh_exec"), []);
   assert.ok(denied.includes("ssh_write"));
@@ -153,7 +153,7 @@ test("restrict throws when a pack names an unregistered tool: deny list shrinks,
   agents.byId.set(agent.id, agent);
   ctx.emit("agent/created", { agent, source: "fresh" });
   await settle();
-  const denied = agent.restrictions.flatMap((entry) => entry.deny);
+  const denied = agent.restrictions.flatMap((entry) => entry.lifted ? [] : entry.deny);
   assert.deepEqual(denied.filter((name) => name.startsWith("db_")), []);
   assert.ok(denied.includes("ssh_write"));
   controller.dispose();
@@ -232,12 +232,35 @@ test("resume honours persisted releases: only the still-gated pack is restricted
   agents.byId.set(agent.id, agent);
   ctx.emit("agent/created", { agent, source: "resume" });
   await settle();
-  const denied = agent.restrictions.flatMap((entry) => entry.deny);
+  const denied = agent.restrictions.flatMap((entry) => entry.lifted ? [] : entry.deny);
   assert.deepEqual(denied.filter((name) => name.startsWith("db_")), []);
   assert.ok(denied.includes("ssh_write"));
   const described = await controller.describe(agent.id);
   assert.equal(described.packs.find((pack) => pack.id === "db")?.released, true);
   assert.equal(described.packs.find((pack) => pack.id === "remote-ops")?.released, false);
+  controller.dispose();
+});
+
+test("a resumed agent of a gated session is gated on its own", async () => {
+  const { ctx, agents } = makeCtx();
+  const controller = initDisclosure({ ctx, service: makeService(), table: makeTable() });
+  const sessionKey = "33333333-3333-4333-8333-333333333333";
+  const bootAgent = makeAgent({ id: `session-${sessionKey}` });
+  agents.byId.set(bootAgent.id, bootAgent);
+  ctx.emit("agent/created", { agent: bootAgent, source: "fresh" });
+  await settle();
+  assert.equal(bootAgent.restrictions.length, 2);
+  // The browser resume swaps in a fresh agent instance for the same session.
+  const resumedAgent = makeAgent({ id: `session-${sessionKey}` });
+  agents.byId.set(resumedAgent.id, resumedAgent);
+  ctx.emit("agent/created", { agent: resumedAgent, source: "resume" });
+  await settle();
+  assert.equal(resumedAgent.restrictions.length, 2);
+  assert.equal(resumedAgent.restrictions.every((entry) => entry.lifted === false), true);
+  // Re-enforcing the already-gated instances stays a no-op.
+  ctx.emit("agent/created", { agent: bootAgent, source: "resume" });
+  await settle();
+  assert.equal(bootAgent.restrictions.length, 2);
   controller.dispose();
 });
 

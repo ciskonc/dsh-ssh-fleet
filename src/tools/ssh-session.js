@@ -18,7 +18,6 @@ export function execPolicyLabel(mode) {
 
 /** connection_id parameter description: every agent has its own default. */
 const CONNECTION_ID_DESCRIPTION = "SSH ID. Default: your own default connection (each agent has its own).";
-const CONNECTION_ID_DESCRIPTION_LIST = "SSH ID from ssh_connect or ssh_list. Default: your own default connection (each agent has its own).";
 
 /**
  * Ask the operator through the host's approval channel. Returns the raw

@@ -914,7 +914,8 @@ export const en = {
   "区分大小写：已关闭": "Case sensitive: off",
   "恢复默认": "Restore defaults",
   // ── multi-agent connection ownership (step one) ──────────────────────────
-  "未知": "unknown",
+  // ("未知" lives with the other 未/无 entries above; the v0.4.14 merge had
+  // left a second copy here, which eslint rejects as a duplicate key.)
   "${seconds} 秒": "${seconds}s",
   "${minutes} 分钟": "${minutes}m",
   "${hours} 小时": "${hours}h",

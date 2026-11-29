@@ -1,10 +1,18 @@
 /**
- * Minimal SCP legacy-protocol helpers. They deliberately support one regular
- * file only: directory traversal and metadata preservation remain SFTP jobs.
+ * Minimal SCP legacy-protocol helpers. The panel channel buffers one regular
+ * file in memory; the agent-tool channel (scpUploadFromFile / scpDownloadToFile)
+ * streams straight to disk so large files never sit in the heap. Directory
+ * traversal and metadata preservation remain SFTP jobs.
  */
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import path from "node:path";
+import { once } from "node:events";
 import { shellQuote } from "./safety.js";
 
 const CONTROL_CHAR_RE = /[\0\r\n]/;
+const DEFAULT_SCP_TIMEOUT_MS = 120000;
 
 export function scpCommand(direction, remotePath) {
   if (typeof remotePath !== "string" || remotePath.length === 0 || CONTROL_CHAR_RE.test(remotePath)) {
@@ -28,14 +36,25 @@ class ScpReader {
     this.waiters = [];
     this.failure = null;
     this.closed = false;
-    this.timer = setTimeout(() => this.finish(new Error("SCP transfer timed out")), timeoutMs);
+    this.timeoutMs = timeoutMs;
+    // Idle-based watchdog: a transfer may legitimately run for minutes as long
+    // as data keeps arriving, so the timer re-arms on every chunk instead of
+    // one absolute deadline. unref keeps a hung timer from holding the loop.
+    this.arm();
     stream.on("data", (chunk) => this.push(Buffer.from(chunk)));
     stream.on("error", (error) => this.finish(error));
     stream.on("close", () => this.finish());
   }
 
+  arm() {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.finish(new Error("SCP transfer timed out")), this.timeoutMs);
+    this.timer.unref?.();
+  }
+
   push(chunk) {
     if (this.closed || chunk.length === 0) return;
+    this.arm();
     this.chunks.push(chunk);
     this.flush();
   }
@@ -159,6 +178,111 @@ export async function scpDownload(stream, maxBytes) {
     await expectAck(reader);
     stream.write(Buffer.from([0]));
     return { bytes: header.size, data, truncated: false };
+  } finally {
+    reader.finish();
+  }
+}
+
+/** Backpressure-aware pump of one local file into the SSH channel. */
+async function pumpFile(stream, filePath) {
+  const rs = createReadStream(filePath, { highWaterMark: 256 * 1024 });
+  for await (const chunk of rs) {
+    if (!stream.write(chunk)) {
+      await new Promise((resolve, reject) => {
+        const cleanup = () => {
+          stream.off("drain", onDrain);
+          stream.off("close", onClose);
+          stream.off("error", onError);
+        };
+        const onDrain = () => { cleanup(); resolve(); };
+        const onClose = () => { cleanup(); reject(new Error("SSH channel closed during SCP transfer")); };
+        const onError = (error) => { cleanup(); reject(error); };
+        stream.once("drain", onDrain);
+        stream.once("close", onClose);
+        stream.once("error", onError);
+      });
+    }
+  }
+}
+
+/**
+ * Upload one local regular file to a fresh `scp -t` channel. Single file by
+ * design: recursive trees stay an SFTP job (see the module header).
+ */
+export async function scpUploadFromFile(stream, localPath, remotePath, { timeoutMs = DEFAULT_SCP_TIMEOUT_MS } = {}) {
+  const stat = await fsp.stat(localPath).catch((error) => {
+    throw new Error(`local_path "${localPath}" is not accessible: ${error.message}`);
+  });
+  if (!stat.isFile()) throw new Error(`local_path "${localPath}" is not a regular file; SCP transfers cover one file`);
+  const reader = new ScpReader(stream, timeoutMs);
+  try {
+    await expectAck(reader);
+    const name = scpFileName(remotePath);
+    stream.write(Buffer.from(`C0644 ${stat.size} ${name}\n`, "utf8"));
+    await expectAck(reader);
+    await pumpFile(stream, localPath);
+    stream.write(Buffer.from([0]));
+    await expectAck(reader);
+    return { bytes: stat.size, name };
+  } finally {
+    reader.finish();
+  }
+}
+
+/**
+ * Download one remote regular file from a fresh `scp -f` channel straight to
+ * disk. A directory source or an over-limit size is a hard failure (the agent
+ * cannot use a truncated binary), unlike the in-memory panel channel which
+ * reports truncation.
+ */
+export async function scpDownloadToFile(stream, remotePath, localPath, { maxBytes = 2147483648, timeoutMs = DEFAULT_SCP_TIMEOUT_MS } = {}) {
+  const reader = new ScpReader(stream, timeoutMs);
+  try {
+    // scp -f waits for the client to request the first entry.
+    stream.write(Buffer.from([0]));
+    let header = null;
+    while (header === null) {
+      const line = await reader.line();
+      if (line.startsWith("T")) {
+        // Acknowledge optional timestamp records so a normal OpenSSH sender continues.
+        stream.write(Buffer.from([0]));
+        continue;
+      }
+      if (line.startsWith("D")) {
+        throw new Error(`"${remotePath}" is a remote directory; SCP transfers cover one regular file`);
+      }
+      const match = /^C([0-7]{4}) ([0-9]+) ([^\r\n]+)$/.exec(line);
+      if (!match) throw new Error(`unsupported SCP file header: ${line}`);
+      header = { mode: match[1], size: Number(match[2]), name: match[3] };
+    }
+    if (!Number.isSafeInteger(header.size)) throw new Error("SCP file size is invalid");
+    if (header.size > maxBytes) {
+      throw new Error(`"${remotePath}" declares ${header.size} bytes — over the ${maxBytes}-byte SCP download limit`);
+    }
+    stream.write(Buffer.from([0])); // ack the entry line
+    const target = path.resolve(localPath);
+    await fsp.mkdir(path.dirname(target), { recursive: true });
+    const ws = fs.createWriteStream(target);
+    try {
+      let received = 0;
+      while (received < header.size) {
+        const chunk = await reader.read(Math.min(header.size - received, 256 * 1024));
+        if (!ws.write(chunk)) await once(ws, "drain");
+        received += chunk.length;
+      }
+      await new Promise((resolve, reject) => ws.end((error) => (error ? reject(error) : resolve())));
+    } catch (error) {
+      try { ws.destroy(); } catch { /* already gone */ }
+      throw error;
+    }
+    const status = (await reader.read(1))[0];
+    if (status !== 0) throw new Error((await reader.line()).trim() || `remote SCP failed with status ${status}`);
+    stream.write(Buffer.from([0]));
+    try {
+      const mode = parseInt(header.mode, 8);
+      if (Number.isFinite(mode) && mode > 0) await fsp.chmod(target, mode & 0o777);
+    } catch { /* mode is cosmetic on most local filesystems */ }
+    return { bytes: header.size, name: header.name };
   } finally {
     reader.finish();
   }

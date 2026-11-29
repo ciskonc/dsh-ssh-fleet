@@ -21,7 +21,7 @@ import { z } from "zod";
 import { assessShellCommand, normalizeAllowList, normalizeExactRules, normalizePolicy, shellQuote, CATEGORY_DELETE_FILES, ALL_CATEGORY_KEYS, CATEGORY_LABELS } from "./safety.js";
 import { EXEC_CWD_ERROR_PREFIX, buildCwdAwareCommand, execEchoWarning, extractExecCwd, posixLoginShell } from "./exec-cwd.js";
 import { buildTrashCommand, parseSimpleDeleteCommand, parseTrashOutput } from "./trash.js";
-import { scpCommand, scpDownload, scpUpload } from "./scp.js";
+import { scpCommand, scpDownload, scpDownloadToFile, scpUpload, scpUploadFromFile } from "./scp.js";
 import { redactForModel } from "./redact.js";
 import { isTransientConnectError } from "./net-errors.js";
 import { isIdentMismatchError, withRepairedBanner } from "./ssh-banner.js";
@@ -70,6 +70,7 @@ import {
 } from "./remote-workspace.js";
 import { registerSshSessionTools } from "./tools/ssh-session.js";
 import { registerSftpTools } from "./tools/sftp.js";
+import { registerScpTools } from "./tools/scp.js";
 import { registerTunnelTools } from "./tools/tunnel.js";
 import { registerBatchTools } from "./tools/batch.js";
 import { registerDbTools } from "./tools/db.js";
@@ -5169,6 +5170,55 @@ export default class SshOpsService extends TypertRemoteService {
     }
   }
 
+  /**
+   * Agent-tool SCP upload: one local regular file streamed straight to disk on
+   * the wire (no heap buffering). Connection resolves through the per-agent
+   * routing — explicit, pinned, or the caller's own default — exactly like
+   * executeCommand, so a foreign connection answers with borrow-required.
+   */
+  async scpUploadTool(request) {
+    const selected = this.resolveCallConnection(request, request?.agentKey ?? null);
+    if (!selected.ok) return selected;
+    let stream;
+    try {
+      stream = await this.openScpChannel(selected.connection, scpCommand("t", request.remotePath));
+      const result = await scpUploadFromFile(stream, request.localPath, request.remotePath);
+      return {
+        ok: true,
+        value: { connectionId: selected.connectionId, host: selected.connection.host, remotePath: request.remotePath, bytes: result.bytes }
+      };
+    } catch (error) {
+      return { ok: false, error: fail("scp-upload-failed", `${request.remotePath}: ${stream?.scpStderr?.trim() || error.message}`) };
+    } finally {
+      try { stream?.close(); } catch { /* already gone */ }
+    }
+  }
+
+  /** Agent-tool SCP download: one remote file streamed straight to local disk. */
+  async scpDownloadTool(request) {
+    const selected = this.resolveCallConnection(request, request?.agentKey ?? null);
+    if (!selected.ok) return selected;
+    let stream;
+    try {
+      stream = await this.openScpChannel(selected.connection, scpCommand("f", request.remotePath));
+      const result = await scpDownloadToFile(stream, request.remotePath, request.localPath, { maxBytes: request.maxBytes });
+      return {
+        ok: true,
+        value: {
+          connectionId: selected.connectionId,
+          host: selected.connection.host,
+          remotePath: request.remotePath,
+          localPath: request.localPath,
+          bytes: result.bytes
+        }
+      };
+    } catch (error) {
+      return { ok: false, error: fail("scp-download-failed", `${request.remotePath}: ${stream?.scpStderr?.trim() || error.message}`) };
+    } finally {
+      try { stream?.close(); } catch { /* already gone */ }
+    }
+  }
+
   /** Create a remote directory (mkdir -p semantics via mkdir + stat). */
   async sftpMkdir(request) {
     const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
@@ -6213,6 +6263,7 @@ export default class SshOpsService extends TypertRemoteService {
     // function, so the tools reach service methods through this argument).
     registerSshSessionTools(ctx, this);
     registerSftpTools(ctx, this);
+    registerScpTools(ctx, this);
     const groups = this.configuredToolGroups();
     if (groups.tunnelTools) registerTunnelTools(ctx, this);
     registerBatchTools(ctx, this);

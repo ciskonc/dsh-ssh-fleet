@@ -70,14 +70,16 @@ export const DISCLOSURE_PACKS = Object.freeze([
       "sftp_upload_file",
       "sftp_upload_dir",
       "sftp_download_dir",
+      "scp_upload",
+      "scp_download",
       "tunnel_start",
       "tunnel_list",
       "tunnel_stop"
     ]),
     keywords: Object.freeze([
       "服务器", "部署", "上线", "生产环境", "vps", "跳板", "systemd", "journalctl", // i18n-ignore
-      "nginx", "docker", "运维", "隧道", "远程主机", "sftp", "scp 上传", "scp 下载", // i18n-ignore
-      "把文件传", "从服务器下载", "server", "deploy", "production", "ops" // i18n-ignore
+      "nginx", "docker", "运维", "隧道", "远程主机", "sftp", "scp", "上传到", "下载到", // i18n-ignore
+      "把文件传", "从服务器下载", "server", "deploy", "production", "ops", "upload", "download" // i18n-ignore
     ])
   },
   {

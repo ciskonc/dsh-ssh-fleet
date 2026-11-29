@@ -124,7 +124,7 @@ assert.equal(privateKeyProblem(OPENSSH_KEY, ""), null, "an unencrypted key needs
   if (probe.error) {
     console.log("ssh-keygen unavailable — skipping generated-key encryption cases");
   } else {
-    const dir = mkdtempSync(join(tmpdir(), "dsh-ssh-ops-key-"));
+    const dir = mkdtempSync(join(tmpdir(), "dsh-ssh-fleet-key-"));
     try {
       execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "secret123", "-f", join(dir, "enc"), "-C", "t"], { stdio: "pipe" });
       execFileSync("ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", join(dir, "plain"), "-C", "t"], { stdio: "pipe" });

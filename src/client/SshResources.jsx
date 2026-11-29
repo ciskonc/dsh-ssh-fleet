@@ -15,8 +15,8 @@ import { inspectInstallation } from "./update-guidance.js";
 
 /** Injected at build time from package.json (scripts/build-client.mjs). */
 // eslint-disable-next-line no-undef
-const PLUGIN_VERSION = typeof __DSH_SSH_OPS_VERSION__ === "string" ? __DSH_SSH_OPS_VERSION__ : "dev";
-const GITHUB_URL = "https://github.com/caoyiwei850/dsh-ssh-ops";
+const PLUGIN_VERSION = typeof __DSH_SSH_FLEET_VERSION__ === "string" ? __DSH_SSH_FLEET_VERSION__ : "dev";
+const GITHUB_URL = "https://github.com/ciskonc/dsh-ssh-fleet";
 
 /** GitHub mark (octicon, 16px, fill). */
 function GitHubMarkIcon() {
@@ -237,7 +237,7 @@ function ResourceEditor({ initial, groups, profiles, sharedCredentials = [], cre
   const primaryConfigured = initial?.credentialConfigured;
   return (
     <div style={styles.backdrop} onClick={busy ? undefined : onClose}>
-      <div className="dsh-ssh-ops-resource-modal" style={{ ...styles.dialog, width: 520 }} onClick={(event) => event.stopPropagation()}>
+      <div className="dsh-ssh-fleet-resource-modal" style={{ ...styles.dialog, width: 520 }} onClick={(event) => event.stopPropagation()}>
         <div style={styles.dialogTitle}>{form.profileId ? t("编辑 SSH 资源") : t("新增 SSH 资源")}</div>
         {/* Two fixed tabs, no sliding thumb: the thumb is sized for the
             three-tab settings strip and a half-width one reads as a stray box
@@ -377,7 +377,7 @@ function Check({ label, checked, onChange }) {
 }
 
 function ImportSourceDialog({ onSelect, onClose }) {
-  return <div style={styles.backdrop}><div className="dsh-ssh-ops-resource-modal" style={styles.dialog} role="dialog" aria-modal="true" aria-label={t("导入服务器")}>
+  return <div style={styles.backdrop}><div className="dsh-ssh-fleet-resource-modal" style={styles.dialog} role="dialog" aria-modal="true" aria-label={t("导入服务器")}>
     <div style={styles.dialogTitle}>{t("导入服务器")}</div>
     <div style={styles.actions}>
       <button type="button" onClick={onClose} style={styles.secondary}>{t("取消")}</button>
@@ -427,7 +427,7 @@ function OpenSshImportDialog({ api, groups, profiles, onClose, onImported }) {
     const saved = savedByName.get(alias);
     return saved?.host !== target.host || saved?.port !== target.port || saved?.username !== target.username;
   });
-  return <div style={styles.backdrop}><div className="dsh-ssh-ops-resource-modal" style={styles.dialog} role="dialog" aria-modal="true" aria-label={t("从 SSH 配置导入")}>
+  return <div style={styles.backdrop}><div className="dsh-ssh-fleet-resource-modal" style={styles.dialog} role="dialog" aria-modal="true" aria-label={t("从 SSH 配置导入")}>
     <div style={styles.dialogTitle}>{t("从 SSH 配置导入")}</div>
     <p style={styles.hint}>{t("读取 DSH 宿主的 ~/.ssh/config。导入后请在服务器设置中补填密码或私钥。")}</p>
     {!preview && !error && <div role="status">{t("处理中…")}</div>}
@@ -510,7 +510,7 @@ function ResourceBackupDialog({ mode, api, onClose, onImported }) {
     } catch (cause) { setError(cause?.message ?? t("备份操作失败。")); }
     finally { setBusy(false); }
   };
-  return <div style={styles.backdrop}><div className="dsh-ssh-ops-resource-modal" style={styles.dialog} role="dialog" aria-modal="true" aria-label={mode === "export" ? t("导出服务器") : t("导入服务器")}>
+  return <div style={styles.backdrop}><div className="dsh-ssh-fleet-resource-modal" style={styles.dialog} role="dialog" aria-modal="true" aria-label={mode === "export" ? t("导出服务器") : t("导入服务器")}>
     <div style={styles.dialogTitle}>{mode === "export" ? t("导出服务器") : t("导入服务器")}</div>
     <p style={styles.hint}>{mode === "export" ? t("备份包含服务器配置、分组、共享凭据、密码、私钥和已信任的主机指纹。文件使用口令加密；忘记口令将无法恢复。") : t("导入会新增服务器和凭据，相同名称的分组会复用，不会覆盖现有服务器。可选择跳过重复服务器；主机指纹冲突时会拒绝导入。")}</p>
     <p style={styles.hint}>{t("备份不包含数据库连接、全局 AI 策略或本机工作区绑定。")}</p>
@@ -537,7 +537,7 @@ function SharedCredentialEditor({ initial, credentials, api, onClose, onSaved })
     try { const text = await file.text(); if (!text.trim()) throw new Error(t("所选私钥文件为空")); const problem = privateKeyProblem(text); if (problem) throw new Error(problem); setSecret(text); setError(null); } catch (cause) { setError(cause?.message ?? t("无法读取私钥文件")); }
   };
   const save = async () => { if (!name.trim()) return setError(t("请填写凭据名称")); if (authKind === "key" && secret) { const problem = privateKeyProblem(secret, passphrase); if (problem) return setError(problem); } setBusy(true); try { const saved = await api.credentialSave({ ...(initial?.credentialId ? { credentialId: initial.credentialId } : {}), name: name.trim(), authKind }); const ref = authKind === "password" ? saved.credentialRefs.password : saved.credentialRefs.privateKey; if (secret) await credentialWrite(credentials, ref, secret); if (authKind === "key" && passphrase) await credentialWrite(credentials, saved.credentialRefs.passphrase, passphrase); const secondaryRef = authKind === "password" ? saved.credentialRefs.privateKey : saved.credentialRefs.password; if (secondary.trim()) await credentialWrite(credentials, secondaryRef, secondary); await onSaved(); onClose(); } catch (cause) { setError(cause?.message ?? String(cause)); } finally { setBusy(false); } };
-  return <div style={styles.backdrop} onClick={onClose}><div className="dsh-ssh-ops-resource-modal" style={styles.dialog} onClick={(event) => event.stopPropagation()} onDragOver={(event) => { if (authKind === "key") event.preventDefault(); }} onDrop={(event) => { if (authKind !== "key") return; event.preventDefault(); importKey(event.dataTransfer.files?.[0]); }}><div style={styles.dialogTitle}>{initial ? t("编辑共享凭据") : t("新增共享凭据")}</div><Field label={t("名称")}><input value={name} onChange={(event) => setName(event.target.value)} placeholder={t("生产环境运维私钥")} style={styles.input} /></Field><Field label={t("认证方式")}><select value={authKind} onChange={(event) => setAuthKind(event.target.value)} style={styles.input}><option value="key">{t("PEM / 私钥")}</option><option value="password">{t("密码")}</option></select></Field><Field label={authKind === "key" ? t("私钥") : t("密码")} hint={initial?.credentialConfigured ? t("已保存；留空保持不变") : ""}>{authKind === "key" ? <><textarea value={secret} onChange={(event) => setSecret(event.target.value)} rows={4} style={{ ...styles.input, fontFamily: "monospace" }} /><input ref={fileInput} type="file" accept=".pem,.key,.rsa,.ed25519,.txt,text/plain" onChange={(event) => { importKey(event.target.files?.[0]); event.target.value = ""; }} style={{ display: "none" }} /><button type="button" onClick={() => fileInput.current?.click()} style={styles.secondary}>{t("选择私钥文件")}</button><small style={styles.hint}>{t("也可将 PEM / 私钥文件拖入此窗口。")}</small></> : <input type="password" value={secret} onChange={(event) => setSecret(event.target.value)} style={styles.input} />}</Field>{authKind === "key" && <Field label={t("私钥口令")}><input type="password" value={passphrase} onChange={(event) => setPassphrase(event.target.value)} style={styles.input} /></Field>}<Field label={authKind === "password" ? t("第二因素：私钥（可选）") : t("第二因素：密码（可选）")} hint={initial?.secondaryConfigured ? t("已保存；留空保持不变") : t("双因素设备（AuthenticationMethods password+publickey）才需要填写")}>{authKind === "password" ? <textarea value={secondary} onChange={(event) => setSecondary(event.target.value)} rows={4} style={{ ...styles.input, fontFamily: "monospace" }} /> : <input type="password" value={secondary} onChange={(event) => setSecondary(event.target.value)} style={styles.input} />}</Field>{error && <div style={styles.error}>{error}</div>}<div style={styles.actions}><button type="button" onClick={onClose} style={styles.secondary}>{t("取消")}</button><button type="button" disabled={busy} onClick={save} style={styles.primary}>{busy ? t("保存中…") : t("保存凭据")}</button></div></div></div>;
+  return <div style={styles.backdrop} onClick={onClose}><div className="dsh-ssh-fleet-resource-modal" style={styles.dialog} onClick={(event) => event.stopPropagation()} onDragOver={(event) => { if (authKind === "key") event.preventDefault(); }} onDrop={(event) => { if (authKind !== "key") return; event.preventDefault(); importKey(event.dataTransfer.files?.[0]); }}><div style={styles.dialogTitle}>{initial ? t("编辑共享凭据") : t("新增共享凭据")}</div><Field label={t("名称")}><input value={name} onChange={(event) => setName(event.target.value)} placeholder={t("生产环境运维私钥")} style={styles.input} /></Field><Field label={t("认证方式")}><select value={authKind} onChange={(event) => setAuthKind(event.target.value)} style={styles.input}><option value="key">{t("PEM / 私钥")}</option><option value="password">{t("密码")}</option></select></Field><Field label={authKind === "key" ? t("私钥") : t("密码")} hint={initial?.credentialConfigured ? t("已保存；留空保持不变") : ""}>{authKind === "key" ? <><textarea value={secret} onChange={(event) => setSecret(event.target.value)} rows={4} style={{ ...styles.input, fontFamily: "monospace" }} /><input ref={fileInput} type="file" accept=".pem,.key,.rsa,.ed25519,.txt,text/plain" onChange={(event) => { importKey(event.target.files?.[0]); event.target.value = ""; }} style={{ display: "none" }} /><button type="button" onClick={() => fileInput.current?.click()} style={styles.secondary}>{t("选择私钥文件")}</button><small style={styles.hint}>{t("也可将 PEM / 私钥文件拖入此窗口。")}</small></> : <input type="password" value={secret} onChange={(event) => setSecret(event.target.value)} style={styles.input} />}</Field>{authKind === "key" && <Field label={t("私钥口令")}><input type="password" value={passphrase} onChange={(event) => setPassphrase(event.target.value)} style={styles.input} /></Field>}<Field label={authKind === "password" ? t("第二因素：私钥（可选）") : t("第二因素：密码（可选）")} hint={initial?.secondaryConfigured ? t("已保存；留空保持不变") : t("双因素设备（AuthenticationMethods password+publickey）才需要填写")}>{authKind === "password" ? <textarea value={secondary} onChange={(event) => setSecondary(event.target.value)} rows={4} style={{ ...styles.input, fontFamily: "monospace" }} /> : <input type="password" value={secondary} onChange={(event) => setSecondary(event.target.value)} style={styles.input} />}</Field>{error && <div style={styles.error}>{error}</div>}<div style={styles.actions}><button type="button" onClick={onClose} style={styles.secondary}>{t("取消")}</button><button type="button" disabled={busy} onClick={save} style={styles.primary}>{busy ? t("保存中…") : t("保存凭据")}</button></div></div></div>;
 }
 
 /** Green shield when a host's fingerprint is trusted; grey/dim when not. */
@@ -964,23 +964,23 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
       <div style={styles.pageHeader}>
         <div style={styles.titleRow}>
           <h2 style={styles.heading}>{t("SSH 资源")}</h2>
-          <span className="dsh-ssh-ops-version" title={t("当前安装的插件版本")}>v{PLUGIN_VERSION}</span>
+          <span className="dsh-ssh-fleet-version" title={t("当前安装的插件版本")}>v{PLUGIN_VERSION}</span>
         </div>
         <div style={styles.titleLinks}>
-          <a className="dsh-ssh-ops-ubtn outline" href={GITHUB_URL} target="_blank" rel="noreferrer" title={GITHUB_URL}>
-            <span className="dsh-ssh-ops-ubtn-icon"><GitHubMarkIcon /></span>GitHub
+          <a className="dsh-ssh-fleet-ubtn outline" href={GITHUB_URL} target="_blank" rel="noreferrer" title={GITHUB_URL}>
+            <span className="dsh-ssh-fleet-ubtn-icon"><GitHubMarkIcon /></span>GitHub
           </a>
-          <button type="button" className="dsh-ssh-ops-ubtn outline" onClick={openUpdateDialog}>
-            <span className="dsh-ssh-ops-ubtn-icon"><RefreshIcon /></span>{t("更新指引")}
+          <button type="button" className="dsh-ssh-fleet-ubtn outline" onClick={openUpdateDialog}>
+            <span className="dsh-ssh-fleet-ubtn-icon"><RefreshIcon /></span>{t("更新指引")}
           </button>
         </div>
       </div>
-      <div className="dsh-ssh-ops-segmented" style={styles.segmented} role="tablist" aria-label={t("SSH 资源设置")}>
-        <span className="dsh-ssh-ops-segmented-thumb" aria-hidden="true" style={{ ...styles.segmentThumb, transform: `translateX(calc(${["groups", "credentials", "policy", "features"].indexOf(setupTab)} * (100% + 3px)))` }} />
-        <button type="button" role="tab" aria-selected={setupTab === "groups"} onClick={() => setSetupTab("groups")} className="dsh-ssh-ops-segment" style={setupTab === "groups" ? styles.segmentActive : styles.segment}>{t("服务器分组")}</button>
-        <button type="button" role="tab" aria-selected={setupTab === "credentials"} onClick={() => setSetupTab("credentials")} className="dsh-ssh-ops-segment" style={setupTab === "credentials" ? styles.segmentActive : styles.segment}>{t("共享 SSH 凭据")}</button>
-        <button type="button" role="tab" aria-selected={setupTab === "policy"} onClick={() => setSetupTab("policy")} className="dsh-ssh-ops-segment" style={setupTab === "policy" ? styles.segmentActive : styles.segment}>{t("AI 命令执行策略")}</button>
-        <button type="button" role="tab" aria-selected={setupTab === "features"} onClick={() => setSetupTab("features")} className="dsh-ssh-ops-segment" style={setupTab === "features" ? styles.segmentActive : styles.segment}>{t("功能开关")}</button>
+      <div className="dsh-ssh-fleet-segmented" style={styles.segmented} role="tablist" aria-label={t("SSH 资源设置")}>
+        <span className="dsh-ssh-fleet-segmented-thumb" aria-hidden="true" style={{ ...styles.segmentThumb, transform: `translateX(calc(${["groups", "credentials", "policy", "features"].indexOf(setupTab)} * (100% + 3px)))` }} />
+        <button type="button" role="tab" aria-selected={setupTab === "groups"} onClick={() => setSetupTab("groups")} className="dsh-ssh-fleet-segment" style={setupTab === "groups" ? styles.segmentActive : styles.segment}>{t("服务器分组")}</button>
+        <button type="button" role="tab" aria-selected={setupTab === "credentials"} onClick={() => setSetupTab("credentials")} className="dsh-ssh-fleet-segment" style={setupTab === "credentials" ? styles.segmentActive : styles.segment}>{t("共享 SSH 凭据")}</button>
+        <button type="button" role="tab" aria-selected={setupTab === "policy"} onClick={() => setSetupTab("policy")} className="dsh-ssh-fleet-segment" style={setupTab === "policy" ? styles.segmentActive : styles.segment}>{t("AI 命令执行策略")}</button>
+        <button type="button" role="tab" aria-selected={setupTab === "features"} onClick={() => setSetupTab("features")} className="dsh-ssh-fleet-segment" style={setupTab === "features" ? styles.segmentActive : styles.segment}>{t("功能开关")}</button>
       </div>
       {error && <div style={styles.error} role="alert">{error}</div>}
       {setupTab === "features" && (featureSettings?.features ? <div style={styles.featureGrid}>
@@ -993,7 +993,7 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
               ["tunnelTools", t("端口转发工具")],
               ["logTools", t("会话日志工具")]
             ].map(([key, label]) => <label key={key} style={styles.settingRow}>
-              <span>{label}{key === "dbTools" && featureSettings.dbToolsLocked && <small style={styles.settingDetail}>{t("数据库工具已由 DSH_SSH_OPS_REGISTER_DB_TOOLS 环境变量关闭。")}</small>}</span>
+              <span>{label}{key === "dbTools" && featureSettings.dbToolsLocked && <small style={styles.settingDetail}>{t("数据库工具已由 DSH_SSH_FLEET_REGISTER_DB_TOOLS 环境变量关闭。")}</small>}</span>
               <input type="checkbox" style={styles.settingCheck} checked={featureSettings.features[key] !== false} disabled={featureSaving || (key === "dbTools" && featureSettings.dbToolsLocked)} onChange={(event) => saveFeature(key, event.target.checked)} />
             </label>)}
           </div>
@@ -1133,7 +1133,7 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
             const items = groupedProfiles.get(group.groupId) ?? [];
             if (query && !items.length) return null;
             return <section key={group.groupId} style={styles.groupSection}>
-              <button type="button" onClick={() => toggleGroup(key)} aria-expanded={!collapsed} className="dsh-ssh-ops-group-heading" style={styles.groupHeadingButton}>
+              <button type="button" onClick={() => toggleGroup(key)} aria-expanded={!collapsed} className="dsh-ssh-fleet-group-heading" style={styles.groupHeadingButton}>
                 <span style={styles.groupHeading}>{collapsed ? "▸" : "▾"} {group.name} <span style={styles.groupCount}>{t(`（${items.length}）`)}</span></span>
               </button>
               {!collapsed && (renderProfiles(items) || <div style={styles.groupEmpty}>{t("这个分组还没有服务器。")}</div>)}
@@ -1142,7 +1142,7 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
             const key = "ungrouped";
             const collapsed = !query && !expandedGroups.has(key);
             return <section style={styles.groupSection}>
-              <button type="button" onClick={() => toggleGroup(key)} aria-expanded={!collapsed} className="dsh-ssh-ops-group-heading" style={styles.groupHeadingButton}>
+              <button type="button" onClick={() => toggleGroup(key)} aria-expanded={!collapsed} className="dsh-ssh-fleet-group-heading" style={styles.groupHeadingButton}>
                 <span style={styles.groupHeading}>{t(`${collapsed ? "▸" : "▾"} 未分组`)}<span style={styles.groupCount}>{t(`（${ungrouped.length}）`)}</span></span>
               </button>
               {!collapsed && renderProfiles(ungrouped)}
@@ -1190,11 +1190,11 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
 function UpdateGuidance({ kind, openManager, onClose }) {
   return (
     <div style={styles.backdrop} onClick={onClose}>
-      <div className="dsh-ssh-ops-resource-modal" style={styles.dialog} onClick={(event) => event.stopPropagation()} role="dialog" aria-modal="true" aria-label={t("插件更新")}>
+      <div className="dsh-ssh-fleet-resource-modal" style={styles.dialog} onClick={(event) => event.stopPropagation()} role="dialog" aria-modal="true" aria-label={t("插件更新")}>
         <div style={styles.dialogTitle}>{t("插件更新")}</div>
         <p style={styles.updateIntro}>{t(`当前版本：v${PLUGIN_VERSION}`)}</p>
         {kind === null ? <p style={styles.updateBody}>{t("正在读取安装方式…")}</p> : kind === "local" ? <p style={styles.updateBody}>{t("当前为本地链接安装，请在源码目录更新。插件不会自动替换此链接。")}</p> : kind === "git" ? <p style={styles.updateBody}>{t("当前通过 Git 安装，请按原安装方式更新；更新前请确认来源和本地修改。")}</p> : <>
-          <p style={styles.updateBody}>{t("请打开 DSH 左侧的插件管理页面，找到 dsh-ssh-ops 并检查可用更新。")}</p>
+          <p style={styles.updateBody}>{t("请打开 DSH 左侧的插件管理页面，找到 dsh-ssh-fleet 并检查可用更新。")}</p>
           {kind === "unknown" && <p style={styles.updateBody}>{t("无法确认安装来源；请先在插件管理页面确认，避免覆盖本地链接。")}</p>}
           <p style={styles.updateBody}>{t("旧版 DSH 如果没有更新功能，请参考安装说明手动更新。")}</p>
           <a style={styles.updateBody} href={`${GITHUB_URL}/blob/main/INSTALL.md`} target="_blank" rel="noreferrer">{t("查看安装说明")}</a>
@@ -1281,5 +1281,5 @@ const styles = {
 };
 
 function ResourceFormTheme() {
-  return <style>{`.dsh-ssh-ops-resource-modal input::placeholder, .dsh-ssh-ops-resource-modal textarea::placeholder { color: var(--dsw-alias-label-tertiary, #8b93a1); opacity: 1; } .dsh-ssh-ops-resource-modal input:focus-visible, .dsh-ssh-ops-resource-modal select:focus-visible, .dsh-ssh-ops-resource-modal textarea:focus-visible { outline: 2px solid var(--dsw-alias-button-primary-fill, #2d6cdf); outline-offset: 1px; border-color: var(--dsw-alias-button-primary-fill, #2d6cdf); } .dsh-ssh-ops-segment { transition: color .18s ease; } .dsh-ssh-ops-segment:hover:not([aria-selected="true"]) { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); } .dsh-ssh-ops-segment:focus-visible { outline: 2px solid var(--dsw-alias-button-primary-fill, #2d6cdf); outline-offset: 1px; } @media (prefers-reduced-motion: reduce) { .dsh-ssh-ops-segmented-thumb, .dsh-ssh-ops-segment { transition: none; } } .dsh-ssh-ops-version { margin-left: 2px; color: var(--dsw-alias-label-tertiary, #a0a0a0); font-family: inherit; font-size: 12px; font-weight: 500; line-height: 18px; letter-spacing: 0; white-space: nowrap; vertical-align: baseline; } .dsh-ssh-ops-ubtn { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 4px; border: none; border-radius: var(--dsw-radius-sm, 6px); cursor: pointer; font-size: 12px; line-height: 18px; height: 28px; padding: 0 10px; color: var(--dsw-alias-label-primary, inherit); background: transparent; text-decoration: none; font-family: inherit; } .dsh-ssh-ops-ubtn:disabled { cursor: not-allowed; opacity: .4; } .dsh-ssh-ops-ubtn.outline { border: .5px solid var(--dsw-alias-border-l3, rgba(127,127,127,.55)); background: transparent; } .dsh-ssh-ops-ubtn.outline:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); } .dsh-ssh-ops-ubtn.primary { background: var(--dsw-alias-button-primary-fill, #2d6cdf); color: var(--dsw-alias-label-primary-foreground, #fff); } .dsh-ssh-ops-ubtn.primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover, #255cba); } .dsh-ssh-ops-ubtn .dsh-ssh-ops-ubtn-icon { display: inline-flex; width: 16px; height: 16px; align-items: center; justify-content: center; } .dsh-ssh-ops-ubtn .dsh-ssh-ops-ubtn-icon svg { display: block; width: 16px; height: 16px; } .dsh-ssh-ops-group-heading:hover { background: rgba(127,127,127,.10) !important; }`}</style>;
+  return <style>{`.dsh-ssh-fleet-resource-modal input::placeholder, .dsh-ssh-fleet-resource-modal textarea::placeholder { color: var(--dsw-alias-label-tertiary, #8b93a1); opacity: 1; } .dsh-ssh-fleet-resource-modal input:focus-visible, .dsh-ssh-fleet-resource-modal select:focus-visible, .dsh-ssh-fleet-resource-modal textarea:focus-visible { outline: 2px solid var(--dsw-alias-button-primary-fill, #2d6cdf); outline-offset: 1px; border-color: var(--dsw-alias-button-primary-fill, #2d6cdf); } .dsh-ssh-fleet-segment { transition: color .18s ease; } .dsh-ssh-fleet-segment:hover:not([aria-selected="true"]) { background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.12)); } .dsh-ssh-fleet-segment:focus-visible { outline: 2px solid var(--dsw-alias-button-primary-fill, #2d6cdf); outline-offset: 1px; } @media (prefers-reduced-motion: reduce) { .dsh-ssh-fleet-segmented-thumb, .dsh-ssh-fleet-segment { transition: none; } } .dsh-ssh-fleet-version { margin-left: 2px; color: var(--dsw-alias-label-tertiary, #a0a0a0); font-family: inherit; font-size: 12px; font-weight: 500; line-height: 18px; letter-spacing: 0; white-space: nowrap; vertical-align: baseline; } .dsh-ssh-fleet-ubtn { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; gap: 4px; border: none; border-radius: var(--dsw-radius-sm, 6px); cursor: pointer; font-size: 12px; line-height: 18px; height: 28px; padding: 0 10px; color: var(--dsw-alias-label-primary, inherit); background: transparent; text-decoration: none; font-family: inherit; } .dsh-ssh-fleet-ubtn:disabled { cursor: not-allowed; opacity: .4; } .dsh-ssh-fleet-ubtn.outline { border: .5px solid var(--dsw-alias-border-l3, rgba(127,127,127,.55)); background: transparent; } .dsh-ssh-fleet-ubtn.outline:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); } .dsh-ssh-fleet-ubtn.primary { background: var(--dsw-alias-button-primary-fill, #2d6cdf); color: var(--dsw-alias-label-primary-foreground, #fff); } .dsh-ssh-fleet-ubtn.primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover, #255cba); } .dsh-ssh-fleet-ubtn .dsh-ssh-fleet-ubtn-icon { display: inline-flex; width: 16px; height: 16px; align-items: center; justify-content: center; } .dsh-ssh-fleet-ubtn .dsh-ssh-fleet-ubtn-icon svg { display: block; width: 16px; height: 16px; } .dsh-ssh-fleet-group-heading:hover { background: rgba(127,127,127,.10) !important; }`}</style>;
 }

@@ -35,7 +35,7 @@ function response() {
   service.streamDownloadArchive = async () => { archiveCalled = true; };
   const res = response();
   service.handleStreamRoute(
-    { method: "GET", url: "/ssh-ops/stream/archive?connectionId=c1&path=%2Fdata", socket: {} },
+    { method: "GET", url: "/ssh-fleet/stream/archive?connectionId=c1&path=%2Fdata", socket: {} },
     res,
     { requestRejection: () => undefined }
   );
@@ -86,7 +86,7 @@ console.log("stream routes: archive namespace guard passed");
   await new Promise((resolve) => setImmediate(resolve));
   const poll = (connectionId) => {
     const reply = response();
-    service.handleStreamRoute({ method: "GET", url: `/ssh-ops/stream/verification?connectionId=${connectionId}&id=${id}` }, reply, { requestRejection: () => undefined });
+    service.handleStreamRoute({ method: "GET", url: `/ssh-fleet/stream/verification?connectionId=${connectionId}&id=${id}` }, reply, { requestRejection: () => undefined });
     return reply;
   };
   assert.deepEqual(JSON.parse(poll("c1").body), { bytes: 256, total: 1024 });
@@ -144,7 +144,7 @@ async function uploadFixture(cancel, concurrentTarget = false) {
     const end = res.end.bind(res);
     res.end = (body) => { end(body); resolve(); };
   });
-  const url = new URL("http://localhost/ssh-ops/stream/file?path=%2Fdata%2Fconfig");
+  const url = new URL("http://localhost/ssh-fleet/stream/file?path=%2Fdata%2Fconfig");
   if (concurrentTarget) url.searchParams.set("overwrite", "false");
   await service.streamUploadFile(req, res, url, "c1");
   req.emit("data", Buffer.from("replacement"));

@@ -153,7 +153,7 @@ function makeService({ credentials, dbProfiles }) {
   service.language = null;
   service.autoApplySystemLanguage = true;
 
-  // The pin is an operator edit of ssh_ops_settings.json; the boot-time schema
+  // The pin is an operator edit of ssh_fleet_settings.json; the boot-time schema
   // must keep it (a stripped flag would silently re-enable auto-follow and the
   // stored language would be overwritten again on the next load).
   const pinnedSource = { language: "en", autoApplySystemLanguage: false };
@@ -192,7 +192,7 @@ function makeService({ credentials, dbProfiles }) {
 {
   const settings = fakeTable();
   // A record written by an older build: no flag. The boot path must persist
-  // the explicit "true" so the operator sees the knob in ssh_ops_settings.json
+  // the explicit "true" so the operator sees the knob in ssh_fleet_settings.json
   // and can flip it; without this the file would keep a hidden default.
   settings.put("main", { language: "zh", updatedAt: "2026-10-06T00:00:00.000Z" });
 

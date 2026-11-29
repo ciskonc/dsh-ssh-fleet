@@ -48,7 +48,7 @@ repository; filenames identify the review inputs):
 This is the first upstream introduction of the feature: ship the new defaults
 directly, without a special migration for unpublished default palettes or rules.
 
-The storage key remains dsh-ssh-ops.terminal-display.v1. Preferences without explicit
+The storage key remains dsh-ssh-fleet.terminal-display.v1. Preferences without explicit
 schemes receive the new defaults. Saved color overrides, custom rules, backgrounds,
 entry switches and explicit schemes are preserved; literal rules are escaped when
 migrated to regex. Explicit schemes have no provenance marker capable of separating

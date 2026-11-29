@@ -17,7 +17,7 @@ export function registerSettingsNavIcon({ slots, component, fallback, onError = 
     unwatch = slots.inject("settings.section.icon", () => {
       let dispose;
       try {
-        dispose = slots.register({ name: "settings.section.icon", id: "ssh-ops-resources" }, component);
+        dispose = slots.register({ name: "settings.section.icon", id: "ssh-fleet-resources" }, component);
       } catch (error) {
         onError(error);
         return undefined;

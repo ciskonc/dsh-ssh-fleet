@@ -100,7 +100,7 @@ export function SshFiles({ api, connectionId, onCd, initialPath = "/" }) {
 
   const fetchVerifiedDownload = async (query, task, signal) => {
     const id = globalThis.crypto?.randomUUID?.();
-    if (!id) return fetch(`/ssh-ops/stream/file?${query}`, { signal });
+    if (!id) return fetch(`/ssh-fleet/stream/file?${query}`, { signal });
     query.set("verificationId", id);
     const status = new URLSearchParams({ connectionId: query.get("connectionId"), id });
     const pollController = new AbortController();
@@ -110,7 +110,7 @@ export function SshFiles({ api, connectionId, onCd, initialPath = "/" }) {
       if (pending) return;
       pending = true;
       try {
-        const response = await fetch(`/ssh-ops/stream/verification?${status}`, { signal: pollController.signal });
+        const response = await fetch(`/ssh-fleet/stream/verification?${status}`, { signal: pollController.signal });
         if (!response.ok) return;
         const verification = await response.json();
         if (!pollController.signal.aborted) updateTask(task, { verification });
@@ -118,7 +118,7 @@ export function SshFiles({ api, connectionId, onCd, initialPath = "/" }) {
       finally { pending = false; }
     }, 400);
     try {
-      return await fetch(`/ssh-ops/stream/file?${query}`, { signal });
+      return await fetch(`/ssh-fleet/stream/file?${query}`, { signal });
     } finally {
       clearInterval(timer);
       pollController.abort();

@@ -15,13 +15,13 @@ function AppearanceDialog({ onClose }) {
   return <dialog ref={ref} aria-labelledby={titleId} onCancel={(event) => { event.preventDefault(); close(); }}
     onClick={(event) => { if (event.target === event.currentTarget) close(); }}
     style={{ padding: 0, width: "min(1120px, calc(100vw - 32px))", maxWidth: "calc(100vw - 24px)", maxHeight: "min(840px, calc(100vh - 24px))",
-      border: "1px solid var(--dsh-ssh-ops-border, #3a414b)", borderRadius: 10, color: "var(--dsh-ssh-ops-text, #d7dbe2)",
-      background: "var(--dsh-ssh-ops-surface, #161b21)", boxShadow: "0 12px 40px rgba(0,0,0,.22)", overflow: "hidden" }}>
+      border: "1px solid var(--dsh-ssh-fleet-border, #3a414b)", borderRadius: 10, color: "var(--dsh-ssh-fleet-text, #d7dbe2)",
+      background: "var(--dsh-ssh-fleet-surface, #161b21)", boxShadow: "0 12px 40px rgba(0,0,0,.22)", overflow: "hidden" }}>
     <div onClick={(event) => event.stopPropagation()} style={{ display: "flex", flexDirection: "column", maxHeight: "min(840px, calc(100vh - 24px))", minHeight: 0 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "14px 20px 10px", flexShrink: 0 }}>
         <h3 id={titleId} style={{ fontSize: 14, fontWeight: 600, margin: 0 }}>{t("终端外观")}</h3>
         <button type="button" autoFocus onClick={close} aria-label={t("关闭外观设置")} title={t("关闭")}
-          style={{ border: "none", background: "transparent", color: "var(--dsh-ssh-ops-muted, #8b93a1)", width: 24, height: 24, cursor: "pointer", fontSize: 18 }}>×</button>
+          style={{ border: "none", background: "transparent", color: "var(--dsh-ssh-fleet-muted, #8b93a1)", width: 24, height: 24, cursor: "pointer", fontSize: 18 }}>×</button>
       </div>
       {/* The body fills the capped dialog height so the scheme list, not the
           whole dialog, becomes the scroll area (laptop-height windows). */}

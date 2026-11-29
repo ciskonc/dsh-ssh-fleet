@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "SSH Ops",
+    "title": "SSH Fleet",
     "description": "Drive remote servers from the conversation: interactive terminal, SFTP file management, port forwarding and database management."
   }
 }

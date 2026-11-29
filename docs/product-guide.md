@@ -2,17 +2,17 @@
 
 ---
 
-# DSH SSH Ops 产品文档
+# SSH 舰队（SSH Fleet）产品文档
 
 > 在 DSH 主对话里指挥服务器干活，右侧始终留着一台真实交互终端——外加文件管理、端口转发、数据库操作与多机批量执行，全部在一个插件里。
 
-**版本 0.4.14** · MIT 协议 · [GitHub 仓库](https://github.com/caoyiwei850/dsh-ssh-ops) · [Releases](https://github.com/caoyiwei850/dsh-ssh-ops/releases)
+**版本 0.5.0** · MIT 协议 · [GitHub 仓库](https://github.com/ciskonc/dsh-ssh-fleet) · [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases)
 
 ---
 
 ## 1. 这是什么
 
-**DSH SSH Ops** 是 DeepSeek Harness（DSH）的 SSH 运维插件。装上之后，DSH 会多出一个右侧边栏标签——一台真正的交互式 SSH 终端；同时主对话里的 AI 助手获得一整套运维工具（连接、执行命令、传文件、查数据库、建隧道、批量执行），可以和你并肩操作同一台服务器。
+**SSH 舰队（SSH Fleet）** 是 DeepSeek Harness（DSH）的 SSH 运维插件。装上之后，DSH 会多出一个右侧边栏标签——一台真正的交互式 SSH 终端；同时主对话里的 AI 助手获得一整套运维工具（连接、执行命令、传文件、查数据库、建隧道、批量执行），可以和你并肩操作同一台服务器。
 
 它不是「把命令行搬进聊天框」，而是**双轨并行**：
 
@@ -66,15 +66,21 @@
 
 ### 三种安装方式
 
-**GitHub 渠道（推荐）**：
+**npm 渠道（推荐）**：
 
 ```bash
-dsh plugin --profile web add github:caoyiwei850/dsh-ssh-ops#v0.4.14
+dsh plugin --profile web add dsh-ssh-fleet
 ```
 
-装的是源码，安装期自动构建。注意 pnpm ≥ 10 默认拦截依赖构建脚本——若重启后 SSH 标签没出现，进 `node_modules/dsh-ssh-ops/` 手动执行 `npm install && npm run build` 后再重启（详见 [INSTALL.md](../INSTALL.md)）。
+**GitHub 渠道**：
 
-**发布压缩包**：从 [Releases](https://github.com/caoyiwei850/dsh-ssh-ops/releases) 下载 `.tgz` 后 `dsh plugin --profile web add /path/to/dsh-ssh-ops-x.y.z.tgz`。
+```bash
+dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.5.0
+```
+
+GitHub 渠道装的是源码，安装期自动构建。注意 pnpm ≥ 10 默认拦截依赖构建脚本——若重启后 SSH 标签没出现，进 `node_modules/dsh-ssh-fleet/` 手动执行 `npm install && npm run build` 后再重启（详见 [INSTALL.md](../INSTALL.md)）。
+
+**发布压缩包**：从 [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases) 下载 `.tgz` 后 `dsh plugin --profile web add /path/to/dsh-ssh-fleet-x.y.z.tgz`。
 
 **离线审阅/二次开发**：下载 `.zip` 解压，`npm install` 即可（构建自动完成）。
 
@@ -169,7 +175,7 @@ AI 会把命令下发到当前连接的服务器，**命令和回显实时出现
 
 ### 6.2 AI 协作
 
-- **可见、可切换的作用目标**：被 AI 使用的连接带「**Agent**」徽标；点另一栏的服务器标签即把 AI 切过去。
+- **可见、可切换的作用目标**：由 AI 建立的连接带「**由 Agent 建立**」徽标；点另一栏的服务器标签即把 AI 切过去。
 - **主对话自动识别**当前连接，不需要你找内部连接 ID。
 - **AI 的命令看得见**：`ssh_exec` 的命令显示在右侧终端，回报退出码/输出/cwd/耗时/超时/截断状态；能唯一确认空闲交互 shell 时继承其实际目录。
 - **不偷看你的终端**：手动终端内容不会静默进入对话上下文；AI 需要时经**每次用户确认**，通过 `ssh_terminal_context` 按游标读取有限的、脱敏的历史。
@@ -186,6 +192,13 @@ AI 会把命令下发到当前连接的服务器，**命令和回显实时出现
 - 需要时可以勾「文件操作时自动连接」，但仍受设置页「允许 AI 自动连接已保存服务器」总开关约束；自动连上的机器会在右侧面板打开，你始终看得见是哪台。
 
 **边界说明（重要）**：这不是「远端挂载」。DSH 原生的 `read`/`write`/`edit`/`glob`/`grep` 和本地 bash 仍然跑在你自己机器上——宿主只挂载一个文件系统后端，插件不去碰它。所以远端读写请让 AI 用 `sftp_*` 或 `ssh_exec`；`@` 补全也仍是本地文件。绑定是**操作者**的决定：只有面板能改，AI 没有修改绑定的工具。
+
+### 6.2.2 多 Agent 连接归属
+
+- **每个 Agent 会话拥有独立的默认连接与读取游标**：省略 `connection_id` 的工具作用于发起调用的会话自己的默认连接，多个 Agent 并存时互不抢占，终端读取游标也按会话各自推进；
+- **归属可见**：面板按连接归属显示「由 Agent 建立」徽标；
+- **不打断观看**：Agent 新建的连接以背景标签出现，不会切换你当前正在观看的标签；普通宿主上多个 Agent 连接同一台服务器时各自建立独立连接，互不共用；
+- **随时观看**：操作者点击对应标签即可切换到该 Agent 的终端视角（只读观看，不改变归属与游标）。
 
 ### 6.3 AI 命令执行策略（重要）
 
@@ -218,14 +231,14 @@ AI 会把命令下发到当前连接的服务器，**命令和回显实时出现
 ### 6.5 数据库工程化
 
 - `db_query` 词法级**真只读闸**：拦截写动词子查询、PG 数据修改 CTE、`SELECT INTO`、`FOR UPDATE` 锁读；不误杀字符串字面量里的关键字；
-- 流式截断默认 200 行 + 30 秒超时（环境变量 `DSH_SSH_OPS_MAX_DB_ROWS` 最多调 5000）；连接级 `query_timeout_ms` 可为慢库放大超时（`0` 为不限）；
+- 流式截断默认 200 行 + 30 秒超时（环境变量 `DSH_SSH_FLEET_MAX_DB_ROWS` 最多调 5000，旧名 `DSH_SSH_OPS_MAX_DB_ROWS` 仍兼容）；连接级 `query_timeout_ms` 可为慢库放大超时（`0` 为不限）；
 - 交互式事务 `db_tx_begin/execute/commit/rollback`（独占连接、闲置 5 分钟自动回滚）；
 - `db_describe_table`（列/索引/外键/DDL/行数）、`db_explain`（执行计划）、`db_preview`（分页采样）、`db_export`（CSV/JSON 导出，可经 SSH 落到服务器再由文件页签取回）；
 - 面板侧：表树、预览视图、一键导出 CSV（含 BOM，Excel 中文兼容）、查询历史 50 条。
 
 ### 6.6 界面语言
 
-自动跟随 DSH 自身语言（中文/English），运行中切换即时重绘。宿主语言插件未内置（如俄语）时回退中文——此类环境可在设置文件（`~/.dsh/storages/ssh_ops_settings.json`）设 `autoApplySystemLanguage: false` + `language` 钉住语言（编辑需在 DSH 停止时进行）。
+自动跟随 DSH 自身语言（中文/English），运行中切换即时重绘。宿主语言插件未内置（如俄语）时回退中文——此类环境可在设置文件（`~/.dsh/storages/ssh_fleet_settings.json`）设 `autoApplySystemLanguage: false` + `language` 钉住语言（编辑需在 DSH 停止时进行）。
 
 ## 7. 典型场景配方
 
@@ -244,7 +257,7 @@ AI 会把命令下发到当前连接的服务器，**命令和回显实时出现
 ## 8. 常见问题
 
 **装完没看到 SSH 标签？**
-① 完整退出重启 DSH 了吗；② GitHub 渠道 + pnpm ≥ 10 的环境检查 `node_modules/dsh-ssh-ops/lib/` 是否存在（缺失 = 构建被拦，进包目录 `npm install && npm run build`）。
+① 完整退出重启 DSH 了吗；② GitHub 渠道 + pnpm ≥ 10 的环境检查 `node_modules/dsh-ssh-fleet/lib/` 是否存在（缺失 = 构建被拦，进包目录 `npm install && npm run build`）。
 
 **AI 说「无法枚举已保存资源」？**
 预期行为。打开 **设置 → SSH 资源 → AI 命令执行策略 → AI 自动连接** 后，AI 才能按名称连接已保存服务器。
@@ -284,4 +297,4 @@ AI 会把命令下发到当前连接的服务器，**命令和回显实时出现
 
 ---
 
-*文档对应版本 v0.4.14，功能细节以 [README](../README.md) 与 [CHANGELOG](../CHANGELOG.md) 为准。*
+*文档对应版本 v0.5.0，功能细节以 [README](../README.md) 与 [CHANGELOG](../CHANGELOG.md) 为准。*

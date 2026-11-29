@@ -552,7 +552,7 @@ export class DbOpsManager {
     try { this.sshOpsService?.ctx?.logger?.warn?.(...args); } catch {}
     // ctx.logger is not wired in the DSH host; console output is what reaches
     // ~/.dsh/web.log, so a transport loss must not stay fully silent there.
-    try { console.warn("[dsh-ssh-ops] db transport lost:", ...args); } catch {}
+    try { console.warn("[dsh-ssh-fleet] db transport lost:", ...args); } catch {}
   }
 
   getRecord(dbConnectionId) {

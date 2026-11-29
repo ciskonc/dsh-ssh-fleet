@@ -1,5 +1,5 @@
 /**
- * Host-key fingerprint TOFU helpers for dsh-ssh-ops.
+ * Host-key fingerprint TOFU helpers for dsh-ssh-fleet.
  *
  * Pure, side-effect-free functions split out of the connect path so the
  * ssh2 `hostVerifier` contract (raw host-key blob Buffer since ssh2 v1.17)

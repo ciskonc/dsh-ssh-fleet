@@ -76,7 +76,7 @@ try {
   }));
   await new Promise((resolve) => web.listen(0, "127.0.0.1", resolve));
   try {
-    const endpoint = `http://127.0.0.1:${web.address().port}/ssh-ops/stream/file?connectionId=local-ssh&path=%2Fpipeline-source.bin&verify=sha256`;
+    const endpoint = `http://127.0.0.1:${web.address().port}/ssh-fleet/stream/file?connectionId=local-ssh&path=%2Fpipeline-source.bin&verify=sha256`;
     assert.equal((await fetch(endpoint)).status, 401, "download requires host authentication");
     const response = await fetch(endpoint, { headers: { "x-test-auth": "yes" } });
     assert.equal(response.status, 200);
@@ -94,7 +94,7 @@ try {
     const finished = await fetch(`${endpoint}&offset=${payload.length}&expectedSha256=${digest(payload)}`, { headers: { "x-test-auth": "yes" } });
     assert.equal(finished.status, 200);
     assert.equal((await finished.arrayBuffer()).byteLength, 0);
-    const uploadUrl = `http://127.0.0.1:${web.address().port}/ssh-ops/stream/file?connectionId=local-ssh&path=%2Fbrowser-upload.bin&overwrite=false`;
+    const uploadUrl = `http://127.0.0.1:${web.address().port}/ssh-fleet/stream/file?connectionId=local-ssh&path=%2Fbrowser-upload.bin&overwrite=false`;
     const put = (body) => fetch(uploadUrl, { method: "PUT", headers: { "x-test-auth": "yes" }, body });
     const firstUpload = await put(payload);
     assert.equal(firstUpload.status, 200, JSON.stringify(await firstUpload.json()));

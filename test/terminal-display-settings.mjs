@@ -6,7 +6,7 @@ import { createDisplaySettings, getDisplaySettings, setDisplaySettings, setDispl
 import { OutputHighlightAddon } from "../src/client/terminal-display/addon.js";
 import { COLORS, LIGHT_COLORS } from "../src/client/terminal-display/rules.js";
 import { DARK_THEME, LIGHT_THEME, resolveDisplayTheme, terminalTheme } from "../src/client/terminal-display/theme.js";
-const KEY = "dsh-ssh-ops.terminal-display.v1";
+const KEY = "dsh-ssh-fleet.terminal-display.v1";
 function fixture(entries = {}) {
   const values = new Map(Object.entries(entries)), listeners = new Set();
   const storage = { getItem: (key) => values.get(key) ?? null, setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) };

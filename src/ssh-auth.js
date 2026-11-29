@@ -1,5 +1,5 @@
 /**
- * Authentication-stage diagnostics for dsh-ssh-ops.
+ * Authentication-stage diagnostics for dsh-ssh-fleet.
  *
  * ssh2 reports a failed login as a single opaque line ("All configured
  * authentication methods failed") and a device cutting the connection during

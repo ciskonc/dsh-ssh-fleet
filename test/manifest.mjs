@@ -83,18 +83,27 @@ import { existsSync, readdirSync, statSync } from "node:fs";
 if (!existsSync(join(root, "lib", "index.js"))) {
   execFileSync("npm", ["run", "build"], { cwd: root, stdio: "inherit", shell: process.platform === "win32" });
 }
-const packJson = spawnSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
+const packJson = spawnSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts", "--loglevel=error"], {
   cwd: root, encoding: "utf8", shell: process.platform === "win32"
 });
 assert.equal(packJson.status, 0, `npm pack --dry-run failed: ${packJson.stderr}`);
 // Some npm versions run `prepare` during pack even under --ignore-scripts, so
-// build output ("gen-xterm-css: wrote …") can precede the JSON on stdout.
-// Extract the JSON body instead of parsing stdout wholesale.
-const stdout = packJson.stdout;
-const start = stdout.indexOf("[");
-const end = stdout.lastIndexOf("]");
-assert.ok(start !== -1 && end > start, `npm pack produced no JSON manifest; stdout was: ${stdout.slice(0, 400)}`);
-const packedFiles = JSON.parse(stdout.slice(start, end + 1))[0].files.map((f) => f.path).sort();
+// build output ("gen-xterm-css: wrote …") can precede the JSON on stdout — and
+// that output may itself contain brackets. Try the whole stdout first (clean
+// under --loglevel=error), then every '[' slice that parses.
+let packedDocument = null;
+try { packedDocument = JSON.parse(packJson.stdout); } catch {}
+if (packedDocument === null) {
+  const stdout = packJson.stdout;
+  const end = stdout.lastIndexOf("]");
+  for (let start = stdout.indexOf("["); start !== -1 && start < end; start = stdout.indexOf("[", start + 1)) {
+    try { packedDocument = JSON.parse(stdout.slice(start, end + 1)); break; } catch {}
+  }
+}
+// Shape varies by npm version: an array [entry] or an object keyed by name.
+const packedEntry = Array.isArray(packedDocument) ? packedDocument[0] : Object.values(packedDocument ?? {})[0];
+assert.ok(packedEntry && Array.isArray(packedEntry.files), `npm pack produced no parsable JSON manifest; stdout was: ${packJson.stdout.slice(0, 400)}`);
+const packedFiles = packedEntry.files.map((f) => f.path).sort();
 const chunkFiles = readdirSync(join(root, "lib", "chunks")).map((name) => `lib/chunks/${name}`).sort();
 assert.equal(chunkFiles.length, 4, "host build must keep its audited lazy and shared chunks");
 const expectedPackedFiles = [

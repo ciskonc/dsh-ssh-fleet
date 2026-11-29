@@ -45,7 +45,7 @@ export function useLanguage() {
  * actually exposes (verified against dsh-client-locale on the real host):
  *  1. the documented LocaleFace read `getSnapshot().active`;
  *  2. `getLocale()`, which returns the same SNAPSHOT OBJECT (not a string);
- *  3. a dictionary probe: our own "ssh-ops" namespace registers
+ *  3. a dictionary probe: our own "ssh-fleet" namespace registers
  *     sidebarTabTitle in both languages, so bind() resolving it tells us the
  *     active language even on a face that hides both readers above.
  */
@@ -61,7 +61,7 @@ export function readHostLanguage(locale) {
     if (legacy !== null) return legacy;
   } catch {}
   try {
-    const translate = locale?.bind?.("ssh-ops");
+    const translate = locale?.bind?.("ssh-fleet");
     const probe = typeof translate === "function" ? translate("sidebarTabTitle") : null;
     if (probe === "SSH Terminal") return "en";
     if (probe === "SSH 终端") return "zh"; // i18n-ignore: probes the HOST dictionary, not our UI

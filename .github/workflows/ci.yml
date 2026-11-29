@@ -85,14 +85,14 @@ jobs:
           mkdir -p /tmp/npmsmoke
           cd /tmp/npmsmoke
           npm init -y >/dev/null
-          npm install --no-audit --no-fund "$(ls /tmp/npmpkg/dsh-ssh-ops-*.tgz)"
-          test -f node_modules/dsh-ssh-ops/lib/index.js
-          test -f node_modules/dsh-ssh-ops/lib/client.js
+          npm install --no-audit --no-fund "$(ls /tmp/npmpkg/dsh-ssh-fleet-*.tgz)"
+          test -f node_modules/dsh-ssh-fleet/lib/index.js
+          test -f node_modules/dsh-ssh-fleet/lib/client.js
       - name: Import the runtime entries from the installed package
         run: |
           cd /tmp/npmsmoke
           node --input-type=module -e "
-            const base = 'file:///tmp/npmsmoke/node_modules/dsh-ssh-ops/lib/';
+            const base = 'file:///tmp/npmsmoke/node_modules/dsh-ssh-fleet/lib/';
             await import(base + 'typert.js');
             await import(base + 'remote.js');
             await import(base + 'index.js');

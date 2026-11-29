@@ -2,7 +2,7 @@ import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex } from "@noble/hashes/utils";
 
 /** Browser-private staging for explicitly enabled restartable downloads. */
-const DIRECTORY = "dsh-ssh-ops-downloads-v1";
+const DIRECTORY = "dsh-ssh-fleet-downloads-v1";
 const CHECKPOINT_INTERVAL = 4 * 1024 * 1024;
 
 async function rootDirectory() {

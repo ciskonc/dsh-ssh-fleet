@@ -2,14 +2,16 @@
 
 ---
 
-# DSH SSH Ops
+# SSH 舰队（SSH Fleet）
 
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![DSH](https://img.shields.io/badge/DeepSeek%20Harness-plugin-blue)
-![version](https://img.shields.io/badge/version-0.4.14-blue)
-[![dsh.so risk](https://www.dsh.so/badge/dsh-ssh-ops.svg)](https://www.dsh.so/artifact/dsh-ssh-ops/)
-[![dsh.so install · dsh 0.2.2-rc.1](https://cdn.dsh.so/badge/install/dsh-ssh-ops@0.2.2-rc.1.svg)](https://www.dsh.so/artifact/dsh-ssh-ops/?ref=badge-install)
-[![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/caoyiwei850/dsh-ssh-ops)
+![version](https://img.shields.io/badge/version-0.5.0-blue)
+[![dsh.so risk](https://www.dsh.so/badge/dsh-ssh-fleet.svg)](https://www.dsh.so/artifact/dsh-ssh-fleet/)
+[![dsh.so install · dsh 0.2.2-rc.1](https://cdn.dsh.so/badge/install/dsh-ssh-fleet@0.2.2-rc.1.svg)](https://www.dsh.so/artifact/dsh-ssh-fleet/?ref=badge-install)
+[![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/ciskonc/dsh-ssh-fleet)
+
+> 本项目由 [caoyiwei850/dsh-ssh-ops](https://github.com/caoyiwei850/dsh-ssh-ops) v0.4.14（MIT）分叉而来，感谢原作者；此后独立演进，不接受也不发起上游同步。
 
 > **v0.4.14** 优先在服务器上计算单文件上传的 SHA-256，并修复动态 SOCKS5 隧道的启动和列表返回值。详见 [版本说明](https://github.com/caoyiwei850/dsh-ssh-ops/releases/tag/v0.4.14)。
 
@@ -47,23 +49,23 @@
 
 在右侧 SSH 面板点击「连接服务器」，打开远程终端。
 
-![SSH 面板的连接服务器入口](https://raw.githubusercontent.com/caoyiwei850/dsh-ssh-ops/main/assets/screenshots/official-sidebar-connect.png)
+![SSH 面板的连接服务器入口](https://raw.githubusercontent.com/ciskonc/dsh-ssh-fleet/main/assets/screenshots/official-sidebar-connect.png)
 
 连接后，可在主对话中查询服务器状态，并在旁边查看终端输出。
 
-![主对话查询服务器内存，右侧终端显示输出](https://raw.githubusercontent.com/caoyiwei850/dsh-ssh-ops/main/assets/screenshots/official-sidebar-terminal.png)
+![主对话查询服务器内存，右侧终端显示输出](https://raw.githubusercontent.com/ciskonc/dsh-ssh-fleet/main/assets/screenshots/official-sidebar-terminal.png)
 
 在「服务器分组」中搜索、添加或导入导出服务器。
 
-![SSH 资源的服务器分组页](https://raw.githubusercontent.com/caoyiwei850/dsh-ssh-ops/main/assets/screenshots/ssh-resources.png)
+![SSH 资源的服务器分组页](https://raw.githubusercontent.com/ciskonc/dsh-ssh-fleet/main/assets/screenshots/ssh-resources.png)
 
 在「AI 命令执行策略」中调整命令审批和 AI 自动连接。
 
-![AI 命令执行策略与自动连接](https://raw.githubusercontent.com/caoyiwei850/dsh-ssh-ops/main/assets/screenshots/ssh-resources-ai-policy.png)
+![AI 命令执行策略与自动连接](https://raw.githubusercontent.com/ciskonc/dsh-ssh-fleet/main/assets/screenshots/ssh-resources-ai-policy.png)
 
 在「功能开关」中分别管理 AI 工具与右侧面板标签。
 
-![AI 工具和右侧 SSH 面板标签的开关](https://raw.githubusercontent.com/caoyiwei850/dsh-ssh-ops/main/assets/screenshots/ssh-resources-features.png)
+![AI 工具和右侧 SSH 面板标签的开关](https://raw.githubusercontent.com/ciskonc/dsh-ssh-fleet/main/assets/screenshots/ssh-resources-features.png)
 
 ## 能做什么
 
@@ -75,11 +77,12 @@
 - **远程工作区**：在「编辑 SSH 资源 → 高级选项」里（就在「默认项目目录」下面）可以把某个 DSH 工作区绑定到「这台服务器 + 一个远端绝对路径」——之后该工作区里 Agent 调用的 `sftp_*` 默认落到远端这个目录（相对路径以它为根）、默认使用绑定的服务器，对话上下文里也会写明文件在远端，Agent 不再把本地空目录当成项目。**边界是明说的**：DSH 原生的 `read`/`write`/`edit`/`glob`/`grep` 与本地 bash 仍在你自己机器上（宿主只挂载一个文件系统后端，插件不碰它），所以「远程工作区」不是远端挂载——远端读写请走 `sftp_*` 或 `ssh_exec`。开发自 [#38](https://github.com/caoyiwei850/dsh-ssh-ops/issues/38)。绑定可选「文件操作时自动连接」，但仍受设置页的「允许 AI 自动连接已保存服务器」总开关约束；自动连上的机器会在右侧面板显示，操作者始终看得见是哪台。
 - **登录命令（可选）**：每台保存的服务器可在「高级选项」里填一条登录命令，替代服务器默认 shell 作为终端会话打开（`ssh -t` 语义的 exec+伪终端）——默认 shell 不兼容的服务器（如 zsh 机器临时用 `bash -l`）、或想把 `tmux attach`、进目录后进 shell 一类动作固化为登录会话时使用。命令即整个登录会话：想要正常 profile 加载请写 `bash -l` 而非裸 `bash`；须为单行、无控制字符；留空或临时连接按服务器默认 shell。Agent 转发与终端缩放在该路径下与普通终端行为一致。
 - 服务器名称、地址、端口、用户名、认证类型和分组保存到 DSH 本地存储；数量不设上限。
-- 密码、PEM 私钥和私钥口令仅保存到 DSH 官方本机凭据库 `~/.dsh/.credentials.yaml`（owner-only 权限）；浏览器存储、Agent 上下文、工具结果和资源列表均不会读取或显示秘密内容。
+- 密码、PEM 私钥和私钥口令仅保存到 DSH 官方本机凭据库 `~/.dsh/.credentials.yaml`（owner-only 权限）；浏览器存储、Agent 上下文、工具结果和资源列表均不会读取或显示秘密内容。通过环境变量注入凭据的前缀（`DSH_SSH_OPS_<ID>_PASSWORD` / `DSH_SSH_OPS_SHARED_<ID>_*` / `DSH_SSH_OPS_<ID>_JUMP_<N>_*` / `DSH_DB_OPS_<ID>_PASSWORD`）是已保存资源的稳定接口，不随项目更名。
 - **共享凭据**：一份密码或私钥可保存为共享凭据，供多台服务器与跳板机共同引用（例如全组共用同一把运维私钥，改一处即全部生效）。仍被服务器或跳板链引用时拒绝删除；密文只在宿主端解析后交给 SSH 客户端，不进入浏览器存储、不进入 Agent 上下文。在 **设置 → SSH 资源** 中新增／编辑／删除，支持选择或直接把 PEM 文件拖入窗口。每台服务器既可绑定共享凭据，也可保留自己的专属凭据。
 - **跳板机（ProxyJump）**：跳板机从已保存的服务器中选择（不再是手填主机与密码），密码／私钥／口令统一取自凭据库，跳板同样可复用共享凭据；保存与连接时拒绝把自己设为跳板、重复选择同一台或不存在的资源。跳板链最多 8 跳。
 - **每栏各自一条通道（默认）**：同一台已保存服务器在两个分栏各打开一次会各建一条独立连接——两条通道、两个终端，互不干扰，各自保留自己的当前目录。要改成共用，在连接对话框勾选「复用已打开的连接」：本栏加入已有那条连接，与另一栏共用同一个终端（适合想在同一终端里看着 Agent 干活）。
-- **Agent 的作用目标可见、可切换**：面板上被 Agent 使用的连接带「Agent」徽标。点另一栏的服务器标签或终端区域即把 Agent 切到那一栏——Agent 省略 `connection_id` 的工具（`ssh_exec`、`sftp_*`、`tunnel_*`、安全确认请求）默认作用于它。切到已失效的连接会被拒绝，原有绑定保持不变，不会把 Agent 悬空。
+- **Agent 的作用目标可见、可切换**：面板上由 Agent 建立的连接带「由 Agent 建立」徽标。点另一栏的服务器标签或终端区域即把 Agent 切到那一栏——Agent 省略 `connection_id` 的工具（`ssh_exec`、`sftp_*`、`tunnel_*`、安全确认请求）默认作用于它。切到已失效的连接会被拒绝，原有绑定保持不变，不会把 Agent 悬空。
+- **多 Agent 连接归属**：每个 Agent 会话拥有独立的默认连接与读取游标，互不抢占——省略 `connection_id` 的工具作用于发起调用的那个会话自己的默认连接，终端读取游标也按会话各自推进。Agent 新建的连接以背景标签出现，不切换当前正在观看的标签；普通宿主上多个 Agent 连接同一台服务器时各自建立独立连接，互不共用。操作者随时可点击对应标签切换到该 Agent 的终端视角（只读观看，不改变归属与游标）。
 - 主对话自动识别当前右侧已连接服务器，无需向用户索取内部连接 ID。
 - Agent 发出的 `ssh_exec` 命令会显示在右侧终端，并回传退出码、输出、`cwd`、耗时、超时和截断状态。Linux 上能唯一确认空闲 POSIX 交互 shell 时继承其实际目录；终端繁忙、候选不唯一或目录不可访问时拒绝执行，未检测到交互 shell 时使用登录初始目录并明确标注。
 - 对手动终端输出提供按需 `ssh_read` 读取；不会静默把人工终端内容塞入对话上下文。
@@ -93,7 +96,7 @@
   - 支持 `db_connect` 自动 SSH 隧道：连了服务器后，回环地址（127.0.0.1 / localhost / ::1）的数据库自动经当前服务器隧道访问内网库；`via_ssh` 可选 `auto`（默认）/`yes`/`no`，显式 `ssh_connection_id` 优先级最高。
   - 支持 SSL 三档（`disabled` 不加密 / `preferred` 加密不验证 / `verify` 加密+验证 CA）适配云托管数据库。
   - 数据库连接可保存为资源（profile），重启后一键重连；密码加密存储于 DSH 凭据库；已保存资源支持重命名与折叠分组。
-  - **工程化闭环**：`db_query` 词法级真只读闸（只放行 SELECT/SHOW/DESCRIBE/EXPLAIN/纯查询 WITH，拦截写动词子查询、PG 数据修改 CTE、`SELECT INTO`、`FOR UPDATE` 锁读）；查询流式截断默认 200 行 + 30s 超时（可用环境变量 `DSH_SSH_OPS_MAX_DB_ROWS` 调整，最大 5000；生产环境应按最小必要值配置；MySQL destroy 池连接、PG 用 cursor 分批取）；交互式事务工作流 `db_tx_begin/execute/commit/rollback`（独占连接、变更后验证、闲置 5 分钟自动回滚）；`db_describe_table` 带索引/外键/DDL/行数与容量估计；`db_preview` 分页采样、`db_explain` 执行计划。数据库面板含表树、预览视图、一键导出 CSV（含 BOM，Excel 中文兼容）、查询历史（localStorage 50 条）。DB 传输层意外断开不再崩进程（四类客户端统一处理，绝不 throw）。
+  - **工程化闭环**：`db_query` 词法级真只读闸（只放行 SELECT/SHOW/DESCRIBE/EXPLAIN/纯查询 WITH，拦截写动词子查询、PG 数据修改 CTE、`SELECT INTO`、`FOR UPDATE` 锁读）；查询流式截断默认 200 行 + 30s 超时（可用环境变量 `DSH_SSH_FLEET_MAX_DB_ROWS` 调整，最大 5000，旧名 `DSH_SSH_OPS_MAX_DB_ROWS` 仍兼容；生产环境应按最小必要值配置；MySQL destroy 池连接、PG 用 cursor 分批取）；交互式事务工作流 `db_tx_begin/execute/commit/rollback`（独占连接、变更后验证、闲置 5 分钟自动回滚）；`db_describe_table` 带索引/外键/DDL/行数与容量估计；`db_preview` 分页采样、`db_explain` 执行计划。数据库面板含表树、预览视图、一键导出 CSV（含 BOM，Excel 中文兼容）、查询历史（localStorage 50 条）。DB 传输层意外断开不再崩进程（四类客户端统一处理，绝不 throw）。
   - 高危 SQL（`DROP DATABASE`/`SCHEMA`/`TABLE`、`TRUNCATE`、`SHUTDOWN`）自动拦截，按**语句动词**识别（跳过字符串/注释、支持多语句），不会误杀字符串字面量里的关键字。
 
 ## 安全边界
@@ -114,17 +117,23 @@ Agent 命中上述黑名单时不会被静默拒绝：整个工具调用会在�
 
 ### 从 npm 安装（推荐）
 
-在 DSH 的插件管理中按包名 `dsh-ssh-ops` 从 npm 安装。支持插件更新的 DSH 版本可为注册表安装且被宿主标记为可更新的插件提供版本检查与更新；实际入口和生效方式以宿主提示为准。
+在 DSH 的插件管理中按包名 `dsh-ssh-fleet` 从 npm 安装：
+
+```bash
+dsh plugin --profile web add dsh-ssh-fleet
+```
+
+支持插件更新的 DSH 版本可为注册表安装且被宿主标记为可更新的插件提供版本检查与更新；实际入口和生效方式以宿主提示为准。
 
 本地 `link:`、Git 和压缩包安装不会显示宿主的注册表版本更新区块。开发者请保留本地链接并在源码目录更新，不要用线上安装覆盖。
 
 ### 从 GitHub 安装
 
 ```bash
-dsh plugin --profile web add github:caoyiwei850/dsh-ssh-ops#v0.4.14
+dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.5.0
 ```
 
-git 渠道装的是源码，安装期由 `prepare` 钩子自动执行 `npm run build` 生成入口 `lib/`，无需手动构建。**注意：pnpm ≥ 10 默认拦截依赖包的构建脚本**——若重启后 SSH 标签未出现，按 [INSTALL.md](INSTALL.md) 第 3 步检查 `node_modules/dsh-ssh-ops/lib/`：缺失说明构建被拦，进入该包目录执行 `npm install && npm run build`（或在该 profile 的 pnpm 配置 `onlyBuiltDependencies` 中放行 `dsh-ssh-ops`）后重启即可。
+git 渠道装的是源码，安装期由 `prepare` 钩子自动执行 `npm run build` 生成入口 `lib/`，无需手动构建。**注意：pnpm ≥ 10 默认拦截依赖包的构建脚本**——若重启后 SSH 标签未出现，按 [INSTALL.md](INSTALL.md) 第 3 步检查 `node_modules/dsh-ssh-fleet/lib/`：缺失说明构建被拦，进入该包目录执行 `npm install && npm run build`（或在该 profile 的 pnpm 配置 `onlyBuiltDependencies` 中放行 `dsh-ssh-fleet`）后重启即可。
 
 安装后重启 DSH Web：
 
@@ -136,14 +145,14 @@ dsh web
 
 ### 从发布压缩包安装
 
-从 [GitHub Releases](https://github.com/caoyiwei850/dsh-ssh-ops/releases/tag/v0.4.14) 下载 `dsh-ssh-ops-0.4.14.tgz` 后：
+从 [GitHub Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases/tag/v0.5.0) 下载 `dsh-ssh-fleet-0.5.0.tgz` 后：
 
 ```bash
-dsh plugin --profile web add /path/to/dsh-ssh-ops-0.4.14.tgz
+dsh plugin --profile web add /path/to/dsh-ssh-fleet-0.5.0.tgz
 dsh web
 ```
 
-`dsh-ssh-ops-0.4.14.zip` 适用于离线审阅或二次开发；解压后在目录中执行 `npm install`（构建自动完成）。
+`dsh-ssh-fleet-0.5.0.zip` 适用于离线审阅或二次开发；解压后在目录中执行 `npm install`（构建自动完成）。
 
 ## 使用方式
 
@@ -154,11 +163,11 @@ dsh web
 5. 需要数据库时，让 Agent 调 `db_connect`（或自己在「数据库」页签新建连接），随后即可在对话中查询/执行。
 6. 插件界面语言**自动跟随 DSH 自身的语言设置**（中文 / English）：切换即时重绘整个插件界面，Agent 可见的工具消息经回写即时并持久跟随；左侧设置菜单的「SSH 资源」标签与图标也随语言动态变化。
 
-**固定界面语言。** DSH 使用插件未内置的语言（如俄语）时，插件默认使用中文。可以在插件设置文件（`~/.dsh/storages/ssh_ops_settings.json`）中固定使用指定语言：
+**固定界面语言。** DSH 使用插件未内置的语言（如俄语）时，插件默认使用中文。可以在插件设置文件（`~/.dsh/storages/ssh_fleet_settings.json`）中固定使用指定语言。自 0.5.0 起存储域由 `ssh_ops_*` 更名为 `ssh_fleet_*`（含 `ssh_ops_profiles` → `ssh_fleet_profiles`、`ssh_ops_credentials` → `ssh_fleet_credentials`、`db_ops_profiles` → `db_fleet_profiles`、`ssh_ops_known_hosts` → `ssh_fleet_known_hosts`、`ssh_ops_settings` → `ssh_fleet_settings`、`ssh_ops_workspaces` → `ssh_fleet_workspaces`）：首次启动自动把旧域数据复制到新域（旧文件保留备份、不删除；已有新域文件不会被覆盖）：
 
 ```json
 {
-  "unit": { "name": "ssh_ops_settings", "version": 1 },
+  "unit": { "name": "ssh_fleet_settings", "version": 1 },
   "global": null,
   "tables": {
     "settings": {
@@ -238,7 +247,7 @@ dsh web
 | --- | --- |
 | `db_connect` | 连接 MySQL / PostgreSQL / Redis / MongoDB；回环地址自动经当前 SSH 服务器隧道，SSL 三档可选 |
 | `db_list_connections` | 列出已打开的数据库连接（仅用户询问时用） |
-| `db_query` | 在 MySQL/PostgreSQL 上跑**词法级强制只读**查询（仅放行 SELECT/SHOW/DESCRIBE/EXPLAIN/纯查询 WITH；拒绝写动词、`SELECT INTO`、`FOR UPDATE` 锁读、数据修改 CTE）；结果默认流式截断 200 行，30s 超时；`DSH_SSH_OPS_MAX_DB_ROWS` 可调整为最多 5000 行；支持 `?` / `$1` 占位符 |
+| `db_query` | 在 MySQL/PostgreSQL 上跑**词法级强制只读**查询（仅放行 SELECT/SHOW/DESCRIBE/EXPLAIN/纯查询 WITH；拒绝写动词、`SELECT INTO`、`FOR UPDATE` 锁读、数据修改 CTE）；结果默认流式截断 200 行，30s 超时；`DSH_SSH_FLEET_MAX_DB_ROWS`（旧名 `DSH_SSH_OPS_MAX_DB_ROWS` 兼容）可调整为最多 5000 行；支持 `?` / `$1` 占位符 |
 | `db_execute` | 执行写语句（INSERT/UPDATE/DELETE/CREATE/ALTER）；高危 SQL（DROP/TRUNCATE/SHUTDOWN）不执行，返回可复制卡片 |
 | `db_list_tables` | 列出 MySQL/PostgreSQL 当前 schema 的表 |
 | `db_describe_table` | 完整表结构：列、索引、外键、行数/容量估计、MySQL 附 `SHOW CREATE TABLE` DDL |
@@ -266,8 +275,8 @@ npm run pack:release
 
 生成物位于 `release/`：
 
-- `dsh-ssh-ops-0.4.14.tgz`：可直接被 DSH 安装。
-- `dsh-ssh-ops-0.4.14.zip`：完整离线源码包。
+- `dsh-ssh-fleet-0.5.0.tgz`：可直接被 DSH 安装。
+- `dsh-ssh-fleet-0.5.0.zip`：完整离线源码包。
 
 ## 许可
 

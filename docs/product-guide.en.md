@@ -2,17 +2,17 @@
 
 ---
 
-# DSH SSH Ops Product Guide
+# SSH Fleet Product Guide
 
 > Drive your servers from the DSH main conversation while keeping a real interactive terminal on the right — plus file management, port forwarding, database access, and multi-server batch execution, all in one plugin.
 
-**Version 0.4.14** · MIT License · [GitHub repository](https://github.com/caoyiwei850/dsh-ssh-ops) · [Releases](https://github.com/caoyiwei850/dsh-ssh-ops/releases)
+**Version 0.5.0** · MIT License · [GitHub repository](https://github.com/ciskonc/dsh-ssh-fleet) · [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases)
 
 ---
 
 ## 1. What it is
 
-**DSH SSH Ops** is an SSH operations plugin for DeepSeek Harness (DSH). Once installed, DSH gains a right-side sidebar tab — a real interactive SSH terminal — and the AI assistant in the main conversation gains a full suite of operations tools (connect, run commands, transfer files, query databases, build tunnels, batch execution) that works alongside you on the same server.
+**SSH Fleet** is an SSH operations plugin for DeepSeek Harness (DSH). Once installed, DSH gains a right-side sidebar tab — a real interactive SSH terminal — and the AI assistant in the main conversation gains a full suite of operations tools (connect, run commands, transfer files, query databases, build tunnels, batch execution) that works alongside you on the same server.
 
 It is not "a command line crammed into a chat box" — it is **two tracks running in parallel**:
 
@@ -66,15 +66,21 @@ The AI in the main conversation gains **40 tools** in total (see the appendix fo
 
 ### Three ways to install
 
-**GitHub channel (recommended)**:
+**npm channel (recommended)**:
 
 ```bash
-dsh plugin --profile web add github:caoyiwei850/dsh-ssh-ops#v0.4.14
+dsh plugin --profile web add dsh-ssh-fleet
 ```
 
-This installs source and builds automatically during install. Note that pnpm ≥ 10 blocks build scripts of dependencies by default — if the SSH tab does not appear after a restart, go into `node_modules/dsh-ssh-ops/`, run `npm install && npm run build`, and restart (see [INSTALL.md](../INSTALL.md) for details).
+**GitHub channel**:
 
-**Release tarball**: download the `.tgz` from [Releases](https://github.com/caoyiwei850/dsh-ssh-ops/releases) and run `dsh plugin --profile web add /path/to/dsh-ssh-ops-x.y.z.tgz`.
+```bash
+dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.5.0
+```
+
+The GitHub channel installs source and builds automatically during install. Note that pnpm ≥ 10 blocks build scripts of dependencies by default — if the SSH tab does not appear after a restart, go into `node_modules/dsh-ssh-fleet/`, run `npm install && npm run build`, and restart (see [INSTALL.md](../INSTALL.md) for details).
+
+**Release tarball**: download the `.tgz` from [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases) and run `dsh plugin --profile web add /path/to/dsh-ssh-fleet-x.y.z.tgz`.
 
 **Offline review / development**: download the `.zip`, unpack, and `npm install` (the build runs automatically).
 
@@ -169,7 +175,7 @@ You can also let the AI do it: `db_query` is a lexically enforced read-only gate
 
 ### 6.2 Working with the AI
 
-- **Visible, switchable target**: connections used by the AI carry an "**Agent**" badge; clicking another pane's server label moves the AI over.
+- **Visible, switchable target**: connections built by the AI carry a "**Created by agent**" badge; clicking another pane's server label moves the AI over.
 - **The main conversation auto-detects** the current connection — no internal connection IDs to hunt for.
 - **AI commands are visible**: `ssh_exec` commands appear in the right-side terminal and report exit code / output / cwd / duration / timeout / truncation; when a single idle interactive shell can be confirmed, its working directory is inherited.
 - **It does not peek at your terminal**: manual terminal content never silently enters the conversation; when the AI needs it, `ssh_terminal_context` reads a limited, redacted slice per user confirmation.
@@ -186,6 +192,13 @@ Under **Settings → SSH resources → edit a resource → Advanced** (right bel
 - You may enable "auto-connect on file operations", still gated by the settings switch that allows the AI to connect saved servers; an auto-connected machine is opened in the right-side panel so you always see which server is in play.
 
 **Boundary (important)**: this is not a remote mount. DSH's native `read`/`write`/`edit`/`glob`/`grep` and local bash still run on your own machine — the host mounts exactly one filesystem backend and this plugin does not touch it. Remote reads and writes go through `sftp_*` or `ssh_exec`; `@` completion stays local too. Binding is the **operator's** decision: only the panel can change it, and the AI has no tool for it.
+
+### 6.2.2 Per-agent connection ownership
+
+- **Every agent session has its own default connection and read cursor**: tools that omit `connection_id` act on the calling session's own default connection — concurrent agents never preempt each other, and terminal read cursors advance per session;
+- **Ownership is visible**: the panel shows a "Created by agent" badge according to which session built each connection;
+- **Watching is never interrupted**: connections an agent builds appear as background tabs without switching the tab you are currently watching; on a plain host, multiple agents connecting to the same server each build their own independent connection (no sharing);
+- **Watch any time**: the operator can click a tab at any time to switch to that agent's terminal view (a read-only view switch that changes neither ownership nor cursors).
 
 ### 6.3 AI command execution policy (important)
 
@@ -218,14 +231,14 @@ When the blocklist triggers, the whole tool call **suspends in the conversation*
 ### 6.5 Database engineering
 
 - `db_query` is a lexically enforced **true read-only gate**: blocks write-verb subqueries, PG data-modifying CTEs, `SELECT INTO`, and `FOR UPDATE` locking reads; keywords inside string literals are never misfired on;
-- Streaming truncation defaults to 200 rows + 30 s timeout (environment variable `DSH_SSH_OPS_MAX_DB_ROWS` raises it up to 5000); a per-connection `query_timeout_ms` widens the deadline for slow databases (`0` = unlimited);
+- Streaming truncation defaults to 200 rows + 30 s timeout (environment variable `DSH_SSH_FLEET_MAX_DB_ROWS` raises it up to 5000; the legacy name `DSH_SSH_OPS_MAX_DB_ROWS` still works); a per-connection `query_timeout_ms` widens the deadline for slow databases (`0` = unlimited);
 - Interactive transactions `db_tx_begin/execute/commit/rollback` (exclusive connection, auto-rollback after 5 minutes idle);
 - `db_describe_table` (columns/indexes/foreign keys/DDL/row counts), `db_explain` (execution plans), `db_preview` (paged sampling), `db_export` (CSV/JSON export, optionally written to the server over SSH and picked up from the Files tab);
 - Panel side: table tree, preview view, one-click CSV export (with BOM for Excel compatibility), 50-entry query history.
 
 ### 6.6 UI language
 
-The interface automatically follows DSH's own language (Chinese / English), redrawing immediately on switch. If the host runs a language the plugin does not ship (e.g. Russian), it falls back to Chinese — such environments can pin the language in the settings file (`~/.dsh/storages/ssh_ops_settings.json`) with `autoApplySystemLanguage: false` + `language` (edit while DSH is stopped).
+The interface automatically follows DSH's own language (Chinese / English), redrawing immediately on switch. If the host runs a language the plugin does not ship (e.g. Russian), it falls back to Chinese — such environments can pin the language in the settings file (`~/.dsh/storages/ssh_fleet_settings.json`) with `autoApplySystemLanguage: false` + `language` (edit while DSH is stopped).
 
 ## 7. Ready-made recipes
 
@@ -244,7 +257,7 @@ The interface automatically follows DSH's own language (Chinese / English), redr
 ## 8. FAQ
 
 **No SSH tab after installing?**
-① Did you fully quit and restart DSH? ② On the GitHub channel with pnpm ≥ 10, check whether `node_modules/dsh-ssh-ops/lib/` exists (missing = build script blocked; go into the package and run `npm install && npm run build`).
+① Did you fully quit and restart DSH? ② On the GitHub channel with pnpm ≥ 10, check whether `node_modules/dsh-ssh-fleet/lib/` exists (missing = build script blocked; go into the package and run `npm install && npm run build`).
 
 **The AI says it "cannot enumerate saved resources"?**
 Expected. Turn on **Settings → SSH Resources → AI command execution policy → AI auto-connect** before the AI can connect to saved servers by name.
@@ -284,4 +297,4 @@ Omitting `connection_id` / `db_connection_id` targets the currently active conne
 
 ---
 
-*This document matches v0.4.14; for the fine detail consult the [README](../README.en.md) and the [CHANGELOG](../CHANGELOG.md).*
+*This document matches v0.5.0; for the fine detail consult the [README](../README.en.md) and the [CHANGELOG](../CHANGELOG.md).*

@@ -1,5 +1,5 @@
 /**
- * dsh-ssh-ops browser plugin entry.
+ * dsh-ssh-fleet browser plugin entry.
  *
  * - Official Sidebar mode (requires `sidebarRightTabs` + `sidebarRight`): the
  *   SSH terminal is a TAB of the official right-Sidebar, beside the built-in
@@ -31,11 +31,11 @@ import { installSettingsNavIcon } from "./nav-icon.js";
 import { registerSettingsNavIcon } from "./settings-nav-icon.js";
 import TYPERT_REMOTE from "../remote.js";
 
-const NS = "ssh-ops";
+const NS = "ssh-fleet";
 
 /** The tab kind this plugin owns in the official Sidebar, and its registry id. */
 export const SSH_TAB_KIND = "ssh";
-export const SSH_TAB_ID = "dsh-ssh-ops";
+export const SSH_TAB_ID = "dsh-ssh-fleet";
 
 export const inject = ["remote", "remote.credentials", "slots", "locale", "connection"];
 
@@ -116,7 +116,7 @@ export async function apply(ctx) {
     own(activateSidebarWhenAvailable(ctx, {
       registerSidebar: (sidebarCtx) => applySidebarRegistrations(sidebarCtx, { api, hostT }),
       onSidebarError: (error) => {
-        console.error("[dsh-ssh-ops] sidebar tab registration failed; no terminal surface available:", error);
+        console.error("[dsh-ssh-fleet] sidebar tab registration failed; no terminal surface available:", error);
       }
     }));
 
@@ -126,7 +126,7 @@ export async function apply(ctx) {
       slots: ctx.slots,
       component: SettingsTerminalIcon,
       fallback: () => installSettingsNavIcon(ctx, () => hostT("settingsSectionLabel")),
-      onError: (error) => console.error("[dsh-ssh-ops] settings nav icon unavailable:", error)
+      onError: (error) => console.error("[dsh-ssh-fleet] settings nav icon unavailable:", error)
     }));
 
     // Optional host services must be obtained inside their own injection
@@ -150,11 +150,11 @@ export async function apply(ctx) {
       ctx.slots.register(
         {
           name: "settings.section",
-          id: "ssh-ops-resources",
+          id: "ssh-fleet-resources",
           order: 35,
           label: () => hostT("settingsSectionLabel"), // getter: the host menu re-renders it per language change
           locale: NS,
-          inject: () => ({ api, credentials: ctx.remote?.credentials, pluginManager, openPluginManager: typeof pluginNavigation?.openBundle === "function" ? () => pluginNavigation?.openBundle("dsh-ssh-ops") : undefined })
+          inject: () => ({ api, credentials: ctx.remote?.credentials, pluginManager, openPluginManager: typeof pluginNavigation?.openBundle === "function" ? () => pluginNavigation?.openBundle("dsh-ssh-fleet") : undefined })
         },
         SshResources
       )
@@ -167,7 +167,7 @@ export async function apply(ctx) {
     try {
       await unwind();
     } catch (cleanupError) {
-      console.error("[dsh-ssh-ops] apply failed and its cleanup failed too:", cleanupError);
+      console.error("[dsh-ssh-fleet] apply failed and its cleanup failed too:", cleanupError);
     }
     throw error;
   }
@@ -193,7 +193,7 @@ function applySidebarRegistrations(ctx, { api, hostT }) {
       try {
         ctx.sidebarRight.openTab(SSH_TAB_KIND);
       } catch (error) {
-        console.warn("[dsh-ssh-ops] openTab failed:", error?.message ?? error);
+        console.warn("[dsh-ssh-fleet] openTab failed:", error?.message ?? error);
       }
     });
     own(() => sshUiSetSurfaceOpener(null));
@@ -224,7 +224,7 @@ function applySidebarRegistrations(ctx, { api, hostT }) {
       ctx.slots.register(
         {
           name: "conversation.session.header.actions",
-          id: "ssh-ops-tab-action",
+          id: "ssh-fleet-tab-action",
           order: 90,
           locale: NS
         },
@@ -234,7 +234,7 @@ function applySidebarRegistrations(ctx, { api, hostT }) {
               try {
                 ctx.sidebarRight.openTab(SSH_TAB_KIND);
               } catch (error) {
-                console.warn("[dsh-ssh-ops] openTab failed:", error?.message ?? error);
+                console.warn("[dsh-ssh-fleet] openTab failed:", error?.message ?? error);
               }
             },
             isActive: () => {
@@ -261,7 +261,7 @@ function applySidebarRegistrations(ctx, { api, hostT }) {
   }
 }
 
-const SSH_TAB_SELECTOR = '[data-dsh-ssh-ops-tab="true"]';
+const SSH_TAB_SELECTOR = '[data-dsh-ssh-fleet-tab="true"]';
 
 /**
  * The settings dialog also owns a tablist.  SSH belongs only beside the
@@ -276,7 +276,7 @@ function findConversationTablist() {
 }
 
 function syncSshTabButton(button, active, { title, activeTitle }) {
-  const activeClass = button.dataset.dshSshOpsActiveClass;
+  const activeClass = button.dataset.dshSshFleetActiveClass;
   if (activeClass) button.classList.toggle(activeClass, active);
   button.setAttribute("aria-pressed", active ? "true" : "false");
   button.title = active ? (activeTitle ?? title) : title;
@@ -318,7 +318,7 @@ function SshTabButtonHost({ press, isActive, title, activeTitle, ariaLabel, watc
       if (!button) {
         button = document.createElement("button");
         button.type = "button";
-        button.dataset.dshSshOpsTab = "true";
+        button.dataset.dshSshFleetTab = "true";
         button.textContent = "SSH";
         button.setAttribute("aria-label", ariaLabel);
         // Copy an unselected host tab.  Copying the first tab would also copy
@@ -331,7 +331,7 @@ function SshTabButtonHost({ press, isActive, title, activeTitle, ariaLabel, watc
         const activeClass = [...(selectedTab?.classList ?? [])].find(
           (className) => /tabActive\b/.test(className) && !button.classList.contains(className)
         );
-        if (activeClass) button.dataset.dshSshOpsActiveClass = activeClass;
+        if (activeClass) button.dataset.dshSshFleetActiveClass = activeClass;
         tablist.appendChild(button);
       }
       // Assignment (rather than addEventListener) makes remounts idempotent.

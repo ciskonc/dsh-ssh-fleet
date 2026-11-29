@@ -1,5 +1,5 @@
 /**
- * Directory transfer scheduling for dsh-ssh-ops SFTP batch upload/download.
+ * Directory transfer scheduling for dsh-ssh-fleet SFTP batch upload/download.
  *
  * The unit of work is a `{ path, size, run }` task descriptor; this module
  * owns nothing but the scheduling policy:

@@ -291,7 +291,7 @@ export class SshApi {
       const xhr = new XMLHttpRequest();
       const query = new URLSearchParams({ connectionId, path });
       if (!overwrite) query.set("overwrite", "false");
-      xhr.open("PUT", `/ssh-ops/stream/file?${query}`);
+      xhr.open("PUT", `/ssh-fleet/stream/file?${query}`);
       xhr.upload.onprogress = (event) => onProgress?.(event.loaded, file.size);
       xhr.upload.onload = () => onProgress?.(file.size, file.size);
       xhr.onerror = () => reject(new SshApiError("upload-network", "Upload connection failed"));

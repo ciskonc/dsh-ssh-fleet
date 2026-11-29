@@ -633,12 +633,19 @@ function QueryPane({ api, connection, onError, previewTable, onClearPreview }) {
   // Per-connection query history, persisted in localStorage. Keyed by the
   // stable endpoint/account identity, not the runtime dbConnectionId: ids are
   // new on every reconnect, which would orphan history and grow localStorage.
-  const historyKey = `dsh-ssh-ops:db-history:${connection.type}:${connection.host}:${connection.port}:${connection.database ?? ""}:${connection.username ?? ""}`;
+  const historyKey = `dsh-ssh-fleet:db-history:${connection.type}:${connection.host}:${connection.port}:${connection.database ?? ""}:${connection.username ?? ""}`;
+  // Rebrand fallback (0.5.0): the pre-rebrand key is read once when the new
+  // key is empty; legacy history is never written back.
+  const legacyHistoryKey = historyKey.replace("dsh-ssh-fleet:db-history:", "dsh-ssh-ops:db-history:");
   const [history, setHistory] = useState([]);
   useEffect(() => {
-    try { setHistory(JSON.parse(localStorage.getItem(historyKey) ?? "[]")); }
+    try {
+      let raw = localStorage.getItem(historyKey);
+      if (raw === null || raw === "") raw = localStorage.getItem(legacyHistoryKey);
+      setHistory(JSON.parse(raw ?? "[]"));
+    }
     catch { setHistory([]); }
-  }, [historyKey]);
+  }, [historyKey, legacyHistoryKey]);
   const pushHistory = useCallback((entry) => {
     setHistory((h) => {
       const next = [{ ...entry }, ...h.filter((x) => x.sql !== entry.sql)].slice(0, HISTORY_LIMIT);

@@ -7,7 +7,7 @@ import { DESCRIPTORS } from "./descriptors.js";
 import { sshErrorSchema } from "./schemas.js";
 
 export const TYPERT = {
-  package: "dsh-ssh-ops",
+  package: "dsh-ssh-fleet",
   face: "host",
   schemas: [
     // 0.1.6-alpha.2 loader requires create(); alpha.1 registry reads .schema — ship both.

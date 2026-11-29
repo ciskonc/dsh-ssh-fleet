@@ -6,7 +6,7 @@
  */
 import * as S from "./schemas.js";
 
-const PACKAGE = "dsh-ssh-ops";
+const PACKAGE = "dsh-ssh-fleet";
 const NS = "sshOps";
 
 function def(method, requestSchema, requestType, resultSchema, resultType, options = {}) {

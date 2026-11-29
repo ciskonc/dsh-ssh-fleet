@@ -30,7 +30,7 @@ await build({
   target: "es2022",
   bundle: true,
   sourcemap: false,
-  define: { __DSH_SSH_OPS_VERSION__: JSON.stringify(manifest.version), __DSH_HIGHLIGHT_WORKER_SOURCE__: JSON.stringify(worker.outputFiles[0].text) },
+  define: { __DSH_SSH_FLEET_VERSION__: JSON.stringify(manifest.version), __DSH_HIGHLIGHT_WORKER_SOURCE__: JSON.stringify(worker.outputFiles[0].text) },
   // xterm/zod are inlined; react stays external (resolved by the host page
   // through the ModuleLoader seed table).
   external: ["react", "react/*", "@deepseek-ai/*"],
@@ -43,7 +43,7 @@ const indented = raw.split("\n").map((line) => {
   return normalized ? "\t\t" + normalized : "";
 }).join("\n");
 const wrapped =
-  "window.__ModuleLoader__.load({\n\tid: \"dsh-ssh-ops\",\n\tfactory: (require) => {\n\t\tvar module = { exports: {} };\n\t\tvar exports = module.exports;\n" +
+  "window.__ModuleLoader__.load({\n\tid: \"dsh-ssh-fleet\",\n\tfactory: (require) => {\n\t\tvar module = { exports: {} };\n\t\tvar exports = module.exports;\n" +
   indented +
   "\n\t\treturn module.exports;\n\t}\n});\n";
 writeFileSync(clientOut, wrapped, "utf8");

@@ -9,7 +9,7 @@ import { readFile } from "node:fs/promises";
 import SshOpsService from "../src/index.js";
 import { SESSION_LOG_LIMITS, SessionLogStore } from "../src/session-log.js";
 
-const dir = mkdtempSync(join(tmpdir(), "dsh-ssh-ops-logs-"));
+const dir = mkdtempSync(join(tmpdir(), "dsh-ssh-fleet-logs-"));
 const store = new SessionLogStore({ dir, limits: { maxSessionBytes: 64, maxTotalBytes: 200 } });
 
 try {
@@ -35,7 +35,7 @@ try {
 
   // ── first-byte recording: begin + append in the same tick ──────────────────
 {
-  const lazyDir = mkdtempSync(join(tmpdir(), "dsh-ssh-ops-logs-lazy-"));
+  const lazyDir = mkdtempSync(join(tmpdir(), "dsh-ssh-fleet-logs-lazy-"));
   try {
     const lazy = new SessionLogStore({ dir: lazyDir });
     assert.equal(lazy.has("s-lazy"), false);
@@ -54,7 +54,7 @@ try {
     // ── empty and over-run reads stay total (ERR_OUT_OF_RANGE regression) ──────
     // A log file exists from begin() before any flush; a flushed-but-empty file
     // and an offset past the end must both return an empty page, never throw.
-    const emptyStore = new SessionLogStore({ dir: mkdtempSync(join(tmpdir(), "dsh-ssh-ops-logs-empty-")) });
+    const emptyStore = new SessionLogStore({ dir: mkdtempSync(join(tmpdir(), "dsh-ssh-fleet-logs-empty-")) });
     try {
       await emptyStore.begin({ sessionId: "s-empty", host: "h" });
       // Force the window the bug lives in: log file exists with 0 bytes (the
@@ -153,7 +153,7 @@ try {
 
 // ── service layer: the RPCs over the store, plus the wiring contract ───────
 {
-  const svcDir = mkdtempSync(join(tmpdir(), "dsh-ssh-ops-logs-svc-"));
+  const svcDir = mkdtempSync(join(tmpdir(), "dsh-ssh-fleet-logs-svc-"));
   try {
     const service = Object.create(SshOpsService.prototype);
     service.config = { sessionLogEnabled: true, sessionLogDir: svcDir };

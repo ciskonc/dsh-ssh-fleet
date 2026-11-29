@@ -6,7 +6,7 @@
  * a throw anywhere later (dictionary registration, slots, sidebar wiring) lost
  * the disposer list: the locale dictionaries stayed registered and every
  * retry died on
- *   `locale namespace "ssh-ops" already has locale "zh"`
+ *   `locale namespace "ssh-fleet" already has locale "zh"`
  * — burying the original error until a full page reload (issue #37).
  *
  * The contract under test is plugin-side, so the retry is exercised by
@@ -118,7 +118,7 @@ try {
     };
   }
 
-  const dictionaryCount = (locale) => locale.dicts.get("ssh-ops")?.size ?? 0;
+  const dictionaryCount = (locale) => locale.dicts.get("ssh-fleet")?.size ?? 0;
 
   // The client entry must coalesce startup notifications and settle even if
   // persisting a language causes the host to publish its locale again (#58).
@@ -219,7 +219,7 @@ try {
     // Host retry: apply() again on the same faces, no teardown in between.
     failing = false;
     const teardown = await entry.apply(ctx);
-    assert.deepEqual([...locale.dicts.get("ssh-ops")?.keys() ?? []], ["zh", "en"],
+    assert.deepEqual([...locale.dicts.get("ssh-fleet")?.keys() ?? []], ["zh", "en"],
       "after recovery the dictionaries are registered exactly once, in both languages");
     assert.deepEqual(slots.injections, ["settings.section.icon", "settings.section"],
       "the settings section is registered again after recovery");

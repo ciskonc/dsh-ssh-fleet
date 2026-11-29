@@ -578,9 +578,9 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   const tabsBlock = panel.slice(tabsStart, tabsEnd);
   assert.ok(tabsStart > 0 && tabsEnd > tabsStart, "the server-tab block was located");
   assert.doesNotMatch(tabsBlock, /activeConnectionId/, "the server tabs are rendered without consulting the viewing pointer");
-  assert.doesNotMatch(panel, /data-dsh-ssh-ops-agent-target/, "the old 'agent target' marker is gone");
+  assert.doesNotMatch(panel, /data-dsh-ssh-fleet-agent-target/, "the old 'agent target' marker is gone");
   assert.doesNotMatch(panel, /点击其他栏可切换/, "and no text promises that a click switches an agent");
-  assert.match(panel, /data-dsh-ssh-ops-agent-owner=\{conn\.owner\}/, "the badge carries the owning agent's short label");
+  assert.match(panel, /data-dsh-ssh-fleet-agent-owner=\{conn\.owner\}/, "the badge carries the owning agent's short label");
   assert.match(panel, /conn\.restrictedHost \? t\("（单会话主机）"\)/, "a single-session host is flagged on its tab");
 }
 

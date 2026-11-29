@@ -1,5 +1,5 @@
 /**
- * dsh-ssh-ops host half: a Typert Remote service named `sshOps` that manages
+ * dsh-ssh-fleet host half: a Typert Remote service named `sshOps` that manages
  * ssh2 connections and PTY shell sessions, streaming output to the browser
  * through long-poll reads. Also registers agent tools (ssh_connect, ssh_exec,
  * ...) so the main conversation can drive the same sessions the panel shows.
@@ -10,6 +10,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { findReusableProfileConnection } from "./profile-connection.js";
 import { resolveProfileRef, noConnectionGuidance, AUTO_CONNECT_DISABLED_MESSAGE, formatSavedResources } from "./agent-connect.js";
 import { agentKeyOf, createAgentScope, isAgentKey } from "./agent-scope.js";
+import { migrateLegacyStorageDomains } from "./legacy-migration.js";
 import net from "node:net";
 import ssh2 from "ssh2";
 import { Service } from "@deepseek-ai/cordis";
@@ -133,7 +134,7 @@ const STREAM_HEARTBEAT_MS = 15000;
 // browser-cookie fence (the same guard the typert gateway applies to /api and
 // /api/remote.mux). Raw bytes on the wire — no base64 envelope, and no
 // whole-file buffering on either side of the ssh2 SFTP streams.
-const STREAM_ROUTE_PREFIX = "/ssh-ops/stream";
+const STREAM_ROUTE_PREFIX = "/ssh-fleet/stream";
 const STREAM_HIGH_WATER_MARK = 256 * 1024;
 // Zombie-upload bound: a paused request cannot observe the client's FIN while
 // unread body bytes precede it (Node reports request close only after the body
@@ -151,18 +152,18 @@ const MAX_EXIT_TOMBSTONES = 64;
 const DEFAULT_DB_ROWS = 200;
 const HARD_MAX_DB_ROWS = 5000;
 
-function parseDbRows(raw = process.env.DSH_SSH_OPS_MAX_DB_ROWS) {
+function parseDbRows(raw = process.env.DSH_SSH_FLEET_MAX_DB_ROWS ?? process.env.DSH_SSH_OPS_MAX_DB_ROWS) {
   if (raw === undefined) return DEFAULT_DB_ROWS;
-  if (!/^[1-9][0-9]*$/.test(raw)) throw new Error("DSH_SSH_OPS_MAX_DB_ROWS must be a positive integer <= 5000");
+  if (!/^[1-9][0-9]*$/.test(raw)) throw new Error("DSH_SSH_FLEET_MAX_DB_ROWS must be a positive integer <= 5000");
   const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value > HARD_MAX_DB_ROWS) throw new Error("DSH_SSH_OPS_MAX_DB_ROWS must be a positive integer <= 5000");
+  if (!Number.isSafeInteger(value) || value > HARD_MAX_DB_ROWS) throw new Error("DSH_SSH_FLEET_MAX_DB_ROWS must be a positive integer <= 5000");
   return value;
 }
 
-function parseDbToolRegistration(raw = process.env.DSH_SSH_OPS_REGISTER_DB_TOOLS) {
+function parseDbToolRegistration(raw = process.env.DSH_SSH_FLEET_REGISTER_DB_TOOLS ?? process.env.DSH_SSH_OPS_REGISTER_DB_TOOLS) {
   if (raw === undefined || raw === "1" || raw?.toLowerCase() === "true") return true;
   if (raw === "0" || raw?.toLowerCase() === "false") return false;
-  throw new Error("DSH_SSH_OPS_REGISTER_DB_TOOLS must be 0, 1, true, or false");
+  throw new Error("DSH_SSH_FLEET_REGISTER_DB_TOOLS must be 0, 1, true, or false");
 }
 
 const profileRecordSchema = z.object({
@@ -219,7 +220,7 @@ const groupRecordSchema = z.object({
 // tests can assert that the records each save path writes satisfy the schemas
 // DSH re-validates when it reopens the domain at boot.
 export const profileDomainSpec = defineDomain({
-  name: "ssh_ops_profiles",
+  name: "ssh_fleet_profiles",
   version: 1,
   tables: {
     profiles: domainTable(profileRecordSchema),
@@ -231,7 +232,7 @@ export const profileDomainSpec = defineDomain({
 // profile unit. DSH's JSON storage rejects in-place unit-version changes, and
 // users' existing server profiles must never prevent the host from booting.
 export const credentialDomainSpec = defineDomain({
-  name: "ssh_ops_credentials",
+  name: "ssh_fleet_credentials",
   version: 1,
   tables: { credentials: domainTable(credentialRecordSchema) }
 });
@@ -254,7 +255,7 @@ const dbProfileRecordSchema = z.object({
 });
 
 export const dbProfileDomainSpec = defineDomain({
-  name: "db_ops_profiles",
+  name: "db_fleet_profiles",
   version: 1,
   tables: {
     profiles: domainTable(dbProfileRecordSchema)
@@ -271,7 +272,7 @@ const knownHostRecordSchema = z.object({
 });
 
 export const knownHostDomainSpec = defineDomain({
-  name: "ssh_ops_known_hosts",
+  name: "ssh_fleet_known_hosts",
   version: 1,
   tables: {
     known_hosts: domainTable(knownHostRecordSchema)
@@ -305,7 +306,7 @@ const settingsRecordSchema = z.object({
 });
 
 export const settingsDomainSpec = defineDomain({
-  name: "ssh_ops_settings",
+  name: "ssh_fleet_settings",
   version: 1,
   tables: {
     settings: domainTable(settingsRecordSchema)
@@ -469,7 +470,7 @@ export default class SshOpsService extends TypertRemoteService {
   operatorApprovals = new Map();
   /** batchId -> operator-selected batch exec task awaiting selection/execution. */
   batchTasks = new Map();
-  transferTasks = new TransferTasks({ journalPath: joinPath(homedir(), ".dsh", "ssh-ops-transfer-journal.json") });
+  transferTasks = new TransferTasks({ journalPath: joinPath(homedir(), ".dsh", "ssh-fleet-transfer-journal.json") });
 
   /**
    * The connection the right-side panel is WATCHING. It is a pure viewing
@@ -481,13 +482,13 @@ export default class SshOpsService extends TypertRemoteService {
   /**
    * Agent auto-connect switch (issue #25): when true the agent may connect
    * saved SSH resources itself (ssh_connect_profile, and ssh_list shows the
-   * saved resources). Persisted in ssh_ops_settings; default OFF.
+   * saved resources). Persisted in ssh_fleet_settings; default OFF.
    */
   agentAutoConnect = false;
   /**
    * Global default execution policy ("standard" | "custom" | "allowAll") and
    * the custom tier's released deny-list category keys. Persisted in
-   * ssh_ops_settings; the default keeps the historical behavior where every
+   * ssh_fleet_settings; the default keeps the historical behavior where every
    * destructive pattern is held for the operator. Resource records may
    * override the tier per server; a session switch (execPolicySet) overrides
    * both in memory for one connection and never persists.
@@ -498,7 +499,7 @@ export default class SshOpsService extends TypertRemoteService {
   /**
    * Last username the operator saved a server with; the panel prefills its
    * new-server form with it (issue #36 feedback — no manual knob). Persisted
-   * in ssh_ops_settings on every profileSave; null falls back to "root".
+   * in ssh_fleet_settings on every profileSave; null falls back to "root".
    */
   defaultUsername = null;
   /**
@@ -512,7 +513,7 @@ export default class SshOpsService extends TypertRemoteService {
   /**
    * Whether the plugin follows DSH's own Settings → Language ("true", the
    * default) or is pinned to the stored `language` value ("false", operator
-   * edit of ssh_ops_settings.json). When false the host language is neither
+   * edit of ssh_fleet_settings.json). When false the host language is neither
    * followed nor written back by the browser half.
    */
   autoApplySystemLanguage = true;
@@ -538,10 +539,10 @@ export default class SshOpsService extends TypertRemoteService {
       maxCaptureBytes: MAX_CAPTURE_BYTES,
       streamHeartbeatMs: STREAM_HEARTBEAT_MS,
       registerDbAgentTools: parseDbToolRegistration(),
-      dbToolsOnDemand: !/^(0|false)$/i.test(process.env.DSH_SSH_OPS_DB_TOOLS_ON_DEMAND ?? ""),
+      dbToolsOnDemand: !/^(0|false)$/i.test(process.env.DSH_SSH_FLEET_DB_TOOLS_ON_DEMAND ?? process.env.DSH_SSH_OPS_DB_TOOLS_ON_DEMAND ?? ""),
       maxDbRows: parseDbRows(),
       // Session recording is on by default; the directory defaults to
-      // ~/.dsh/ssh-ops-logs and is resolved lazily on first use.
+      // ~/.dsh/ssh-fleet-logs and is resolved lazily on first use.
       sessionLogEnabled: true,
       sessionLogDir: undefined,
       ...config
@@ -570,7 +571,7 @@ export default class SshOpsService extends TypertRemoteService {
       this.pinnedConnections?.clear();
       this.agentScopeStore?.clear();
       try { this.dbOps?.closeAll().catch(() => {}); } catch {}
-    }, "ssh-ops: cleanup");
+    }, "ssh-fleet: cleanup");
     this.dbOps = new DbOpsManager(this, this.config.maxDbRows);
     // Streaming file routes (workbench S6 patch): reactive inject — no hard
     // activation dependency, so compositions without a webserver simply never
@@ -584,29 +585,40 @@ export default class SshOpsService extends TypertRemoteService {
         handler: (req, res) => {
           this.handleStreamRoute(req, res, hostCtx.connection);
         }
-      }), "ssh-ops: streaming file routes");
+      }), "ssh-fleet: streaming file routes");
 
     });
   }
 
   async [Service.init]() {
+    // One-time rebrand migration (0.5.0): the JSON storage backend rejects a
+    // unit file whose embedded `unit.name` does not match the opened domain,
+    // so every pre-rebrand ssh_ops_* file must be copied to its ssh_fleet_*
+    // name (header rewritten) before the first open. Every pair fails
+    // independently and never blocks the service from starting.
+    try {
+      const migratedDomains = migrateLegacyStorageDomains({
+        log: (message) => this.ctx.logger?.warn?.(`[dsh-ssh-fleet] ${message}`)
+      });
+      if (migratedDomains > 0) this.ctx.logger?.warn?.(`[dsh-ssh-fleet] migrated ${migratedDomains} legacy storage domain(s)`);
+    } catch {}
     const domain = await this.ctx.storageDomain.open(profileDomainSpec);
     this.profileTable = domain.table("profiles");
     this.groupTable = domain.table("groups");
-    this.ctx.effect(() => () => domain.close(), "ssh-ops: profile domain close");
+    this.ctx.effect(() => () => domain.close(), "ssh-fleet: profile domain close");
     const credentialDomain = await this.ctx.storageDomain.open(credentialDomainSpec);
     this.credentialTable = credentialDomain.table("credentials");
-    this.ctx.effect(() => () => credentialDomain.close(), "ssh-ops: credential domain close");
+    this.ctx.effect(() => () => credentialDomain.close(), "ssh-fleet: credential domain close");
     const dbDomain = await this.ctx.storageDomain.open(dbProfileDomainSpec);
     this.dbProfileTable = dbDomain.table("profiles");
-    this.ctx.effect(() => () => dbDomain.close(), "ssh-ops: db profile domain close");
+    this.ctx.effect(() => () => dbDomain.close(), "ssh-fleet: db profile domain close");
     const knownHostDomain = await this.ctx.storageDomain.open(knownHostDomainSpec);
     this.knownHostTable = knownHostDomain.table("known_hosts");
     this.knownHosts = new KnownHosts(this.knownHostTable);
-    this.ctx.effect(() => () => knownHostDomain.close(), "ssh-ops: known-host domain close");
+    this.ctx.effect(() => () => knownHostDomain.close(), "ssh-fleet: known-host domain close");
     const settingsDomain = await this.ctx.storageDomain.open(settingsDomainSpec);
     this.settingsTable = settingsDomain.table("settings");
-    this.ctx.effect(() => () => settingsDomain.close(), "ssh-ops: settings domain close");
+    this.ctx.effect(() => () => settingsDomain.close(), "ssh-fleet: settings domain close");
     // Load the persisted operator switch; a missing row (first boot) keeps the
     // safe default off, and a read failure must not block service startup.
     try {
@@ -627,7 +639,7 @@ export default class SshOpsService extends TypertRemoteService {
       // installs keep the auto-follow behaviour.
       this.autoApplySystemLanguage = loaded.autoApplySystemLanguage;
       // Materialize the default: the flag is an operator-editable field of
-      // ssh_ops_settings.json, so a record that predates it must gain the
+      // ssh_fleet_settings.json, so a record that predates it must gain the
       // explicit "true" on first load after the upgrade — otherwise the
       // settings file would never show the knob the operator can flip.
       if (settingsRecord.autoApplySystemLanguage === undefined) {
@@ -644,14 +656,14 @@ export default class SshOpsService extends TypertRemoteService {
     const workspaceDomain = await this.ctx.storageDomain.open(remoteWorkspaceDomainSpec);
     this.remoteWorkspaceTable = workspaceDomain.table("workspaces");
     this.remoteWorkspaces = new RemoteWorkspaceStore(this.remoteWorkspaceTable);
-    this.ctx.effect(() => () => workspaceDomain.close(), "ssh-ops: remote workspace domain close");
+    this.ctx.effect(() => () => workspaceDomain.close(), "ssh-fleet: remote workspace domain close");
     this.registerTools(this.ctx);
     // The model must know which of its tools reach which filesystem. Announced
     // only for a bound workspace, so an ordinary local workspace keeps the
     // system prompt it always had (issue #38).
     this.ctx.inject(["systemPrompt"], (promptCtx) => {
       promptCtx.effect(() => promptCtx.systemPrompt.context({
-        name: "ssh-ops:remote-workspace",
+        name: "ssh-fleet:remote-workspace",
         order: promptCtx.systemPrompt.getContextOrder("WORKING_DIRECTORY") + 1,
         required: false,
         interpolate: false,
@@ -662,7 +674,7 @@ export default class SshOpsService extends TypertRemoteService {
             return "";
           }
         }
-      }), "ssh-ops: remote workspace prompt");
+      }), "ssh-fleet: remote workspace prompt");
     });
   }
 
@@ -1755,7 +1767,7 @@ export default class SshOpsService extends TypertRemoteService {
    */
   log(message) {
     try { this.ctx?.logger?.warn?.(message); } catch {}
-    try { console.warn("[dsh-ssh-ops]", message); } catch {}
+    try { console.warn("[dsh-ssh-fleet]", message); } catch {}
   }
 
   attachTransportHandlers(record) {
@@ -1865,7 +1877,7 @@ export default class SshOpsService extends TypertRemoteService {
         for (const hop of record.hops ?? []) { try { hop.end(); } catch {} }
         record.hops = [];
         for (const waiter of record.reconnectWaiters.splice(0)) { try { waiter(false); } catch {} }
-        try { console.warn("[dsh-ssh-ops] Automatic reconnect stopped after an unexpected error:", error); } catch {}
+        try { console.warn("[dsh-ssh-fleet] Automatic reconnect stopped after an unexpected error:", error); } catch {}
       }
     }, delay);
   }
@@ -4538,7 +4550,7 @@ export default class SshOpsService extends TypertRemoteService {
     }
   }
 
-  /** GET /ssh-ops/stream/file?connectionId&path — unbounded raw-byte download. */
+  /** GET /ssh-fleet/stream/file?connectionId&path — unbounded raw-byte download. */
   async streamDownloadFile(req, res, url, connectionId) {
     const remotePath = url.searchParams.get("path");
     if (remotePath === null || remotePath === "") {
@@ -4611,7 +4623,7 @@ export default class SshOpsService extends TypertRemoteService {
     res.on("close", destroy);
     stream.on("error", (error) => {
       destroy();
-      this.ctx.logger.warn(new Error(`ssh-ops stream download failed: ${remotePath}: ${error.message}`));
+      this.ctx.logger.warn(new Error(`ssh-fleet stream download failed: ${remotePath}: ${error.message}`));
       // Headers already out: a truncated body is the only honest failure left.
       if (!res.writableEnded) res.destroy();
     });
@@ -4619,7 +4631,7 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /**
-   * PUT /ssh-ops/stream/file?connectionId&path[&overwrite=false][&onCancel=keep]
+   * PUT /ssh-fleet/stream/file?connectionId&path[&overwrite=false][&onCancel=keep]
    * — unbounded raw-byte upload with OS-level backpressure. Cancel = request
    * socket closing before the body ends: destroy the temporary SFTP stream
    * and remove only that temporary file. The destination is replaced only
@@ -4817,7 +4829,7 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /**
-   * GET /ssh-ops/stream/archive?connectionId&path[&format=tar|tar.gz] —
+   * GET /ssh-fleet/stream/archive?connectionId&path[&format=tar|tar.gz] —
    * folder download as a remote `tar` pipe over an exec channel. tar stores
    * symlinks as link entries (never -h): no recursive following, no directory
    * escape; empty directories and hierarchy are preserved. Non-zero exit or
@@ -4929,7 +4941,7 @@ export default class SshOpsService extends TypertRemoteService {
           settle({ streamed: true }); // client gone — nothing left to reply
         });
         stream.on("error", (streamError) => {
-          this.ctx.logger.warn(new Error(`ssh-ops archive stream failed: ${remotePath}: ${streamError.message}`));
+          this.ctx.logger.warn(new Error(`ssh-fleet archive stream failed: ${remotePath}: ${streamError.message}`));
           teardown();
           if (started && !res.writableEnded) res.destroy();
           settle(started ? { streamed: true } : { streamed: false, code: null, stderr: stderr || streamError.message });
@@ -4966,7 +4978,7 @@ export default class SshOpsService extends TypertRemoteService {
           }
           if (exit !== null && code !== 0) {
             // Truncated chunked body = fail-closed signal for a broken archive.
-            this.ctx.logger.warn(new Error(`ssh-ops archive exited ${String(code)}${exit.signal ? ` (${exit.signal})` : ""}: ${remotePath}: ${stderr.trim() || "no stderr"}`));
+            this.ctx.logger.warn(new Error(`ssh-fleet archive exited ${String(code)}${exit.signal ? ` (${exit.signal})` : ""}: ${remotePath}: ${stderr.trim() || "no stderr"}`));
             broken = true;
             if (!res.writableEnded) res.destroy();
           } else if (!res.writableEnded) {
@@ -5362,7 +5374,7 @@ export default class SshOpsService extends TypertRemoteService {
     } finally {
       request.signal?.removeEventListener("abort", relay);
       tasks.prune();
-      try { await tasks.persist(); } catch (error) { try { console.warn("[dsh-ssh-ops] Could not save transfer journal:", error.message); } catch {} }
+      try { await tasks.persist(); } catch (error) { try { console.warn("[dsh-ssh-fleet] Could not save transfer journal:", error.message); } catch {} }
       tasks.releaseIfIdle();
     }
   }
@@ -6017,7 +6029,7 @@ export default class SshOpsService extends TypertRemoteService {
   sessionLogStore() {
     if (this.config.sessionLogEnabled === false) return null;
     if (this.sessionLogs === undefined || this.sessionLogs === null) {
-      const dir = this.config.sessionLogDir ?? joinPath(homedir(), ".dsh", "ssh-ops-logs");
+      const dir = this.config.sessionLogDir ?? joinPath(homedir(), ".dsh", "ssh-fleet-logs");
       this.sessionLogs = new SessionLogStore({ dir });
     }
     return this.sessionLogs;

@@ -7,7 +7,11 @@
  * wires it to the container and the terminal pool.
  */
 
-export const TERMINAL_FONT_SIZE_KEY = "dsh-ssh-ops.terminal-font-size.v1";
+export const TERMINAL_FONT_SIZE_KEY = "dsh-ssh-fleet.terminal-font-size.v1";
+// Rebrand fallback (0.5.0): the pre-rebrand key is read once when the new key
+// is absent. Legacy data is never written back — the next save lands on the
+// new key.
+const LEGACY_FONT_SIZE_KEY = "dsh-ssh-ops.terminal-font-size.v1";
 export const DEFAULT_TERMINAL_FONT_SIZE = 13;
 export const MIN_TERMINAL_FONT_SIZE = 8;
 export const MAX_TERMINAL_FONT_SIZE = 28;
@@ -21,7 +25,8 @@ export function clampFontSize(value) {
 
 export function loadTerminalFontSize(storage = globalThis.localStorage) {
   try {
-    const raw = storage?.getItem?.(TERMINAL_FONT_SIZE_KEY);
+    let raw = storage?.getItem?.(TERMINAL_FONT_SIZE_KEY);
+    if (raw === null || raw === undefined || raw === "") raw = storage?.getItem?.(LEGACY_FONT_SIZE_KEY);
     if (raw === null || raw === undefined || raw === "") return DEFAULT_TERMINAL_FONT_SIZE;
     return clampFontSize(raw);
   } catch {

@@ -2,7 +2,7 @@ import { COLORS } from "./rules.js";
 import { normalizeCustomRules, MAX_CUSTOM_RULES } from "./custom-rules.js";
 import { normalizeScheme, getScheme, defaultScheme, parseSchemeBackup } from "./scheme.js";
 
-const KEY = "dsh-ssh-ops.terminal-display.v1";
+const KEY = "dsh-ssh-fleet.terminal-display.v1";
 const LEGACY_KEY = "dsh-ssh-ops.private-output-highlight.enabled";
 const DEFAULTS = Object.freeze({ highlightEnabled: false, theme: "system" });
 function parse(value) {

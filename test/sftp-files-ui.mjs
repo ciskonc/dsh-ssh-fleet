@@ -76,8 +76,8 @@ assert.equal(MAX_EDITABLE_BYTES, 10 * 1024 * 1024);
 
 // ── favorites store ─────────────────────────────────────────────────────────
 {
-  assert.equal(favoritesKey({ host: "10.0.0.1", port: 22, username: "ops" }), "dsh-ssh-ops:sftp-favorites:ops@10.0.0.1:22");
-  assert.equal(favoritesKey({ host: "10.0.0.1", port: 2222 }), "dsh-ssh-ops:sftp-favorites:-@10.0.0.1:2222");
+  assert.equal(favoritesKey({ host: "10.0.0.1", port: 22, username: "ops" }), "dsh-ssh-fleet:sftp-favorites:ops@10.0.0.1:22");
+  assert.equal(favoritesKey({ host: "10.0.0.1", port: 2222 }), "dsh-ssh-fleet:sftp-favorites:-@10.0.0.1:2222");
   assert.equal(favoritesKey({ port: 22 }), null, "a connection without a host has no stable key");
   assert.equal(favoritesKey(undefined), null);
 

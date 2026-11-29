@@ -28,7 +28,7 @@ assert.match(entry, /openTab\(SSH_TAB_KIND\)/, "the SSH button opens/focuses the
 // ── settings navigation: resources are not hidden behind Plugins ──
 assert.match(entry, /slots\.inject\("settings\.section"/, "SSH resources register as a first-class Settings section");
 assert.match(entry, /name: "settings\.section"/, "the registration targets the official Settings-section slot");
-assert.match(entry, /id: "ssh-ops-resources"/, "the Settings section keeps a stable identity");
+assert.match(entry, /id: "ssh-fleet-resources"/, "the Settings section keeps a stable identity");
 assert.match(entry, /registerSettingsNavIcon\(/, "the Settings menu registers its icon through the compatibility lifecycle");
 assert.doesNotMatch(entry, /settings\.plugins\.tab/, "resources no longer appear as a Plugins sub-tab");
 
@@ -61,7 +61,7 @@ const workspaceBlock = panel.match(/workspace: \{[^}]*\}/)?.[0] ?? "";
 assert.notEqual(workspaceBlock, "", "the workspace root style exists");
 assert.doesNotMatch(workspaceBlock, /position: "fixed"|width:|top:|right:/,
   "the workspace root is position-less; the Sidebar owns placement (dialog modals may be viewport-fixed)");
-assert.doesNotMatch(panel, /margin-right|--dsh-ssh-ops-panel-space|data-dsh-ssh-ops-panel-open/,
+assert.doesNotMatch(panel, /margin-right|--dsh-ssh-fleet-panel-space|data-dsh-ssh-fleet-panel-open/,
   "no chat-column reservation inside the workspace: the official Sidebar manages the column");
 
 // ── connection lifetime is independent of view mounts ──

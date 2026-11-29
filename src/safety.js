@@ -19,7 +19,7 @@ export const CATEGORY_DELETE_FILES = "删除文件或目录"; // i18n-identifier
 
 /**
  * Machine-readable category keys. They key the operator's custom-tier allow
- * set (persisted in ssh_ops_settings); the display strings above remain the
+ * set (persisted in ssh_fleet_settings); the display strings above remain the
  * i18n surface and never travel through storage. A released category stops
  * matching its own patterns but scanning continues, so a line that also hits
  * an unreleased category stays blocked.

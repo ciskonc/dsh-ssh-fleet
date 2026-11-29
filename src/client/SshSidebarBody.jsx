@@ -32,7 +32,7 @@ const bodyStyles = {
     flexDirection: "column",
     borderRadius: 8,
     overflow: "hidden",
-    border: "1px solid var(--dsh-ssh-ops-border, #262b33)"
+    border: "1px solid var(--dsh-ssh-fleet-border, #262b33)"
   }
 };
 
@@ -40,7 +40,7 @@ export function SshSidebarBody({ api, credentials, useTabInfo }) {
   // The seat always injects useTabInfo; the branch keeps the body renderable in
   // a host that registers the tab type without it.
   return useTabInfo === undefined
-    ? <div style={bodyStyles.root} data-dsh-ssh-ops-sidebar-body="true"><SshPanel api={api} credentials={credentials} /></div>
+    ? <div style={bodyStyles.root} data-dsh-ssh-fleet-sidebar-body="true"><SshPanel api={api} credentials={credentials} /></div>
     : <SidebarPaneBody api={api} credentials={credentials} useTabInfo={useTabInfo} />;
 }
 
@@ -54,7 +54,7 @@ export function SshSidebarBody({ api, credentials, useTabInfo }) {
 function SidebarPaneBody({ api, credentials, useTabInfo }) {
   const tabInfo = useTabInfo();
   return (
-    <div style={bodyStyles.root} data-dsh-ssh-ops-sidebar-body="true">
+    <div style={bodyStyles.root} data-dsh-ssh-fleet-sidebar-body="true">
       <SshPanel
         api={api}
         credentials={credentials}

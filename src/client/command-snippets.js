@@ -4,7 +4,10 @@ import { shellQuote } from "../safety.js";
 
 // Operator-owned command snippets. Never place passwords, tokens, or other
 // secrets here: this is ordinary browser local storage, not the credential vault.
-const KEY = "dsh-ssh-ops.command-snippets.v1";
+const KEY = "dsh-ssh-fleet.command-snippets.v1";
+// Rebrand fallback (0.5.0): the pre-rebrand key is read once when the new key
+// is empty. Legacy data is never written back.
+const LEGACY_KEY = "dsh-ssh-ops.command-snippets.v1";
 const PARAMETER = /\{\{([\p{L}_][\p{L}\p{N}_-]*)\}\}/gu;
 const TERMINAL_CONTROL = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/u;
 
@@ -91,14 +94,16 @@ export function defaultCommandSnippets() {
 
 export function loadCommandSnippets() {
   try {
-    const value = JSON.parse(localStorage.getItem(KEY) ?? "[]");
+    let raw = localStorage.getItem(KEY);
+    if (raw === null || raw === "") raw = localStorage.getItem(LEGACY_KEY);
+    const value = JSON.parse(raw ?? "[]");
     return Array.isArray(value) ? value.filter((item) => item && typeof item.id === "string" && typeof item.name === "string" && typeof item.command === "string") : [];
   } catch { return []; }
 }
 
 export function saveCommandSnippets(items) {
   localStorage.setItem(KEY, JSON.stringify(items));
-  window.dispatchEvent(new Event("dsh-ssh-ops-command-snippets"));
+  window.dispatchEvent(new Event("dsh-ssh-fleet-command-snippets"));
 }
 
 export function matchingCommandSnippets(items, connection, profiles) {

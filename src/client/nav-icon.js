@@ -5,7 +5,7 @@
  */
 
 /** Marks the one nav row this plugin owns. */
-const NAV_ICON_MARKER = "data-dsh-ssh-ops-nav-icon";
+const NAV_ICON_MARKER = "data-dsh-ssh-fleet-nav-icon";
 
 /** The nav rows of the settings dialog (SettingsPanel in the settings shell). */
 const NAV_ROW_SELECTOR = '[role="dialog"] nav button';
@@ -63,8 +63,8 @@ function isOwnNavRow(rowText, wantedLabel) {
 export function installSettingsNavIcon(ctx, resolveLabel) {
   if (typeof document === "undefined") return () => {};
   const tag = document.createElement("style");
-  tag.dataset.plugin = "dsh-ssh-ops";
-  tag.dataset.pluginCss = "dsh-ssh-ops/settings-nav-icon";
+  tag.dataset.plugin = "dsh-ssh-fleet";
+  tag.dataset.pluginCss = "dsh-ssh-fleet/settings-nav-icon";
   tag.textContent = navIconCss(terminalMaskUrl());
   document.head.appendChild(tag);
 

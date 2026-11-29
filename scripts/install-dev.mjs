@@ -1,7 +1,7 @@
 /**
  * Dev install helper: link this plugin into the web profile and register it as
  * a bundle. Equivalent to:
- *   dsh plugin --profile web add file:/path/to/dsh-ssh-ops -w
+ *   dsh plugin --profile web add file:/path/to/dsh-ssh-fleet -w
  */
 import { execFileSync } from "node:child_process";
 import { readdirSync, statSync, existsSync } from "node:fs";

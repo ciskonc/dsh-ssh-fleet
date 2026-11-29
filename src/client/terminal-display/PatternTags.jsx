@@ -60,10 +60,10 @@ export function PatternTags({ label, text, disabled, onChange }) {
   const invalid = patterns.some((source) => problems.get(source));
   return <div style={{ minWidth: 0 }}>
     <div className="dsh-pattern-tags" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 4, minHeight: 28,
-      border: `1px solid ${error || invalid ? "#e5484d" : "var(--dsh-ssh-ops-border, #3a414b)"}`, borderRadius: 6, padding: 4,
-      background: "var(--dsh-ssh-ops-input, #101418)", opacity: disabled ? 0.55 : 1 }}>
+      border: `1px solid ${error || invalid ? "#e5484d" : "var(--dsh-ssh-fleet-border, #3a414b)"}`, borderRadius: 6, padding: 4,
+      background: "var(--dsh-ssh-fleet-input, #101418)", opacity: disabled ? 0.55 : 1 }}>
       {patterns.map((source, index) => <span key={`${index}:${source}`} style={{ display: "inline-flex", alignItems: "center", maxWidth: "min(240px, 100%)", borderRadius: 4,
-        background: "var(--dsh-ssh-ops-tab, #1a1f26)", border: "1px solid var(--dsh-ssh-ops-border, #3a414b)", outline: editing === index ? "1px solid currentColor" : undefined }}>
+        background: "var(--dsh-ssh-fleet-tab, #1a1f26)", border: "1px solid var(--dsh-ssh-fleet-border, #3a414b)", outline: editing === index ? "1px solid currentColor" : undefined }}>
         {editing === index
           ? <input ref={editInput} data-tag-editor="" aria-label={t(`编辑 ${label} 标签 ${source}`)} value={editDraft} maxLength={MAX_PATTERN_LENGTH} spellCheck={false}
               onMouseDown={(event) => event.stopPropagation()}
@@ -83,7 +83,7 @@ export function PatternTags({ label, text, disabled, onChange }) {
                 border: 0, background: "transparent", color: problems.get(source) ? "#e5484d" : "inherit", cursor: "text" }}>{source}</button>}
         <button type="button" disabled={disabled} aria-label={t(`删除 ${label} 标签 ${source}`)} onMouseDown={(event) => event.preventDefault()}
           onClick={() => { onChange(patterns.filter((_, i) => i !== index).join("\n")); setDraft(""); setEditing(null); setEditDraft(""); setError(""); input.current?.focus(); }}
-          style={{ border: 0, background: "transparent", color: "var(--dsh-ssh-ops-muted, #8b93a1)", padding: "0 4px", fontSize: 12, cursor: "pointer", lineHeight: "20px" }}>×</button>
+          style={{ border: 0, background: "transparent", color: "var(--dsh-ssh-fleet-muted, #8b93a1)", padding: "0 4px", fontSize: 12, cursor: "pointer", lineHeight: "20px" }}>×</button>
       </span>)}
       <input ref={input} data-pattern-input="" aria-label={t(`${label} 标签输入`)} disabled={disabled} value={draft} maxLength={MAX_PATTERN_LENGTH} spellCheck={false}
         placeholder={t("关键词或正则，Enter 添加")} onChange={(event) => { setDraft(event.target.value); setError(""); }}

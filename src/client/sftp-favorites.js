@@ -10,14 +10,22 @@ export function favoritesKey(connection) {
   if (host === "") return null;
   const port = Number(connection?.port) || 0;
   const username = String(connection?.username ?? "").trim() || "-";
-  return `dsh-ssh-ops:sftp-favorites:${username}@${host}:${port}`;
+  return `dsh-ssh-fleet:sftp-favorites:${username}@${host}:${port}`;
+}
+
+/** Rebrand fallback (0.5.0): the pre-rebrand prefix, read-only. */
+function legacyFavoritesKey(key) {
+  return typeof key === "string"
+    ? key.replace("dsh-ssh-fleet:sftp-favorites:", "dsh-ssh-ops:sftp-favorites:")
+    : null;
 }
 
 /** Read the pinned paths for one server; corrupt or foreign data reads empty. */
 export function readFavorites(storage, key) {
   if (storage === undefined || storage === null || key === null) return [];
   try {
-    const raw = storage.getItem(key);
+    let raw = storage.getItem(key);
+    if (raw === null) raw = storage.getItem(legacyFavoritesKey(key));
     if (raw === null) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];

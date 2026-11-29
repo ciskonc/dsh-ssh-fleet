@@ -134,7 +134,7 @@ if (!sqliteSupported) {
   const unavailable = await openSqlite("/tmp/would-be.db").then(() => null, (error) => error);
   assert.match(String(unavailable?.message ?? ""), /不提供内置 SQLite/, "an unsupported runtime is refused with the documented message");
 }
-const dir = sqliteSupported ? mkdtempSync(join(tmpdir(), "dsh-ssh-ops-sqlite-")) : null;
+const dir = sqliteSupported ? mkdtempSync(join(tmpdir(), "dsh-ssh-fleet-sqlite-")) : null;
 if (sqliteSupported) try {
   const file = join(dir, "ops.db");
   await assert.rejects(() => openSqlite(""), /需要填写数据库文件路径/);

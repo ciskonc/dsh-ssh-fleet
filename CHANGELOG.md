@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.0 - 2026-11-30
+
+- 项目由 dsh-ssh-ops（上游 caoyiwei850/dsh-ssh-ops v0.4.14，MIT）分叉并更名为 **dsh-ssh-fleet**，独立演进，不再同步上游。包名、GitHub 仓库（ciskonc/dsh-ssh-fleet）、插件显示名（SSH Fleet / SSH 舰队）、流式文件路由前缀（`/ssh-fleet/stream`）、会话日志目录（`~/.dsh/ssh-fleet-logs`）与传输续传日志（`~/.dsh/ssh-fleet-transfer-journal.json`）同步更名；旧的日志与续传文件留在原处不再使用。
+- 存储域一次性迁移：首次启动自动把 6 个旧域文件（`ssh_ops_*` / `db_ops_profiles`）复制为新名（`ssh_fleet_*` / `db_fleet_profiles`）并改写单元头；旧文件保留作备份，已有新文件不会被覆盖。
+- 运维开关环境变量更名并兼容旧名：`DSH_SSH_FLEET_MAX_DB_ROWS`、`DSH_SSH_FLEET_REGISTER_DB_TOOLS`、`DSH_SSH_FLEET_DB_TOOLS_ON_DEMAND`（旧 `DSH_SSH_OPS_*` 仍然生效）。
+- 凭据环境变量名保持不变（`DSH_SSH_OPS_<ID>_PASSWORD` / `DSH_SSH_OPS_SHARED_*` / `DSH_SSH_OPS_<ID>_JUMP_<N>_*` / `DSH_DB_OPS_*`）：它们是已保存资源里的稳定凭据标识，改名会让既有凭据静默失效。
+- 浏览器本地数据（终端字号、快捷命令、SFTP 收藏、数据库查询历史）优先读新键，旧键仅作回退读取，不会写回；下载断点续传（IndexedDB）不迁移。
+- 收录 fork 期间的多 Agent 连接归属改造：每个 Agent 会话拥有独立的默认连接与读取游标；面板按连接归属显示「由 Agent 建立」徽标，Agent 新建的连接以背景标签出现、不抢占当前观看；普通主机上多个 Agent 连同一台服务器各建独立连接；操作者点击标签即可观看 Agent 终端。
+
 ## 0.4.14 - 2026-11-28
 
 - `sftp_upload_file` 提交前优先在远端计算 SHA-256，减少大文件校验产生的下行流量。远端无法提供摘要时回退到 SFTP 回读校验，摘要不一致时拒绝提交（#60）。

@@ -1,5 +1,5 @@
 /**
- * Zod schemas for the dsh-ssh-ops wire contract. Bundled into both faces:
+ * Zod schemas for the dsh-ssh-fleet wire contract. Bundled into both faces:
  * the host typert manifest validates incoming args and outgoing results, and
  * the client contribution validates the same envelope on the browser side.
  */
@@ -298,7 +298,7 @@ export const profileSaveRequestSchema = profileMetadataSchema.extend({
   loginCommand: loginCommandSchema.nullable().optional(),
   // Execution policy override for this resource (null = follow the global
   // setting). Only the tier travels here; the custom tier's released-category
-  // set stays a single global list in ssh_ops_settings.
+  // set stays a single global list in ssh_fleet_settings.
   execPolicy: execPolicyModeSchema.nullable().optional()
 });
 

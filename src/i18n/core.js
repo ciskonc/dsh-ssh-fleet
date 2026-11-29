@@ -57,7 +57,7 @@ export function setLanguage(next) {
       listener(language);
     } catch (error) {
       // A broken subscriber must not stop the others from updating.
-      console.error("[dsh-ssh-ops] language listener failed:", error);
+      console.error("[dsh-ssh-fleet] language listener failed:", error);
     }
   }
   return language;

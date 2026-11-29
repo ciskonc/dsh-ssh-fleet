@@ -28,7 +28,7 @@ test("fallback is replaced by native slot and restored if slot disappears", () =
   const dispose = registerSettingsNavIcon({ slots: owner.slots, component: icon, fallback: () => { fallbackActive++; return () => { fallbackActive--; }; } });
   assert.equal(fallbackActive, 1);
   owner.appear();
-  assert.deepEqual(owner.descriptor, { name: "settings.section.icon", id: "ssh-ops-resources" });
+  assert.deepEqual(owner.descriptor, { name: "settings.section.icon", id: "ssh-fleet-resources" });
   assert.equal(owner.component, icon);
   assert.equal(owner.active, true);
   assert.equal(fallbackActive, 0);

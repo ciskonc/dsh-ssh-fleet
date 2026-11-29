@@ -64,7 +64,7 @@ class TabErrorBoundary extends Component {
     return { error };
   }
   componentDidCatch(error) {
-    console.error("[dsh-ssh-ops] tab crashed:", error);
+    console.error("[dsh-ssh-fleet] tab crashed:", error);
   }
   render() {
     if (this.state.error) {
@@ -85,17 +85,17 @@ let stylesInjected = false;
  * stays with the inline styles so the two cannot drift.
  */
 const PANEL_CSS = `
-.dsh-ssh-ops-policy-chip {
+.dsh-ssh-fleet-policy-chip {
   transition: opacity .18s ease, background .18s ease, padding .15s ease;
 }
-.dsh-ssh-ops-policy-chip:hover,
-.dsh-ssh-ops-policy-chip:focus-visible {
+.dsh-ssh-fleet-policy-chip:hover,
+.dsh-ssh-fleet-policy-chip:focus-visible {
   opacity: 1 !important;
 }
 @media (prefers-reduced-motion: reduce) {
-  .dsh-ssh-ops-policy-chip { transition: none; }
+  .dsh-ssh-fleet-policy-chip { transition: none; }
 }
-.dsh-ssh-ops-add-btn {
+.dsh-ssh-fleet-add-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -109,12 +109,12 @@ const PANEL_CSS = `
   line-height: 1;
   transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
 }
-.dsh-ssh-ops-add-btn:hover {
+.dsh-ssh-fleet-add-btn:hover {
   background: #2d6cdf;
   border-color: #2d6cdf;
   color: #fff;
 }
-.dsh-ssh-ops-add-btn:active {
+.dsh-ssh-fleet-add-btn:active {
   background: #255cba;
   border-color: #255cba;
   color: #fff;
@@ -204,7 +204,7 @@ function applyWorkspaceTheme(theme) {
   const colors = light
     ? { bg: "#f7f8fa", surface: "#ffffff", input: "#ffffff", border: "#d9dee7", text: "#1d2128", muted: "#667085", tab: "#eef1f5" }
     : { bg: "#101418", surface: "#161b21", input: "#101418", border: "#3a414b", text: "#d7dbe2", muted: "#8b93a1", tab: "#1a1f26" };
-  for (const [name, value] of Object.entries(colors)) document.documentElement.style.setProperty(`--dsh-ssh-ops-${name}`, value);
+  for (const [name, value] of Object.entries(colors)) document.documentElement.style.setProperty(`--dsh-ssh-fleet-${name}`, value);
 }
 
 /** One xterm view bound to one host session via long-poll reads / stream push. */
@@ -1084,8 +1084,8 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
 
   useEffect(() => {
     const sync = () => setCommandSnippets(loadCommandSnippets());
-    window.addEventListener("dsh-ssh-ops-command-snippets", sync);
-    return () => window.removeEventListener("dsh-ssh-ops-command-snippets", sync);
+    window.addEventListener("dsh-ssh-fleet-command-snippets", sync);
+    return () => window.removeEventListener("dsh-ssh-fleet-command-snippets", sync);
   }, []);
 
   useEffect(() => {
@@ -1337,7 +1337,7 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
               {ownedByAgent && (
                 <span
                   style={panelStyles.agentBadge}
-                  data-dsh-ssh-ops-agent-owner={conn.owner}
+                  data-dsh-ssh-fleet-agent-owner={conn.owner}
                   role="img"
                   title={t("此连接由 Agent 建立，是该 Agent 的默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。")}
                   aria-label={t("由 Agent 建立")}
@@ -1360,7 +1360,7 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
         {paneConnections.length === 0 && <span style={panelStyles.connEmpty}>{t("还没有连接。")}</span>}
         <button
           type="button"
-          className="dsh-ssh-ops-add-btn"
+          className="dsh-ssh-fleet-add-btn"
           style={paneConnections.length === 0 ? panelStyles.serverTabAddLabeled : panelStyles.serverTabAdd}
           onClick={() => setDialogOpen(true)}
           title={t("连接服务器")}
@@ -1369,7 +1369,7 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
           {paneConnections.length === 0 ? t("＋ 连接服务器") : t("＋")}
         </button>
         <TerminalAppearanceButton style={{ ...panelStyles.btnSmall, marginLeft: "auto", marginBottom: 4, flexShrink: 0,
-          display: "inline-flex", alignItems: "center", justifyContent: "center", color: "var(--dsh-ssh-ops-muted, #8b93a1)" }} />
+          display: "inline-flex", alignItems: "center", justifyContent: "center", color: "var(--dsh-ssh-fleet-muted, #8b93a1)" }} />
       </div>
 
       {ui.error && <div style={panelStyles.error}>{ui.error}</div>}
@@ -1651,7 +1651,7 @@ function ExecPolicyPill({ api, connectionId }) {
         type="button"
         onClick={() => setOpen((was) => !was)}
         title={t("AI 命令执行策略（仅操作者可切换，本次会话内生效）")}
-        className="dsh-ssh-ops-policy-chip"
+        className="dsh-ssh-fleet-policy-chip"
         style={{
           ...panelStyles.policyChip,
           ...(expanded ? panelStyles.policyChipExpanded : {}),
@@ -1723,14 +1723,14 @@ const panelStyles = {
     display: "flex",
     flexDirection: "column",
     overflow: "hidden",
-    background: "var(--dsh-ssh-ops-bg, #101418)",
+    background: "var(--dsh-ssh-fleet-bg, #101418)",
     fontFamily: "var(--dsw-font-family, system-ui, sans-serif)",
-    color: "var(--dsh-ssh-ops-text, #d7dbe2)"
+    color: "var(--dsh-ssh-fleet-text, #d7dbe2)"
   },
   btnSmall: {
     background: "transparent",
-    border: "1px solid var(--dsh-ssh-ops-border, #3a414b)",
-    color: "var(--dsh-ssh-ops-text, #d7dbe2)",
+    border: "1px solid var(--dsh-ssh-fleet-border, #3a414b)",
+    color: "var(--dsh-ssh-fleet-text, #d7dbe2)",
     borderRadius: 6,
     width: 26,
     height: 26,
@@ -1751,7 +1751,7 @@ const panelStyles = {
     display: "flex",
     gap: 2,
     padding: "6px 8px 0",
-    borderBottom: "1px solid var(--dsh-ssh-ops-border, #1f242c)",
+    borderBottom: "1px solid var(--dsh-ssh-fleet-border, #1f242c)",
     flex: "none",
     alignItems: "center",
     flexWrap: "wrap",
@@ -1762,18 +1762,18 @@ const panelStyles = {
     display: "flex",
     alignItems: "center",
     gap: 2,
-    border: "1px solid var(--dsh-ssh-ops-border, #3a414b)",
+    border: "1px solid var(--dsh-ssh-fleet-border, #3a414b)",
     borderBottom: "none",
     borderRadius: "6px 6px 0 0",
-    background: "var(--dsh-ssh-ops-tab, #1a1f26)",
-    color: "var(--dsh-ssh-ops-muted, #8b93a1)",
+    background: "var(--dsh-ssh-fleet-tab, #1a1f26)",
+    color: "var(--dsh-ssh-fleet-muted, #8b93a1)",
     overflow: "hidden",
     flex: "none",
     maxWidth: 190
   },
   serverTabActive: {
-    background: "var(--dsh-ssh-ops-bg, #101418)",
-    color: "var(--dsh-ssh-ops-text, #d7dbe2)",
+    background: "var(--dsh-ssh-fleet-bg, #101418)",
+    color: "var(--dsh-ssh-fleet-text, #d7dbe2)",
     borderBottom: "2px solid #2d6cdf"
   },
   /**
@@ -1830,7 +1830,7 @@ const panelStyles = {
     opacity: 0.8
   },
   // Add-server button. Colors/border/hover live in the injected
-  // .dsh-ssh-ops-add-btn class; these inline styles carry only geometry.
+  // .dsh-ssh-fleet-add-btn class; these inline styles carry only geometry.
   serverTabAdd: {
     width: 24,
     height: 24,
@@ -1855,7 +1855,7 @@ const panelStyles = {
   snippetSave: { padding: "6px 8px", background: "#2d6cdf", color: "#fff", border: 0, borderRadius: 5, fontSize: 12, cursor: "pointer" },
   snippetSearch: { width: "100%", boxSizing: "border-box", padding: "8px 9px", background: "#101418", color: "#d7dbe2", border: "1px solid #3a414b", borderRadius: 6, fontSize: 13 },
   snippetList: { display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))", gap: 8, overflowY: "auto", paddingRight: 2 },
-  snippetParameters: { display: "grid", gridColumn: "1 / -1", gap: 8, padding: 10, border: "1px solid var(--dsh-ssh-ops-border, #2d3540)", borderRadius: 7, minWidth: 0 },
+  snippetParameters: { display: "grid", gridColumn: "1 / -1", gap: 8, padding: 10, border: "1px solid var(--dsh-ssh-fleet-border, #2d3540)", borderRadius: 7, minWidth: 0 },
   snippetCard: { display: "flex", minWidth: 0, background: "#161b21", color: "#d7dbe2", border: "1px solid #2d3540", borderRadius: 7, fontSize: 12 },
   snippetCardMain: { display: "flex", flex: 1, minWidth: 0, flexDirection: "column", gap: 5, padding: "9px 10px", background: "transparent", color: "#d7dbe2", border: 0, textAlign: "left", cursor: "pointer", fontSize: 12 },
   snippetCustomBadge: { marginLeft: 6, color: "#8b93a1", fontWeight: 400 },
@@ -1874,42 +1874,42 @@ const panelStyles = {
   tabPane: { flex: 1, minHeight: 0, display: "flex", flexDirection: "column" },
   terminalPaneWrap: { flex: 1, minHeight: 0, display: "flex", flexDirection: "column" },
   tabs: {
-    display: "flex", gap: 4, padding: "0 8px", borderBottom: "1px solid var(--dsh-ssh-ops-border, #1f242c)",
+    display: "flex", gap: 4, padding: "0 8px", borderBottom: "1px solid var(--dsh-ssh-fleet-border, #1f242c)",
     flex: "none", alignItems: "center"
   },
   tab: {
-    background: "transparent", border: "none", color: "var(--dsh-ssh-ops-muted, #8b93a1)",
+    background: "transparent", border: "none", color: "var(--dsh-ssh-fleet-muted, #8b93a1)",
     padding: "6px 12px", fontSize: 12, cursor: "pointer",
     borderBottom: "2px solid transparent"
   },
-  tabActive: { color: "var(--dsh-ssh-ops-text, #d7dbe2)", borderBottomColor: "#2d6cdf" },
-  emptyState: { margin: "auto", fontSize: 12, color: "var(--dsh-ssh-ops-muted, #8b93a1)", textAlign: "center" },
+  tabActive: { color: "var(--dsh-ssh-fleet-text, #d7dbe2)", borderBottomColor: "#2d6cdf" },
+  emptyState: { margin: "auto", fontSize: 12, color: "var(--dsh-ssh-fleet-muted, #8b93a1)", textAlign: "center" },
   xtermWrap: { flex: 1, minWidth: 0, overflow: "hidden" },
   xtermHost: { position: "relative", display: "flex", flex: 1, minWidth: 0, minHeight: 0 },
   searchOpenBtn: {
     position: "absolute", top: 6, right: 10, zIndex: 5, display: "inline-flex", alignItems: "center", justifyContent: "center",
     width: 22, height: 22, padding: 0, borderRadius: 4, cursor: "pointer",
-    background: "var(--dsh-ssh-ops-surface, #161b21)", border: "1px solid var(--dsh-ssh-ops-border, #3a414b)",
-    color: "var(--dsh-ssh-ops-muted, #8b93a1)"
+    background: "var(--dsh-ssh-fleet-surface, #161b21)", border: "1px solid var(--dsh-ssh-fleet-border, #3a414b)",
+    color: "var(--dsh-ssh-fleet-muted, #8b93a1)"
   },
   jumpFab: {
     position: "absolute", bottom: 14, right: 14, zIndex: 5, display: "inline-flex", alignItems: "center", justifyContent: "center",
     width: 34, height: 34, padding: 0, borderRadius: "50%", cursor: "pointer",
-    background: "var(--dsh-ssh-ops-surface, #2f353d)", border: "1px solid var(--dsh-ssh-ops-border, #3a414b)",
-    color: "var(--dsh-ssh-ops-text, #d7dbe2)", boxShadow: "0 2px 8px rgba(0,0,0,.35)"
+    background: "var(--dsh-ssh-fleet-surface, #2f353d)", border: "1px solid var(--dsh-ssh-fleet-border, #3a414b)",
+    color: "var(--dsh-ssh-fleet-text, #d7dbe2)", boxShadow: "0 2px 8px rgba(0,0,0,.35)"
   },
   searchBar: {
     position: "absolute", top: 6, right: 10, zIndex: 5, display: "flex", alignItems: "center", gap: 4,
     padding: "3px 6px", borderRadius: 6,
-    background: "var(--dsh-ssh-ops-surface, #161b21)", border: "1px solid var(--dsh-ssh-ops-border, #3a414b)"
+    background: "var(--dsh-ssh-fleet-surface, #161b21)", border: "1px solid var(--dsh-ssh-fleet-border, #3a414b)"
   },
   searchInput: {
-    width: 150, background: "var(--dsh-ssh-ops-input, #101418)", border: "1px solid var(--dsh-ssh-ops-border, #3a414b)",
-    borderRadius: 4, color: "var(--dsh-ssh-ops-text, #d7dbe2)", padding: "2px 6px", fontSize: 12, outline: "none"
+    width: 150, background: "var(--dsh-ssh-fleet-input, #101418)", border: "1px solid var(--dsh-ssh-fleet-border, #3a414b)",
+    borderRadius: 4, color: "var(--dsh-ssh-fleet-text, #d7dbe2)", padding: "2px 6px", fontSize: 12, outline: "none"
   },
-  searchCount: { fontSize: 11, color: "var(--dsh-ssh-ops-muted, #8b93a1)", minWidth: 34, textAlign: "center" },
+  searchCount: { fontSize: 11, color: "var(--dsh-ssh-fleet-muted, #8b93a1)", minWidth: 34, textAlign: "center" },
   searchBtn: {
-    background: "transparent", border: "none", color: "var(--dsh-ssh-ops-muted, #8b93a1)",
+    background: "transparent", border: "none", color: "var(--dsh-ssh-fleet-muted, #8b93a1)",
     cursor: "pointer", fontSize: 13, padding: "0 3px", lineHeight: 1.2
   },
   dialogBackdrop: {
@@ -1924,8 +1924,8 @@ const panelStyles = {
   dialog: {
     width: 360,
     maxWidth: "90vw",
-    background: "var(--dsh-ssh-ops-surface, #181c22)",
-    border: "1px solid var(--dsh-ssh-ops-border, #2a303a)",
+    background: "var(--dsh-ssh-fleet-surface, #181c22)",
+    border: "1px solid var(--dsh-ssh-fleet-border, #2a303a)",
     borderRadius: 12,
     padding: 16,
     display: "flex",
@@ -1934,13 +1934,13 @@ const panelStyles = {
     boxShadow: "0 12px 40px rgba(0,0,0,.5)"
   },
   dialogTitle: { fontSize: 14, fontWeight: 600, marginBottom: 2 },
-  temporaryTitle: { fontSize: 12, color: "var(--dsh-ssh-ops-muted, #9aa3af)", marginTop: 2 },
-  field: { display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--dsh-ssh-ops-muted, #9aa3af)", minWidth: 0 },
+  temporaryTitle: { fontSize: 12, color: "var(--dsh-ssh-fleet-muted, #9aa3af)", marginTop: 2 },
+  field: { display: "flex", flexDirection: "column", gap: 4, fontSize: 12, color: "var(--dsh-ssh-fleet-muted, #9aa3af)", minWidth: 0 },
   formRow: { display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 },
   savedProfileRow: { display: "flex", alignItems: "flex-end", flexWrap: "wrap", gap: 8 },
   profilePickerWrap: { position: "relative" },
-  profilePickerTrigger: { padding: "8px 10px", background: "var(--dsh-ssh-ops-input, #101418)", border: "1px solid var(--dsh-ssh-ops-border, #3a4352)", borderRadius: 6, cursor: "pointer", overflowWrap: "anywhere" },
-  profilePicker: { position: "absolute", zIndex: 2, top: "calc(100% + 4px)", left: 0, right: 0, maxHeight: "min(300px, 45vh)", overflowY: "auto", background: "var(--dsh-ssh-ops-surface, #181c22)", border: "1px solid var(--dsh-ssh-ops-border, #3a4352)", borderRadius: 6, boxShadow: "0 8px 24px rgba(0,0,0,.4)" },
+  profilePickerTrigger: { padding: "8px 10px", background: "var(--dsh-ssh-fleet-input, #101418)", border: "1px solid var(--dsh-ssh-fleet-border, #3a4352)", borderRadius: 6, cursor: "pointer", overflowWrap: "anywhere" },
+  profilePicker: { position: "absolute", zIndex: 2, top: "calc(100% + 4px)", left: 0, right: 0, maxHeight: "min(300px, 45vh)", overflowY: "auto", background: "var(--dsh-ssh-fleet-surface, #181c22)", border: "1px solid var(--dsh-ssh-fleet-border, #3a4352)", borderRadius: 6, boxShadow: "0 8px 24px rgba(0,0,0,.4)" },
   profileGroup: { cursor: "pointer", padding: "7px 10px", fontWeight: 600 },
   profileChoice: { display: "block", width: "100%", padding: "7px 10px", border: 0, background: "transparent", color: "inherit", textAlign: "left", cursor: "pointer", overflowWrap: "anywhere" },
   reuseToggle: {
@@ -1949,15 +1949,15 @@ const panelStyles = {
     gap: 6,
     paddingBottom: 7,
     fontSize: 12,
-    color: "var(--dsh-ssh-ops-muted, #9aa3af)",
+    color: "var(--dsh-ssh-fleet-muted, #9aa3af)",
     cursor: "pointer",
     whiteSpace: "nowrap"
   },
   input: {
-    background: "var(--dsh-ssh-ops-input, #101418)",
-    border: "1px solid var(--dsh-ssh-ops-border, #2a303a)",
+    background: "var(--dsh-ssh-fleet-input, #101418)",
+    border: "1px solid var(--dsh-ssh-fleet-border, #2a303a)",
     borderRadius: 6,
-    color: "var(--dsh-ssh-ops-text, #d7dbe2)",
+    color: "var(--dsh-ssh-fleet-text, #d7dbe2)",
     padding: "6px 8px",
     fontSize: 13,
     outline: "none"
@@ -1973,7 +1973,7 @@ const panelStyles = {
   },
   keyImportRow: { display: "flex", alignItems: "center", gap: 8, minWidth: 0 },
   proxyJumpSection: { display: "flex", flexDirection: "column", gap: 6 },
-  proxyJumpToggle: { background: "transparent", border: "none", color: "var(--dsh-ssh-ops-muted, #9aa3af)", fontSize: 12, cursor: "pointer", textAlign: "left", padding: 0 },
+  proxyJumpToggle: { background: "transparent", border: "none", color: "var(--dsh-ssh-fleet-muted, #9aa3af)", fontSize: 12, cursor: "pointer", textAlign: "left", padding: 0 },
   proxyJumpList: { display: "flex", flexDirection: "column", gap: 4, padding: "6px 0" },
   proxyJumpRow: { display: "flex", gap: 4 },
   batchSection: { display: "flex", flexDirection: "column", gap: 6, padding: "8px 0", borderTop: "1px solid #262b33" },
@@ -2080,7 +2080,7 @@ const panelStyles = {
   policyModalHint: { fontSize: 12, color: "var(--dsw-alias-label-secondary, #9aa3af)" },
   btnDanger: { background: "#c9372c", color: "#fff", border: "1px solid #e14b40", borderRadius: 6, padding: "6px 14px", fontSize: 13, cursor: "pointer" },
   hiddenFileInput: { display: "none" },
-  keyImportHint: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11, color: "var(--dsh-ssh-ops-muted, #8b93a1)" },
+  keyImportHint: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontSize: 11, color: "var(--dsh-ssh-fleet-muted, #8b93a1)" },
   dialogActions: { display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 },
   btnPrimary: {
     background: "var(--dsw-alias-button-primary-fill, #2d6cdf)",
@@ -2093,8 +2093,8 @@ const panelStyles = {
   },
   btnSecondary: {
     background: "var(--dsw-alias-bg-layer-1, transparent)",
-    color: "var(--dsh-ssh-ops-text, #d7dbe2)",
-    border: "1px solid var(--dsh-ssh-ops-border, #3a414b)",
+    color: "var(--dsh-ssh-fleet-text, #d7dbe2)",
+    border: "1px solid var(--dsh-ssh-fleet-border, #3a414b)",
     borderRadius: 6,
     padding: "6px 14px",
     fontSize: 13,

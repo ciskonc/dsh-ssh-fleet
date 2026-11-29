@@ -71,6 +71,11 @@ export const DESCRIPTORS = [
   // could lift its own gate right after a rejection.
   def("execPolicyGet", S.execPolicyGetRequestSchema, "ExecPolicyGetRequest", S.execPolicyGetResultSchema, "ExecPolicyGetResult"),
   def("execPolicySet", S.execPolicySetRequestSchema, "ExecPolicySetRequest", S.execPolicySetResultSchema, "ExecPolicySetResult"),
+  // Progressive tool disclosure (goal ⑤): panel-only RPCs, like the execution
+  // policy. An agent that could release its own gate would be self-escalation,
+  // so there are deliberately no agent tools here.
+  def("disclosureGet", S.disclosureGetRequestSchema, "DisclosureGetRequest", S.disclosureGetResultSchema, "DisclosureGetResult"),
+  def("disclosureSet", S.disclosureSetRequestSchema, "DisclosureSetRequest", S.disclosureSetResultSchema, "DisclosureSetResult"),
   def("languageGet", S.languageGetRequestSchema, "SshLanguageGetRequest", S.languageResultSchema, "SshLanguageResult"),
   def("languageSave", S.languageSaveRequestSchema, "SshLanguageSaveRequest", S.languageResultSchema, "SshLanguageResult"),
   def("openSession", S.openSessionRequestSchema, "SshOpenSessionRequest", S.openSessionResultSchema, "SshOpenSessionResult"),

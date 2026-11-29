@@ -118,6 +118,16 @@ export class SshApi {
     return this.call("execPolicySet", { connectionId, policy });
   }
 
+  // Progressive tool disclosure (goal ⑤): panel-only RPCs, mirroring the
+  // execution-policy pair. sessionId is the wire id ("session-<uuid>").
+  disclosureGet(sessionId) {
+    return this.call("disclosureGet", sessionId ? { sessionId } : {});
+  }
+
+  disclosureSet(input) {
+    return this.call("disclosureSet", input ?? {});
+  }
+
   languageGet() {
     return this.call("languageGet", {});
   }

@@ -74,6 +74,12 @@ import { registerTunnelTools } from "./tools/tunnel.js";
 import { registerBatchTools } from "./tools/batch.js";
 import { registerDbTools } from "./tools/db.js";
 import { registerSessionLogTools } from "./tools/session-log.js";
+import {
+  CORE_TOOLS,
+disclosureDomainSpec,
+  initDisclosure,
+  registerFleetOpsSkill
+} from "./progressive-disclosure.js";
 import { t, setLanguage } from "./i18n/core.js";
 import { featureSettingsSchema } from "./schemas.js";
 
@@ -302,6 +308,10 @@ const settingsRecordSchema = z.object({
   // Username the panel prefills into its new-server form; auto-remembered
   // from the last profileSave (issue #36). Empty/absent falls back to "root".
   defaultUsername: z.string().max(128).optional(),
+  // Progressive tool disclosure switches (goal ⑤). Absent means enabled:
+  // the core-five/advanced-family split is the default posture of 0.5.0+.
+  disclosureEnabled: z.boolean().optional(),
+  disclosureAutoRelease: z.boolean().optional(),
   updatedAt: z.string().optional()
 });
 
@@ -344,7 +354,9 @@ export function loadSettingsRecord(record = {}) {
     execPolicy: normalizePolicy({ mode: record.execPolicy }).mode,
     execPolicyAllow: normalizeAllowList(record.execPolicyAllow),
     execPolicyExact: normalizeExactRules(record.execPolicyExact),
-    defaultUsername: normalizeDefaultUsername(record.defaultUsername)
+    defaultUsername: normalizeDefaultUsername(record.defaultUsername),
+    disclosureEnabled: record.disclosureEnabled !== false,
+    disclosureAutoRelease: record.disclosureAutoRelease !== false
   };
 }
 
@@ -650,6 +662,9 @@ export default class SshOpsService extends TypertRemoteService {
       // (or write back) the host language. Absent defaults to true so first
       // installs keep the auto-follow behaviour.
       this.autoApplySystemLanguage = loaded.autoApplySystemLanguage;
+      // Progressive disclosure switches (goal ⑤): default enabled.
+      this.disclosureEnabled = loaded.disclosureEnabled;
+      this.disclosureAutoRelease = loaded.disclosureAutoRelease;
       // Materialize the default: the flag is an operator-editable field of
       // ssh_fleet_settings.json, so a record that predates it must gain the
       // explicit "true" on first load after the upgrade — otherwise the
@@ -670,6 +685,22 @@ export default class SshOpsService extends TypertRemoteService {
     this.remoteWorkspaces = new RemoteWorkspaceStore(this.remoteWorkspaceTable);
     this.ctx.effect(() => () => workspaceDomain.close(), "ssh-fleet: remote workspace domain close");
     this.registerTools(this.ctx);
+    // Progressive tool disclosure (goal ⑤): core five stay visible, the
+    // remote-ops and database families hide until a release path fires.
+    // Wired after registerTools so pack lists can honour the operator's
+    // tunnel/db family switches. Graceful when the host lacks the agents or
+    // skills service: the gate simply stays off.
+    try {
+      const disclosureDomain = await this.ctx.storageDomain.open(disclosureDomainSpec);
+      this.disclosureTable = disclosureDomain.table("sessions");
+      this.ctx.effect(() => () => disclosureDomain.close(), "ssh-fleet: disclosure domain close");
+      this.disclosure = initDisclosure({ ctx: this.ctx, service: this, table: this.disclosureTable });
+      this.ctx.effect(() => () => this.disclosure?.dispose?.(), "ssh-fleet: disclosure controller dispose");
+      const skillDispose = registerFleetOpsSkill(this.ctx);
+      if (skillDispose !== null) this.ctx.effect(() => () => { try { skillDispose(); } catch {} }, "ssh-fleet: fleet-ops skill provider");
+    } catch (error) {
+      this.log?.(`progressive disclosure unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    }
     // The model must know which of its tools reach which filesystem. Announced
     // only for a bound workspace, so an ordinary local workspace keeps the
     // system prompt it always had (issue #38).
@@ -2408,6 +2439,9 @@ export default class SshOpsService extends TypertRemoteService {
         execPolicyExact: normalizeExactRules(this.execPolicyExact),
         // Username the panel prefills into its new-server form (null = "root").
         defaultUsername: this.defaultUsername ?? null,
+        // Progressive disclosure switches (goal ⑤); the panel mirrors them.
+        disclosureEnabled: this.disclosureEnabled !== false,
+        disclosureAutoRelease: this.disclosureAutoRelease !== false,
         // The category checklist the custom tier releases from, with its
         // display labels (i18n identifiers; the panel translates them).
         categories: ALL_CATEGORY_KEYS.map((key) => ({ key, label: CATEGORY_LABELS[key] }))
@@ -2447,6 +2481,8 @@ export default class SshOpsService extends TypertRemoteService {
         execPolicyAllow: request.execPolicyAllow === undefined ? (previous.execPolicyAllow ?? allow) : allow,
         execPolicyExact: request.execPolicyExact === undefined ? (previous.execPolicyExact ?? exact) : exact,
         defaultUsername: request.defaultUsername === undefined ? (previous.defaultUsername ?? defaultUsername ?? undefined) : (defaultUsername ?? undefined),
+        disclosureEnabled: request.disclosureEnabled === undefined ? (previous.disclosureEnabled ?? true) : request.disclosureEnabled === true,
+        disclosureAutoRelease: request.disclosureAutoRelease === undefined ? (previous.disclosureAutoRelease ?? true) : request.disclosureAutoRelease === true,
         updatedAt: new Date().toISOString()
       }));
     } catch (error) {
@@ -2459,7 +2495,84 @@ export default class SshOpsService extends TypertRemoteService {
     this.execPolicyAllow = loaded.execPolicyAllow;
     this.execPolicyExact = loaded.execPolicyExact;
     this.defaultUsername = loaded.defaultUsername;
+    this.disclosureEnabled = loaded.disclosureEnabled;
+    this.disclosureAutoRelease = loaded.disclosureAutoRelease;
     return this.agentSettingsGet();
+  }
+
+  // ── progressive tool disclosure (operator-only; NEVER an agent tool) ──────
+  // An agent that could call these RPCs could lift its own gate, so they are
+  // panel-only service methods, exactly like execPolicyGet/execPolicySet.
+
+  /** Panel read: gate switches plus per-session pack state. */
+  async disclosureGet(request = {}) {
+    const controller = this.disclosure;
+    const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
+    let packs = [];
+    let suggestion = [];
+    if (controller !== undefined && controller !== null && sessionId !== "") {
+      try {
+        const described = await controller.describe(sessionId);
+        packs = described.packs;
+        suggestion = described.suggestion;
+      } catch { /* storage hiccup: report switches only */ }
+    }
+    return {
+      ok: true,
+      value: {
+        disclosureEnabled: this.disclosureEnabled !== false,
+        disclosureAutoRelease: this.disclosureAutoRelease !== false,
+        coreTools: [...CORE_TOOLS],
+        packs,
+        suggestion
+      }
+    };
+  }
+
+  /** Panel write: flip the switches and/or release/rehide families for one session. */
+  async disclosureSet(request = {}) {
+    const patch = {};
+    if (request.disclosureEnabled !== undefined) patch.disclosureEnabled = request.disclosureEnabled === true;
+    if (request.disclosureAutoRelease !== undefined) patch.disclosureAutoRelease = request.disclosureAutoRelease === true;
+    if (Object.keys(patch).length > 0) {
+      try {
+        const saved = await this.patchSettingsRecord((previous) => ({ ...previous, ...patch, updatedAt: new Date().toISOString() }));
+        const loaded = loadSettingsRecord(saved);
+        this.disclosureEnabled = loaded.disclosureEnabled;
+        this.disclosureAutoRelease = loaded.disclosureAutoRelease;
+      } catch (error) {
+        return { ok: false, error: fail("disclosure-save-failed", error.message) };
+      }
+      // Flipping the master switch off must lift every live restriction now,
+      // not on the next session; on means new sessions gate again (existing
+      // released sessions stay released — the persisted rows say so). A
+      // disposed controller is re-armed in place when the switch comes back.
+      const controller = this.disclosure;
+      if (patch.disclosureEnabled === false && controller?.dispose !== undefined) {
+        try { controller.dispose(); } catch { /* best-effort */ }
+      } else if (patch.disclosureEnabled === true && (controller === undefined || controller === null || controller.isDisposed === true)) {
+        try {
+          this.disclosure = initDisclosure({ ctx: this.ctx, service: this, table: this.disclosureTable });
+        } catch { /* re-arm is best-effort */ }
+      }
+    }
+    const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
+    const wantsPackChange = Array.isArray(request.packs) && request.packs.length > 0;
+    if (wantsPackChange && sessionId !== "") {
+      const controller = this.disclosure;
+      if (controller === undefined || controller === null) {
+        return { ok: false, error: fail("disclosure-unavailable", t("渐进式披露控制器不可用。")) };
+      }
+      try {
+        const outcome = await controller.apply(sessionId, { packs: request.packs, action: request.action ?? "release" });
+        if (outcome?.ok !== true) {
+          return { ok: false, error: fail("disclosure-apply-failed", outcome?.error ?? "unknown") };
+        }
+      } catch (error) {
+        return { ok: false, error: fail("disclosure-apply-failed", error.message) };
+      }
+    }
+    return this.disclosureGet({ sessionId });
   }
 
   // ── execution policy (operator-only; NEVER registered as an agent tool) ────

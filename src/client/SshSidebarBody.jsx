@@ -22,6 +22,7 @@
  */
 import * as React from "react";
 import { SshPanel } from "./SshPanel.jsx";
+import { DisclosureStrip } from "./DisclosureStrip.jsx";
 
 const bodyStyles = {
   root: {
@@ -44,6 +45,9 @@ export function SshSidebarBody({ api, credentials, useTabInfo }) {
     : <SidebarPaneBody api={api} credentials={credentials} useTabInfo={useTabInfo} />;
 }
 
+/** The chat session id the seat attaches to the tab record, if any. */
+const chatSessionIdOf = (tabInfo) => String(tabInfo?.tab?.sessionId ?? tabInfo?.sessionId ?? "");
+
 /**
  * One Sidebar pane. The host tab id — not this component instance — identifies
  * the pane: splitting a single-pane root remounts this body, and the id has to
@@ -53,14 +57,20 @@ export function SshSidebarBody({ api, credentials, useTabInfo }) {
  */
 function SidebarPaneBody({ api, credentials, useTabInfo }) {
   const tabInfo = useTabInfo();
+  const chatSessionId = chatSessionIdOf(tabInfo);
   return (
     <div style={bodyStyles.root} data-dsh-ssh-fleet-sidebar-body="true">
-      <SshPanel
-        api={api}
-        credentials={credentials}
-        viewId={tabInfo.tab.id}
-        viewSignal={tabInfo.tab.signal}
-      />
+      {/* The workspace declares height:100%, so it gets a flex-sized wrapper
+          instead of being a direct sibling of the strip. */}
+      <div style={{ flex: "1 1 auto", minHeight: 0, display: "flex", flexDirection: "column", overflow: "hidden" }}>
+        <SshPanel
+          api={api}
+          credentials={credentials}
+          viewId={tabInfo.tab.id}
+          viewSignal={tabInfo.tab.signal}
+        />
+      </div>
+      <DisclosureStrip api={api} chatSessionId={chatSessionId} />
     </div>
   );
 }

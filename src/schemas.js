@@ -183,6 +183,9 @@ export const agentSettingsResultSchema = resultSchema(z.object({
   execPolicyExact: z.array(z.string().min(1).max(512)).max(32).optional(),
   // Username the panel prefills into its new-server form; null = "root".
   defaultUsername: z.string().max(128).nullable().optional(),
+  // Progressive disclosure switches (goal ⑤); absent = older host build.
+  disclosureEnabled: z.boolean().optional(),
+  disclosureAutoRelease: z.boolean().optional(),
   // The custom tier's checklist as served by the host (single source of truth).
   categories: z.array(z.object({ key: z.string(), label: z.string() })).optional()
 }));
@@ -193,8 +196,42 @@ export const agentSettingsSaveRequestSchema = z.object({
   execPolicyAllow: execPolicyAllowSchema.optional(),
   execPolicyExact: z.array(z.string().min(1).max(512)).max(32).optional(),
   // Optional: absent keeps the stored value, null clears it back to "root".
-  defaultUsername: z.string().max(128).nullable().optional()
+  defaultUsername: z.string().max(128).nullable().optional(),
+  // Optional: absent keeps the stored switch.
+  disclosureEnabled: z.boolean().optional(),
+  disclosureAutoRelease: z.boolean().optional()
 });
+
+// ── progressive tool disclosure (goal ⑤; operator-only RPC) ─────────────────
+
+export const disclosurePackStateSchema = z.object({
+  id: z.string(),
+  zhLabel: z.string(),
+  enLabel: z.string(),
+  tools: z.array(z.string()),
+  released: z.boolean()
+});
+export const disclosureGetRequestSchema = z.object({
+  // Wire session id ("session-<uuid>" or bare uuid); empty = switches only.
+  sessionId: z.string().optional()
+});
+export const disclosureGetResultSchema = resultSchema(z.object({
+  disclosureEnabled: z.boolean(),
+  disclosureAutoRelease: z.boolean(),
+  coreTools: z.array(z.string()),
+  packs: z.array(disclosurePackStateSchema),
+  // Rule suggestions that were NOT auto-released (switch off): the panel
+  // surfaces them as one-click hints.
+  suggestion: z.array(z.string())
+}));
+export const disclosureSetRequestSchema = z.object({
+  disclosureEnabled: z.boolean().optional(),
+  disclosureAutoRelease: z.boolean().optional(),
+  sessionId: z.string().optional(),
+  packs: z.array(z.string()).optional(),
+  action: z.enum(["release", "rehide"]).optional()
+});
+export const disclosureSetResultSchema = disclosureGetResultSchema;
 
 // ── execution policy (session-scoped switching; operator-only RPC) ──────────
 

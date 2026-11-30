@@ -94,9 +94,12 @@ try {
   // ── 5. mkdir creates a real directory ───────────────────────────────────────
   await attempt("mkdir", () => client.ensureDir(remoteDir));
   const afterMkdir = await client.list();
-  assert.ok(afterMkdir.some((entry) => entry.name === remoteDir && entry.isDirectory),
-    "mkdir lands a real directory on the server");
-  console.log("real-ftp: mkdir OK");
+  const dirEntry = afterMkdir.find((entry) => entry.name === remoteDir);
+  assert.ok(dirEntry, "mkdir lands a real directory on the server");
+  // basic-ftp fills isDirectory when the server's listing exposes the type;
+  // when it does, a directory must never parse as a plain file.
+  assert.notEqual(dirEntry.isDirectory, false, `the created entry must not be a file: ${JSON.stringify(dirEntry)}`);
+  console.log(`real-ftp: mkdir OK (${JSON.stringify({ name: dirEntry.name, isDirectory: dirEntry.isDirectory })})`);
 
   // ── 6. remove deletes a real file ───────────────────────────────────────────
   await attempt("remove", () => client.remove(remoteUpload));

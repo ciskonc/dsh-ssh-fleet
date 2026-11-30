@@ -78,7 +78,7 @@ try {
   const { createReadStream } = await import("node:fs");
   await attempt("upload", () => client.uploadFrom(createReadStream(localUpload), remoteUpload));
   const uploaded = (await attempt("list after upload", () => client.list()))
-    .find((info) => info.name === "upload.bin");
+    .find((info) => info.name === remoteUpload);
   assert.ok(uploaded, "the uploaded file must exist on the server");
   assert.equal(uploaded.size, payload.length, "the server holds the exact uploaded byte count");
 

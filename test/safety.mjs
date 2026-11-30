@@ -53,6 +53,23 @@ for (const command of blockedCommands) {
   assert.equal(assessShellCommand(command).ok, false, `expected blocked: ${command}`);
 }
 
+// ── upstream known-gap sentinels (the fork keeps the current behavior on
+// purpose; flipping these to "blocked" means fixing the gap, which needs an
+// explicit operator decision — see the 测试流程总案 §8 protected-behavior list,
+// gaps reported upstream as "the gate can be bypassed by input tricks") ──────
+// Gap 1: a Ctrl-U (\x15) prefix hides the payload from the black list.
+// Gap 2: variable indirection smuggles the destructive verb past the list.
+assert.equal(
+  assessShellCommand("\x15rm -rf /").ok,
+  true,
+  "sentinel: upstream gap #1 (Ctrl-U prefix evasion) is a KNOWN GAP the fork keeps — if this turns false the behavior changed and the plan must be updated"
+);
+assert.equal(
+  assessShellCommand("R=rm; $R -rf /").ok,
+  true,
+  "sentinel: upstream gap #2 (variable indirection) is a KNOWN GAP the fork keeps — if this turns false the behavior changed and the plan must be updated"
+);
+
 assert.equal(isPrefillable("rm -rf /tmp/foo"), true);
 assert.equal(isPrefillable("rm -rf\t/tmp/x"), false, "Tab must block prefill");
 assert.equal(isPrefillable("rm -rf\n/tmp/x"), false, "LF must block prefill");

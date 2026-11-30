@@ -1,0 +1,124 @@
+// Disclosure strip regression tests (test plan §11 / fixes 2a-① 2a-② and 2b).
+// Three real bugs are pinned here so they can never silently return:
+// ① the tab-selector / dataset camelCase pair in index.jsx (the selector was
+//    rewritten by the rebrand sweep while the dataset accessors were not, so
+//    the tab registration silently stopped matching);
+// ② the RPC envelope mis-read: api.call() unwraps BOTH envelopes, so a strip
+//    that checks `next.ok` never renders — it must look for the payload shape
+//    (an object carrying a packs array);
+// ③ one in-flight apply: rapid programmatic double activation must not issue
+//    two disclosureSet RPCs (the shared busy flag disables the controls).
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { build } from "esbuild";
+import { JSDOM } from "jsdom";
+import React, { act } from "react";
+
+// ── 2a-① dataset camelCase contract (source-level, no DOM) ──────────────────
+{
+  const source = readFileSync(new URL("../src/client/index.jsx", import.meta.url), "utf8");
+  const selector = source.match(/SSH_TAB_SELECTOR\s*=\s*'([^']+)'/)?.[1];
+  assert.ok(selector, "index.jsx must declare SSH_TAB_SELECTOR");
+  const dataName = selector.match(/\[([^=\]]+)=/)?.[1];
+  assert.ok(dataName?.startsWith("data-dsh-ssh-fleet-"), `the selector must target a fleet-namespaced attribute, got: ${dataName}`);
+  const camel = dataName
+    .slice(5)
+    .replace(/-([a-z])/g, (_, letter) => letter.toUpperCase());
+  assert.match(
+    source,
+    new RegExp(`dataset\\.${camel}\\b`),
+    `index.jsx writes the tab marker through dataset.${camel} — the selector '${selector}' and the accessor must stay a matching pair (the 2026-11-30 rebrand sweep broke exactly this)`
+  );
+  console.log(`disclosure-strip: tab selector/dataset pair consistent (${dataName} ↔ dataset.${camel})`);
+}
+
+// ── 2a-② / ③ jsdom render of the strip ──────────────────────────────────────
+const payload = {
+  disclosureEnabled: true,
+  disclosureAutoRelease: false,
+  coreTools: ["ssh_connect"],
+  packs: [
+    { id: "remote-ops", zhLabel: "远程运维", enLabel: "Remote ops", tools: ["sftp_list"], released: false },
+    { id: "db", zhLabel: "数据库", enLabel: "Database", tools: ["db_query"], released: false }
+  ],
+  suggestion: []
+};
+
+{
+  const temp = mkdtempSync(join(process.cwd(), "node_modules", ".disclosure-strip-test-"));
+  const dom = new JSDOM('<div id="root"></div>', { url: "http://localhost/" });
+  const previousNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  globalThis.window = dom.window;
+  globalThis.document = dom.window.document;
+  Object.defineProperty(globalThis, "navigator", { value: dom.window.navigator, configurable: true });
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  let root;
+  try {
+    const bundle = join(temp, "strip.cjs");
+    await build({ entryPoints: ["src/client/DisclosureStrip.jsx"], outfile: bundle, bundle: true, platform: "node", format: "cjs", external: ["react"], logLevel: "silent" });
+    const { DisclosureStrip } = createRequire(import.meta.url)(bundle);
+    const { createRoot } = await import("react-dom/client");
+
+    // ② envelope regression: the raw double envelope must NOT render the strip.
+    {
+      const api = { disclosureGet: async () => ({ ok: true, value: payload }) };
+      await act(async () => {
+        root = createRoot(document.getElementById("root"));
+        root.render(React.createElement(DisclosureStrip, { api, chatSessionId: "session-x" }));
+      });
+      assert.equal(
+        document.querySelector("[data-dsh-ssh-fleet-disclosure]"),
+        null,
+        "a raw {ok,value} envelope must never render — api.call() already unwraps both envelopes, so ok-shaped data means the unwrap contract broke"
+      );
+      await act(async () => root.unmount());
+      root = undefined;
+    }
+
+    // Unwrapped payload renders, with the mechanical anchors for CI.
+    const setCalls = [];
+    let releaseResolve;
+    const api = {
+      disclosureGet: async () => payload,
+      disclosureSet: (input) => {
+        setCalls.push(input);
+        if (input.packs !== undefined) {
+          return new Promise((resolve) => { releaseResolve = () => resolve({ ...payload, packs: payload.packs.map((p) => ({ ...p, released: true })) }); });
+        }
+        return Promise.resolve(payload);
+      }
+    };
+    await act(async () => {
+      root = createRoot(document.getElementById("root"));
+      root.render(React.createElement(DisclosureStrip, { api, chatSessionId: "session-x" }));
+    });
+    assert.ok(document.querySelector("[data-dsh-ssh-fleet-disclosure]"), "the unwrapped payload renders the strip");
+    assert.ok(document.querySelector("[data-dsh-ssh-fleet-disclosure-enabled]"), "the master switch carries a stable anchor");
+    assert.ok(document.querySelector("[data-dsh-ssh-fleet-disclosure-auto-release]"), "the auto-release switch carries a stable anchor");
+    assert.ok(document.querySelector('[data-dsh-ssh-fleet-pack="remote-ops"]'), "every pack button carries its pack id as an anchor");
+
+    // ③ double activation: the second click lands on a disabled control.
+    const releaseButton = document.querySelector('[data-dsh-ssh-fleet-pack="remote-ops"]');
+    assert.equal(releaseButton.disabled, false);
+    await act(async () => releaseButton.click());
+    await act(async () => releaseButton.click());
+    assert.equal(setCalls.length, 1, "an in-flight apply blocks re-entry — one click, one RPC");
+    await act(async () => { releaseResolve?.(); });
+    assert.equal(setCalls.length, 1);
+    const releasedAfter = document.querySelector('[data-dsh-ssh-fleet-pack="remote-ops"]');
+    assert.match(releasedAfter.textContent, /重新隐藏/, "the button flips to the rehide label once released");
+  } finally {
+    if (root) await act(async () => root.unmount());
+    dom.window.close();
+    rmSync(temp, { recursive: true, force: true });
+    delete globalThis.window;
+    delete globalThis.document;
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+    if (previousNavigator) Object.defineProperty(globalThis, "navigator", previousNavigator);
+    else delete globalThis.navigator;
+  }
+}
+
+console.log("disclosure strip: envelope contract, anchors and single-flight apply all passed");

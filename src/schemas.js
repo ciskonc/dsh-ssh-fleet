@@ -233,6 +233,16 @@ export const disclosureSetRequestSchema = z.object({
 });
 export const disclosureSetResultSchema = disclosureGetResultSchema;
 
+// Mechanical third-layer evidence (§11.2-4 of the test plan): what the live
+// agents of a session actually see in their scoped registry view.
+export const disclosureVisibleToolsRequestSchema = z.object({
+  sessionId: z.string()
+});
+export const disclosureVisibleToolsResultSchema = resultSchema(z.object({
+  tools: z.array(z.string()),
+  agents: z.number().int().nonnegative()
+}));
+
 // ── execution policy (session-scoped switching; operator-only RPC) ──────────
 
 export const execPolicyGetRequestSchema = z.object({ connectionId: z.string().optional() });

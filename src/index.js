@@ -2534,6 +2534,28 @@ export default class SshOpsService extends TypertRemoteService {
     };
   }
 
+  /**
+   * Panel read: the tool names this session's live agents actually see, from
+   * their scoped registry view — mechanical third-layer evidence so E2E
+   * assertions never depend on the model's self-reported tool list.
+   */
+  async disclosureVisibleTools(request = {}) {
+    const controller = this.disclosure;
+    const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
+    if (controller === undefined || controller === null || sessionId === "") {
+      return { ok: false, error: fail("disclosure-unavailable", t("渐进式披露控制器不可用。")) };
+    }
+    try {
+      const outcome = await controller.visibleTools(sessionId);
+      if (outcome?.ok !== true) {
+        return { ok: false, error: fail("disclosure-no-agent", outcome?.error ?? "unknown") };
+      }
+      return { ok: true, value: { tools: outcome.tools, agents: outcome.agents } };
+    } catch (error) {
+      return { ok: false, error: fail("disclosure-visible-failed", error.message) };
+    }
+  }
+
   /** Panel write: flip the switches and/or release/rehide families for one session. */
   async disclosureSet(request = {}) {
     const patch = {};

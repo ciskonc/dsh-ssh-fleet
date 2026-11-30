@@ -8,6 +8,13 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# One run per ref. Pushes cancel superseded in-flight runs (queue time on the
+# long integration legs), PRs cancel on new commits; tag runs (releases) stay
+# exclusive and are never cancelled mid-publish.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build:
     strategy:
@@ -22,6 +29,7 @@ jobs:
           - os: windows-latest
             node-version: 22
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Use Node.js ${{ matrix.node-version }}
@@ -33,6 +41,10 @@ jobs:
         run: npm ci
       - name: Lint
         run: npm run lint
+      # L0 gate (test plan §6): the tree must stay free of machine-local paths,
+      # sandbox directories and PEM material before anything else runs.
+      - name: Scan for leaked secrets and machine-local paths
+        run: npm run leak-scan
       # lib/ is a build output (never committed) and db-lazy-load asserts the
       # built artifact, so the bundles must exist before the tests run.
       - name: Build host + client bundles
@@ -47,6 +59,7 @@ jobs:
   git-channel:
     name: Git-channel install produces lib/
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -70,6 +83,11 @@ jobs:
   npm-channel:
     name: Packed tarball installs and loads
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # awesome-dsh-plugin measured 503s from mirror registries; pin the official
+    # one so "npm pack + install from a clean prefix" tests the real channel.
+    env:
+      npm_config_registry: https://registry.npmjs.org/
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -100,11 +118,63 @@ jobs:
             console.log('npm-channel smoke: runtime entries import cleanly');
           "
 
+  # L2 (test plan §2): real OpenSSH + real FTP server, real ssh2 transport and
+  # the fleet SCP wire protocol against genuine remote ends. Skips cleanly when
+  # services are absent, so forks without the secrets still stay green.
+  integration-real:
+    name: Real SSH and FTP integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies and build
+        run: |
+          npm ci
+          npm run build
+      - name: Start local OpenSSH and FTP servers
+        run: bash .github/scripts/setup-integration-services.sh
+      - name: SSH transport and SCP wire protocol against real sshd
+        run: node test/integration/real-ssh.mjs
+      - name: FTP transport against a real FTP server
+        run: node test/integration/real-ftp.mjs
+
+  # L3 (test plan §2): boot the real DSH harness with the packed tarball in a
+  # throwaway home and drive the plugin through its public HTTP RPC — auth
+  # chain, envelope shapes, live RPC, storage migration. No LLM involved.
+  e2e-mechanical:
+    name: DSH host mechanical E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: build
+    env:
+      npm_config_registry: https://registry.npmjs.org/
+      DSH_VERSION: 0.2.2-rc.5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install dependencies and build
+        run: |
+          npm ci
+          npm run build
+      - name: Install the pinned DSH harness
+        run: npm install -g @deepseek-ai/dsh@$DSH_VERSION
+      - name: Boot the host from the packed tarball and probe the plugin RPC
+        run: node test/integration/host-mechanical.mjs
+
   release:
     name: Publish npm and GitHub release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, git-channel, npm-channel]
+    needs: [build, git-channel, npm-channel, integration-real, e2e-mechanical]
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
     steps:
@@ -119,6 +189,14 @@ jobs:
       - name: Verify tag matches package version
         run: |
           test "${GITHUB_REF_NAME#v}" = "$(node -p "require('./package.json').version")"
+      # Publishing gate (test plan §5): the two human-synced version markers
+      # must already match, so a release cannot go out with a stale CHANGELOG
+      # row or version badge.
+      - name: Verify CHANGELOG row and README version badge
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          grep -Eq "^## ${VERSION} - " CHANGELOG.md
+          grep -F "version-${VERSION}-blue" README.md README.en.md
       - name: Install, test, and package release assets
         run: npm ci && npm run build && npm test && npm run pack:release
       - name: Publish the exact packaged tarball to npm

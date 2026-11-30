@@ -140,6 +140,7 @@ const expectedPackedFiles = [
   "scripts/i18n-pr26-zh.dict.mjs",
   "scripts/install-dev.mjs",
   "scripts/install-test-stubs.mjs",
+  "scripts/leak-scan.mjs",
   "scripts/package-release.mjs"
 ].sort();
 assert.deepEqual(
@@ -152,3 +153,25 @@ for (const required of ["lib/index.js", "lib/client.js", "lib/typert.js", "lib/r
 }
 console.log(`manifest: packed tarball manifest intact (${packedFiles.length} files)`);
 console.log("manifest: dsh bundle+client declarations intact");
+
+// ── test-discipline: no orphan test files ────────────────────────────────────
+// CI runs the explicit scripts.test list, so a test/*.mjs that is on disk but
+// missing from the list "passes" forever without ever running, and a listed
+// file that no longer exists breaks `npm test` for everyone. The two sets
+// must stay identical — adding a test means adding it to scripts.test.
+{
+  const disk = readdirSync(join(root, "test"), { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".mjs"))
+    .map((entry) => `test/${entry.name}`)
+    .sort();
+  const listed = (manifest.scripts?.test ?? "")
+    .split(/\s+/)
+    .filter((token) => token.startsWith("test/") && token.endsWith(".mjs"))
+    .sort();
+  assert.deepEqual(
+    disk,
+    listed,
+    "test/ files and scripts.test entries drifted — every test must be registered, or the silent ones never run"
+  );
+  console.log(`manifest: test discipline intact (${disk.length} test files all registered)`);
+}

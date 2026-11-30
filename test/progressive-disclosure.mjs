@@ -345,3 +345,37 @@ test("dispose lifts every restriction and detaches the listeners", async () => {
 test("domain spec stays on the ssh_fleet_disclosure name", () => {
   assert.equal(disclosureDomainSpec.name, "ssh_fleet_disclosure");
 });
+
+test("visibleTools intersects the live twins' registry views (third-layer evidence)", async () => {
+  // A boot-restored stale twin may still hide every gated family while the
+  // live twin has some released — the reported set must be the INTERSECTION,
+  // so a half-gated twin can never inflate the mechanical evidence.
+  const stale = makeAgent({ visible: [...CORE_TOOLS] });
+  const live = makeAgent({});
+  const registry = {
+    list: () => [stale, live],
+    get: (id) => (normalizeDisclosureSessionId(id) === normalizeDisclosureSessionId(live.id) ? live : null)
+  };
+  const ctx = { on: () => () => {}, get: (name) => (name === "agents" ? registry : null) };
+  const controller = initDisclosure({ ctx, service: makeService(), table: makeTable() });
+  try {
+    const outcome = await controller.visibleTools(live.id);
+    assert.equal(outcome.ok, true);
+    assert.deepEqual(outcome.tools, [...CORE_TOOLS].sort());
+    assert.equal(outcome.agents, 2);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("visibleTools reports no-live-agent without a registry hit", async () => {
+  const { ctx } = makeCtx();
+  const controller = initDisclosure({ ctx, service: makeService(), table: makeTable() });
+  try {
+    const outcome = await controller.visibleTools("session-99999999-9999-4999-8999-999999999999");
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.error, "no-live-agent");
+  } finally {
+    controller.dispose();
+  }
+});

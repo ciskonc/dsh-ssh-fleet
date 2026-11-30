@@ -11,6 +11,7 @@
 - 工具族渐进式披露（默认开启）：核心 SSH 五件套（`ssh_exec` / `ssh_connect` / `ssh_connect_profile` / `ssh_read` / `ssh_list`）常驻，其余工具按「远程运维」「数据库」「FTP 文件传输」三个族按需放行。首条消息命中关键词自动放行对应族；加载 `fleet-ops` 技能或聊天中点名（如「放行 db 工具族」）即时生效；SSH 面板底部的工具条提供总开关、自动放行开关与按会话的放行/重新隐藏。放行状态按会话持久化（存储域 `ssh_fleet_disclosure`），主开关关闭时全量回退到旧的常驻行为。
 - 新增 `scp_upload` / `scp_download` Agent 工具：走 fleet 连接体系的同一归属路由（显式 connection_id、调用者默认连接或被 pin 的连接；借用他人连接按归属规则拒绝），面向没有 SFTP 子系统的主机走 legacy SCP 单文件传输，已并入「远程运维」族。
 - 新增 FTP 协议族：`ftp_connect` / `ftp_list` / `ftp_upload` / `ftp_download` / `ftp_delete` / `ftp_mkdir` / `ftp_disconnect`（依赖 `basic-ftp`，支持显式/隐式 FTPS）。FTP 连接沿用数据库连接的中枢模型——`ftp_connect` 返回连接 id，其余工具引用之；作为独立的「FTP 文件传输」族参与渐进式披露。
+- 测试与 CI 加固（测试流程总案落地）：新增 `npm run leak-scan` 闸（机器本地路径 / 沙箱目录 / PEM 私钥材料零容忍）、测试注册孤儿检查（`test/*.mjs` 必须全部进 `npm test`）、两个上游已知安全缺口的哨兵断言（刻意保留现状，翻正需操作者发话）；CI 新增真实服务集成作业（本地 sshd + pyftpdlib 上跑真 ssh2 / SCP 线协议 / basic-ftp）与真宿主机械 E2E 作业（packed tarball 装进一次性 DSH_HOME，走完整认证链调活 RPC 并验证六域迁移）；新增面板只读 RPC `disclosureVisibleTools`（某会话活 Agent 实际可见的工具清单交集，供 E2E 断言不依赖模型自述）。
 
 ## 0.4.14 - 2026-11-28
 

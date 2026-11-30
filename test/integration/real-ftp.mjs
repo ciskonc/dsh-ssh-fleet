@@ -73,19 +73,24 @@ try {
   console.log(`real-ftp: list OK (${listing.length} entries)`);
 
   // ── 3. upload real bytes ────────────────────────────────────────────────────
+  // basic-ftp's uploadFrom() resolves void (no byte count); the server-side
+  // truth comes from listing the file afterwards.
   const { createReadStream } = await import("node:fs");
-  const bytes = await attempt("upload", () => client.uploadFrom(createReadStream(localUpload), remoteUpload));
-  assert.equal(bytes, payload.length, "upload reports the real byte count");
+  await attempt("upload", () => client.uploadFrom(createReadStream(localUpload), remoteUpload));
+  const uploaded = (await attempt("list after upload", () => client.list()))
+    .find((info) => info.name === "upload.bin");
+  assert.ok(uploaded, "the uploaded file must exist on the server");
+  assert.equal(uploaded.size, payload.length, "the server holds the exact uploaded byte count");
 
   // ── 4. download round-trips the bytes ───────────────────────────────────────
   const { createWriteStream } = await import("node:fs");
   let received = 0;
   const sink = createWriteStream(gotLocal);
   sink.on("data", (chunk) => { received += chunk.length; });
-  const done = await attempt("download", () => client.downloadTo(sink, remoteUpload));
+  await attempt("download", () => client.downloadTo(sink, remoteUpload));
   await new Promise((resolve) => sink.end(resolve));
   assert.ok(readFileSync(gotLocal).equals(payload), "FTP round-trip preserves the bytes");
-  assert.equal(done.bytes ?? received, payload.length, "download reports the transferred count");
+  assert.equal(received, payload.length, "the sink received the transferred count");
   console.log(`real-ftp: upload/download OK (${payload.length} bytes)`);
 
   // ── 5. mkdir creates a real directory ───────────────────────────────────────

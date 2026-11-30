@@ -40,6 +40,9 @@ KbdInteractiveAuthentication no
 PermitRootLogin no
 UsePAM no
 AuthorizedKeysFile .ssh/authorized_keys
+# A minimal config does NOT inherit the packaged default's Subsystem line;
+# without it the SFTP leg fails with "Unable to start subsystem: sftp".
+Subsystem sftp internal-sftp
 PidFile $RUNDIR/sshd.pid
 LogLevel INFO
 EOF

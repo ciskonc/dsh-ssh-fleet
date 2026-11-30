@@ -166,6 +166,9 @@ jobs:
           npm run build
       - name: Install the pinned DSH harness
         run: npm install -g @deepseek-ai/dsh@$DSH_VERSION
+      # `dsh plugin add` shells out to pnpm; runners don't ship it.
+      - name: Install pnpm (required by dsh plugin add)
+        run: npm install -g pnpm@latest
       - name: Boot the host from the packed tarball and probe the plugin RPC
         run: node test/integration/host-mechanical.mjs
 

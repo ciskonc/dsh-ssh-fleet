@@ -89,6 +89,7 @@ export function DisclosureStrip({ api, chatSessionId }) {
       <label style={stripStyles.label}>
         <input
           type="checkbox"
+          data-dsh-ssh-fleet-disclosure-enabled="true"
           checked={enabled}
           disabled={busy}
           onChange={(event) => apply({ disclosureEnabled: event.target.checked })}
@@ -99,6 +100,7 @@ export function DisclosureStrip({ api, chatSessionId }) {
         <label style={stripStyles.label}>
           <input
             type="checkbox"
+            data-dsh-ssh-fleet-disclosure-auto-release="true"
             checked={state.disclosureAutoRelease === true}
             disabled={busy}
             onChange={(event) => apply({ disclosureAutoRelease: event.target.checked })}
@@ -112,6 +114,7 @@ export function DisclosureStrip({ api, chatSessionId }) {
           <button
             type="button"
             style={stripStyles.btn}
+            data-dsh-ssh-fleet-pack={pack.id}
             disabled={busy || !chatSessionId}
             title={chatSessionId ? undefined : t("面板未绑定会话，暂不能放行工具族")}
             onClick={() => apply({ packs: [pack.id], action: pack.released ? "rehide" : "release" })}

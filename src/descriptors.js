@@ -76,6 +76,7 @@ export const DESCRIPTORS = [
   // so there are deliberately no agent tools here.
   def("disclosureGet", S.disclosureGetRequestSchema, "DisclosureGetRequest", S.disclosureGetResultSchema, "DisclosureGetResult"),
   def("disclosureSet", S.disclosureSetRequestSchema, "DisclosureSetRequest", S.disclosureSetResultSchema, "DisclosureSetResult"),
+  def("disclosureVisibleTools", S.disclosureVisibleToolsRequestSchema, "DisclosureVisibleToolsRequest", S.disclosureVisibleToolsResultSchema, "DisclosureVisibleToolsResult"),
   def("languageGet", S.languageGetRequestSchema, "SshLanguageGetRequest", S.languageResultSchema, "SshLanguageResult"),
   def("languageSave", S.languageSaveRequestSchema, "SshLanguageSaveRequest", S.languageResultSchema, "SshLanguageResult"),
   def("openSession", S.openSessionRequestSchema, "SshOpenSessionRequest", S.openSessionResultSchema, "SshOpenSessionResult"),

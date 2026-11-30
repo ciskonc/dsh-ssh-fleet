@@ -563,6 +563,25 @@ export function initDisclosure({ ctx, service, table }) {
         }))
       };
     },
+    /**
+     * Panel read: the tool names this session's live agents can actually see,
+     * derived from their scoped registry view — the mechanical third-layer
+     * evidence (memory state, disk state, model-visible catalog) for the
+     * disclosure E2E, so assertions never rely on the model's self-report.
+     */
+    async visibleTools(sessionId) {
+      const agents = agentsForSession(sessionId);
+      if (agents.length === 0) return { ok: false, error: "no-live-agent" };
+      const sets = agents
+        .map((agent) => visibleNames(agent))
+        .filter((set) => set instanceof Set);
+      if (sets.length === 0) return { ok: false, error: "no-registry" };
+      // Intersection across live twins: one agent that still hides a family
+      // must shrink the reported set, never inflate it.
+      const lists = sets.map((set) => [...set]);
+      const names = lists.reduce((acc, list) => acc.filter((name) => list.includes(name)));
+      return { ok: true, tools: [...new Set(names)].sort(), agents: agents.length };
+    },
     /** Panel write: release or re-hide families for one session. */
     async apply(sessionId, { packs, action }) {
       const sessionKey = normalizeDisclosureSessionId(sessionId);

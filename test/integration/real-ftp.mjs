@@ -93,6 +93,9 @@ try {
 
   // ── 5. mkdir creates a real directory ───────────────────────────────────────
   await attempt("mkdir", () => client.ensureDir(remoteDir));
+  // basic-ftp's ensureDir leaves the working directory inside the new folder;
+  // go back to the root so the following listings see the created entry.
+  await attempt("cd back", () => client.cd("/"));
   const afterMkdir = await client.list();
   const dirEntry = afterMkdir.find((entry) => entry.name === remoteDir);
   assert.ok(dirEntry, "mkdir lands a real directory on the server");

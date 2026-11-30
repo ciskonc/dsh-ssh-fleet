@@ -83,14 +83,12 @@ try {
   assert.equal(uploaded.size, payload.length, "the server holds the exact uploaded byte count");
 
   // ── 4. download round-trips the bytes ───────────────────────────────────────
-  const { createWriteStream } = await import("node:fs");
-  let received = 0;
+  const { createWriteStream, statSync } = await import("node:fs");
   const sink = createWriteStream(gotLocal);
-  sink.on("data", (chunk) => { received += chunk.length; });
   await attempt("download", () => client.downloadTo(sink, remoteUpload));
   await new Promise((resolve) => sink.end(resolve));
   assert.ok(readFileSync(gotLocal).equals(payload), "FTP round-trip preserves the bytes");
-  assert.equal(received, payload.length, "the sink received the transferred count");
+  assert.equal(statSync(gotLocal).size, payload.length, "the sink received the transferred count");
   console.log(`real-ftp: upload/download OK (${payload.length} bytes)`);
 
   // ── 5. mkdir creates a real directory ───────────────────────────────────────

@@ -85,7 +85,7 @@ export function createFtpHub({ createClient = defaultCreateClient } = {}) {
         try { source.destroy(); } catch { /* already gone */ }
         throw new Error(`FTP upload to ${remotePath} failed: ${error.message}`);
       }
-      return describe(entry);
+      return { connectionId: entry.connectionId, host: entry.host, remotePath };
     },
     async download(connectionId, remotePath, localPath, maxBytes = 2 * 1024 * 1024 * 1024) {
       const entry = hub.resolve(connectionId);
@@ -105,7 +105,7 @@ export function createFtpHub({ createClient = defaultCreateClient } = {}) {
         try { sink.destroy(); } catch { /* already gone */ }
         throw new Error(`FTP download of ${remotePath} failed: ${error.message}`);
       }
-      return { ...describe(entry), localPath, bytes: sink.bytesWritten };
+      return { connectionId: entry.connectionId, host: entry.host, localPath, bytes: sink.bytesWritten };
     },
     async remove(connectionId, remotePath) {
       const entry = hub.resolve(connectionId);
@@ -114,7 +114,7 @@ export function createFtpHub({ createClient = defaultCreateClient } = {}) {
       } catch (error) {
         throw new Error(`FTP remove of ${remotePath} failed: ${error.message} (directories need ftp_mkdir/empty handling or SFTP)`);
       }
-      return describe(entry);
+      return { connectionId: entry.connectionId, host: entry.host, remotePath };
     },
     async mkdir(connectionId, remotePath) {
       const entry = hub.resolve(connectionId);
@@ -123,7 +123,7 @@ export function createFtpHub({ createClient = defaultCreateClient } = {}) {
       } catch (error) {
         throw new Error(`FTP mkdir ${remotePath} failed: ${error.message}`);
       }
-      return describe(entry);
+      return { connectionId: entry.connectionId, host: entry.host, remotePath };
     },
     disconnect(connectionId) {
       const entry = connections.get(connectionId);
@@ -132,7 +132,7 @@ export function createFtpHub({ createClient = defaultCreateClient } = {}) {
         throw new Error(`unknown FTP connection id: ${connectionId}`);
       }
       dropEntry(entry);
-      return { connectionId, host: entry.host, port: entry.port, user: entry.user, secure: entry.secure };
+      return { connectionId };
     },
     describeOpen() {
       return [...connections.values()].filter((entry) => !entry.closed).map(describe);

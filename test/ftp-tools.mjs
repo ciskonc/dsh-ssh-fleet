@@ -64,11 +64,16 @@ test("ftp hub streams upload and download payloads through the client", async ()
       })
     });
     const opened = await hub.connect({ host: "ftp.example" });
-    await hub.upload(opened.connectionId, local, "/srv/incoming.bin");
+    const upload = await hub.upload(opened.connectionId, local, "/srv/incoming.bin");
+    assert.deepEqual(upload, { connectionId: opened.connectionId, host: "ftp.example", remotePath: "/srv/incoming.bin" });
     assert.deepEqual(uploaded, payload);
     const target = path.join(dir, "out", "landing.bin");
     const download = await hub.download(opened.connectionId, "/srv/landing.bin", target);
+    assert.equal(download.connectionId, opened.connectionId);
+    assert.equal(download.host, "ftp.example");
+    assert.equal(download.localPath, target);
     assert.equal(download.bytes, payload.length);
+    assert.deepEqual(Object.keys(download).sort(), ["bytes", "connectionId", "host", "localPath"], "download result must match the ftp_download output schema exactly");
     assert.deepEqual(await readFile(target), payload);
     hub.disposeAll();
   } finally {
@@ -99,12 +104,14 @@ test("ftp hub wires remove, mkdir, disconnect, and disposal", async () => {
   const client = fakeClient();
   const hub = createFtpHub({ createClient: () => client });
   const opened = await hub.connect({ host: "ftp.example" });
-  await hub.remove(opened.connectionId, "/old.txt");
-  await hub.mkdir(opened.connectionId, "/srv/new");
+  const removed = await hub.remove(opened.connectionId, "/old.txt");
+  assert.deepEqual(removed, { connectionId: opened.connectionId, host: "ftp.example", remotePath: "/old.txt" });
+  const created = await hub.mkdir(opened.connectionId, "/srv/new");
+  assert.deepEqual(created, { connectionId: opened.connectionId, host: "ftp.example", remotePath: "/srv/new" });
   assert.ok(client.calls.some(([kind, arg]) => kind === "remove" && arg === "/old.txt"));
   assert.ok(client.calls.some(([kind, arg]) => kind === "ensureDir" && arg === "/srv/new"));
   const closed = hub.disconnect(opened.connectionId);
-  assert.equal(closed.connectionId, opened.connectionId);
+  assert.deepEqual(closed, { connectionId: opened.connectionId }, "disconnect must match the ftp_disconnect output schema exactly");
   assert.ok(client.calls.some(([kind]) => kind === "close"));
   await assert.rejects(() => hub.list(opened.connectionId), /already closed/);
   const second = await hub.connect({ host: "other.example" });

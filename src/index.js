@@ -19,7 +19,7 @@ import { defineDomain, domainTable } from "@deepseek-ai/dsh-storage-domain";
 import { TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";
 import { z } from "zod";
 import { assessShellCommand, normalizeAllowList, normalizeExactRules, normalizePolicy, shellQuote, CATEGORY_DELETE_FILES, ALL_CATEGORY_KEYS, CATEGORY_LABELS } from "./safety.js";
-import { EXEC_CWD_ERROR_PREFIX, buildCwdAwareCommand, execEchoWarning, extractExecCwd, posixLoginShell } from "./exec-cwd.js";
+import { EXEC_CWD_ERROR_PREFIX, buildAgentCwdCommand, buildCwdAwareCommand, execEchoWarning, extractExecCwd, normalizePosixPath, posixLoginShell } from "./exec-cwd.js";
 import { buildTrashCommand, parseSimpleDeleteCommand, parseTrashOutput } from "./trash.js";
 import { scpCommand, scpDownload, scpDownloadToFile, scpUpload, scpUploadFromFile } from "./scp.js";
 import { redactForModel } from "./redact.js";
@@ -3862,7 +3862,7 @@ export default class SshOpsService extends TypertRemoteService {
     return conn.loginShellProbe.then(() => conn.loginShell);
   }
 
-  async execOnConnection(connectionId, command, timeoutMs = 30000, _retried = false, approvalToken) {
+  async execOnConnection(connectionId, command, timeoutMs = 30000, _retried = false, approvalToken, agentKey = null) {
     const policy = this.resolveExecPolicy(connectionId);
     const decision = assessShellCommand(command, policy);
     let trashScript = null;
@@ -3887,7 +3887,7 @@ export default class SshOpsService extends TypertRemoteService {
       if (trashScript) {
         // Approved simple delete: the reversible trash move is what actually
         // runs on the exec channel; the agent sees its output like any exec.
-        return await this.runPreparedExec(connectionId, trashScript, command, true, timeoutMs);
+        return await this.runPreparedExec(connectionId, trashScript, command, true, timeoutMs, agentKey);
       }
       // Approved non-trash command: fall through and run it as written.
     }
@@ -3903,7 +3903,7 @@ export default class SshOpsService extends TypertRemoteService {
     if (conn !== void 0 && conn.execStalled && !posixLoginShell(conn.loginShell)) {
       return this.cliExecOnConnection(conn, command, timeoutMs);
     }
-    const result = await this.runPreparedExec(connectionId, command, command, false, timeoutMs);
+    const result = await this.runPreparedExec(connectionId, command, command, false, timeoutMs, agentKey);
     if (conn && result.ok && !result.value.timedOut) conn.execStalled = false;
     return result;
   }
@@ -4031,20 +4031,24 @@ export default class SshOpsService extends TypertRemoteService {
     }
   }
 
-  async runPreparedExec(connectionId, prepared, displayCommand, trashRun, timeoutMs = 30000) {
+  async runPreparedExec(connectionId, prepared, displayCommand, trashRun, timeoutMs = 30000, agentKey = null) {
     const conn = this.connections.get(connectionId);
     if (conn === void 0) return { ok: false, error: fail("no-connection", `connection "${connectionId}" does not exist`) };
     if (!(await this.ensureAlive(conn))) {
       return { ok: false, error: fail("connection-lost", `connection "${connectionId}" is down and could not be re-established`) };
     }
-    // An exec channel always starts in the login home directory — the panel's
-    // interactive shell may be somewhere else entirely. When the login shell
-    // is POSIX-family, prepend the interactive-cwd prologue (see exec-cwd.js)
-    // so the command runs where the operator's terminal is, and the resolved
-    // directory comes back on a stripped marker line. Reconnect before
-    // dispatch when possible. After dispatch the remote may already have run it.
+    // Step two E: an agent's exec runs in ITS OWN recorded directory (per-
+    // agent bookkeeping in agent-scope), never following the panel terminal.
+    // With a record the command is prefaced by a guarded cd (a vanished
+    // directory aborts with exit 125 before anything runs); without one the
+    // exec channel starts in the login home. Both report the actual pwd on
+    // the stripped marker line, so `cwd` is always where the command ran.
+    // The /proc probe above is no longer used here — it stays only as the
+    // panel's changeDirectory / shell-integration idle check (兜底).
     const shell = await this.resolveLoginShell(conn);
-    const sent = posixLoginShell(shell) ? buildCwdAwareCommand(prepared) : prepared;
+    const sent = posixLoginShell(shell)
+      ? buildAgentCwdCommand(prepared, isAgentKey(agentKey) ? this.agentScope().directoryOf(agentKey, connectionId) : undefined)
+      : prepared;
     const commandId = randomUUID();
     const startedAt = new Date().toISOString();
     const startedAtMs = Date.now();
@@ -4072,8 +4076,15 @@ export default class SshOpsService extends TypertRemoteService {
     }
     const { stderr } = state;
     if (state.exitCode === 125 && cwd === null && stderr.startsWith(EXEC_CWD_ERROR_PREFIX)) {
+      // The recorded directory vanished (guarded cd aborted): drop the
+      // bookkeeping entry so the next run starts from the login home.
+      if (isAgentKey(agentKey)) this.agentScope().setDirectory(agentKey, connectionId, null);
       return { ok: false, error: fail("cwd-unavailable", stderr.trim()) };
     }
+    // Directory bookkeeping (step two E): whatever directory the command
+    // actually ran in — the recorded one, a cd inside the command, or the
+    // login home — becomes this agent's recorded directory for the next exec.
+    if (isAgentKey(agentKey) && cwd !== null) this.agentScope().setDirectory(agentKey, connectionId, cwd);
     // Mirror the command and output into every live shell session of this
     // connection so the panel displays agent-driven commands too. No steady-
     // state label: the `$ ` prefix is the established agent marker and, with
@@ -6701,7 +6712,7 @@ export default class SshOpsService extends TypertRemoteService {
     });
     if (!slot.ok) return slot;
     try {
-      const result = await this.execOnConnection(selected.connectionId, request.command, request.timeoutMs, false, request.approvalToken);
+      const result = await this.execOnConnection(selected.connectionId, request.command, request.timeoutMs, false, request.approvalToken, agentKey);
       if (result.blocked) {
         return {
           ok: true,
@@ -6820,7 +6831,42 @@ export default class SshOpsService extends TypertRemoteService {
     } finally {
       this.maybeReturnWriteLease(selected.connectionId, agentKey);
     }
+    // Step two E: a bare `cd` typed through the shared terminal updates the
+    // WRITING agent's recorded directory (plugin-side parse of the input
+    // line — no shell probing involved).
+    if (result.ok) this.noteWriteDirectory(selected.connectionId, agentKey, request.input);
     return result;
+  }
+
+  /**
+   * Directory bookkeeping from an ssh_write input line (step two E). Only a
+   * bare single-line `cd` is parsed — compound commands are left to the exec
+   * channel's pwd report, which re-records the actual directory on the next
+   * ssh_exec anyway. `~`/`~/…` targets are stored verbatim (the guarded cd
+   * expands them remotely); `cd -` and variable-bearing targets are ignored
+   * (not guessable plugin-side); relative targets need an absolute recorded
+   * base to resolve against.
+   */
+  noteWriteDirectory(connectionId, agentKey, input) {
+    if (!isAgentKey(agentKey) || typeof input !== "string") return false;
+    const line = input.trim();
+    if (line === "" || line.includes("\n") || /&&|\||;/.test(line)) return false;
+    const match = /^cd\s+(.+)$/.exec(line);
+    if (match === null) return false;
+    let target = match[1].trim();
+    if (target.length >= 2 && ((target.startsWith("'") && target.endsWith("'")) || (target.startsWith('"') && target.endsWith('"')))) {
+      target = target.slice(1, -1);
+    }
+    if (target === "" || target === "-" || target.includes("$") || target.includes("`")) return false;
+    const scope = this.agentScope();
+    if (target === "~" || target.startsWith("~/") || target.startsWith("/")) {
+      scope.setDirectory(agentKey, connectionId, target === "~" ? target : normalizePosixPath(target));
+      return true;
+    }
+    const current = scope.directoryOf(agentKey, connectionId);
+    if (typeof current !== "string" || !current.startsWith("/")) return false;
+    scope.setDirectory(agentKey, connectionId, normalizePosixPath(current, target));
+    return true;
   }
 
   /**

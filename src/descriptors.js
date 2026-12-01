@@ -139,4 +139,14 @@ export const DESCRIPTORS = [
   def("batchTaskList", S.batchTaskListRequestSchema, "BatchTaskListRequest", S.batchTaskListResultSchema, "BatchTaskListResult"),
   def("batchRun", S.batchRunRequestSchema, "BatchRunRequest", S.batchRunResultSchema, "BatchRunResult"),
   def("batchCancel", S.batchCancelRequestSchema, "BatchCancelRequest", S.batchCancelResultSchema, "BatchCancelResult"),
+  // ── step two: borrow approval / ledger / live agents / usage log / ownership ──
+  def("borrowApprove", S.borrowActionRequestSchema, "SshBorrowActionRequest", S.borrowActionOkResultSchema, "SshBorrowActionOkResult"),
+  def("borrowReject", S.borrowActionRequestSchema, "SshBorrowActionRequest", S.borrowActionOkResultSchema, "SshBorrowActionOkResult"),
+  def("borrowRevoke", S.borrowActionRequestSchema, "SshBorrowActionRequest", S.borrowActionOkResultSchema, "SshBorrowActionOkResult"),
+  def("borrowList", S.borrowListRequestSchema, "SshBorrowListRequest", S.borrowListResultSchema, "SshBorrowListResult"),
+  def("agentsList", S.agentsListRequestSchema, "SshAgentsListRequest", S.agentsListResultSchema, "SshAgentsListResult"),
+  def("setDefaultConnectionForAgent", S.setDefaultConnectionRequestSchema, "SshSetDefaultConnectionRequest", S.setDefaultConnectionResultSchema, "SshSetDefaultConnectionResult"),
+  def("usageLogList", S.usageLogListRequestSchema, "SshUsageLogListRequest", S.usageLogListResultSchema, "SshUsageLogListResult"),
+  def("ownershipConfirm", S.ownershipConfirmRequestSchema, "SshOwnershipConfirmRequest", S.ownershipConfirmResultSchema, "SshOwnershipConfirmResult"),
+  def("ownershipPendingList", S.ownershipPendingListRequestSchema, "SshOwnershipPendingListRequest", S.ownershipPendingListResultSchema, "SshOwnershipPendingListResult"),
 ];

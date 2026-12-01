@@ -6543,8 +6543,8 @@ export default class SshOpsService extends TypertRemoteService {
         agentLabel: this.shortAgentLabel(record.agentKey),
         connectionId: record.connectionId,
         status: record.status,
-        source: record.source,
-        commandDigest: record.commandDigest,
+        source: record.source ?? null,
+        commandDigest: record.commandDigest ?? null,
         grantedAt: record.grantedAt,
         revokingAt: record.revokingAt,
         requestedAt: record.requestedAt,
@@ -6563,7 +6563,7 @@ export default class SshOpsService extends TypertRemoteService {
           agentKey: record.agentKey,
           agentLabel: this.shortAgentLabel(record.agentKey),
           connectionId: record.connectionId,
-          commandDigest: record.commandDigest,
+          commandDigest: record.commandDigest ?? null,
           requestedAt: record.requestedAt
         });
       }
@@ -6903,7 +6903,7 @@ export default class SshOpsService extends TypertRemoteService {
     this.notifyOwnerOfBorrow(connectionId, agentKey);
     void this.logUsage("borrow-granted", { agentKey, connectionId, source: "operator" });
     this.settleBorrowWait(`${agentKey}\u0000${connectionId}`, { granted: true, reason: "operator" });
-    return { ok: true, value: {} };
+    return { ok: true, value: { ok: true } };
   }
 
   /** Operator answered a borrow-request card with 拒绝. The caller wakes up
@@ -6919,7 +6919,7 @@ export default class SshOpsService extends TypertRemoteService {
     scope.revokePermission(agentKey, connectionId, Date.now());
     void this.logUsage("borrow-denied", { agentKey, connectionId, source: "rejected" });
     this.settleBorrowWait(`${agentKey}\u0000${connectionId}`, { granted: false, reason: "rejected" });
-    return { ok: true, value: {} };
+    return { ok: true, value: { ok: true } };
   }
 
   /** Operator revokes one live permission from the panel ledger (gentle:
@@ -6934,7 +6934,7 @@ export default class SshOpsService extends TypertRemoteService {
     }
     scope.beginPermissionRevocation(agentKey, connectionId, Date.now());
     void this.logUsage("borrow-revoking", { agentKey, connectionId, source: "panel" });
-    return { ok: true, value: {} };
+    return { ok: true, value: { ok: true } };
   }
 
   /**

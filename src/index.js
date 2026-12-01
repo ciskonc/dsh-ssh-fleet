@@ -534,8 +534,14 @@ export function normalizeTerminalEol(text) {
  * connections and their PTY shell sessions for the web profile.
  */
 export default class SshOpsService extends TypertRemoteService {
-  /** Host-owned profiles and secrets never cross the agent tool boundary. */
-  static inject = ["tools", "storageDomain", "credentials"];
+  /**
+   * Host-owned profiles and secrets never cross the agent tool boundary.
+   * `agents` is the host's live AgentRegistry (ctx.agents): the borrow flow
+   * reads it for ancestor chains, idle checks, reminders (inject), and the
+   * panel's agentsList. Optional in every consumer — a host without the
+   * registry degrades gracefully (empty lists, reminders skipped).
+   */
+  static inject = ["tools", "storageDomain", "credentials", "agents"];
 
   /** connectionId -> live connection record */
   connections = new Map();

@@ -15,7 +15,12 @@ let snapshot = {
   // starting SFTP directory matching the guarded terminal cd.
   projectTarget: null,
   busy: false,
-  error: null
+  error: null,
+  // Borrow account book (step two): pending requests need an operator
+  // decision (approve/reject); active permissions can be revoked
+  // (温和收回). Panes render the request card from this.
+  borrowPending: [],
+  borrowPermissions: []
 };
 
 const listeners = new Set();
@@ -114,4 +119,9 @@ export function sshUiSetBusy(busy) {
 
 export function sshUiSetError(error) {
   set({ error });
+}
+
+/** Replace the borrow account book (pending requests + active grants). */
+export function sshUiSetBorrowBook(pending, permissions) {
+  set({ borrowPending: Array.isArray(pending) ? pending : [], borrowPermissions: Array.isArray(permissions) ? permissions : [] });
 }

@@ -87,6 +87,34 @@ export function buildCwdAwareCommand(command, options) {
   return `${buildCwdResolverPrefix(options)}\n${command}`;
 }
 
+/**
+ * Step two E: agent exec runs with ITS OWN recorded directory, no longer
+ * following the panel terminal (that probe above stays only as the panel's
+ * changeDirectory/shell-integration idle check). With a recorded directory
+ * the command is prefaced by a guarded `cd` — if the recorded directory is
+ * gone the command does NOT run (exit 125, structured cwd-unavailable) and
+ * the bookkeeping entry is cleared server-side. Without one the exec channel
+ * simply starts in the login home. Both variants report the actual post-cd
+ * pwd on the same stripped marker line, so `cwd` in the result is always the
+ * directory the command really ran in.
+ */
+export function buildAgentCwdCommand(command, recordedDir) {
+  const report = `printf '${EXEC_CWD_MARKER}%s\\n' "$(pwd -P | base64 | tr -d '\\r\\n')"\n`;
+  if (typeof recordedDir === 'string' && recordedDir !== '') {
+    const quoted = `'${recordedDir.replace(/'/g, `'\\''`)}'`;
+    const guardedCd = [
+      `cd -- ${quoted} 2>/dev/null || {`,
+      `  printf '${EXEC_CWD_MARKER}\\n'`,
+      `  printf '%s\\n' '${EXEC_CWD_ERROR_PREFIX} recorded directory is unavailable; command was not executed' >&2`,
+      `  exit 125`,
+      `}`,
+      report
+    ].join('\n');
+    return `${guardedCd}${command}`;
+  }
+  return `${report}${command}`;
+}
+
 /** Decode the actual post-cd pwd, including spaces and newline-containing names. */
 export function extractExecCwd(stdout) {
   const text = String(stdout ?? '');
@@ -94,9 +122,34 @@ export function extractExecCwd(stdout) {
   const newline = text.indexOf('\n');
   if (newline === -1) return { cwd: null, stdout: '' };
   const encoded = text.slice(EXEC_CWD_MARKER.length, newline);
+  // The encoded pwd may or may not carry a trailing newline (legacy report
+  // kept the base64 line break; the step-two builder strips it with tr -d).
   const decoded = /^[A-Za-z0-9+/]*={0,2}$/.test(encoded) ? Buffer.from(encoded, 'base64').toString('utf8') : '';
-  const cwd = decoded.endsWith('\n') ? decoded.slice(0, -1) : '';
+  const cwd = decoded.endsWith('\n') ? decoded.slice(0, -1) : decoded;
   return { cwd: cwd.startsWith('/') && !cwd.includes('\0') ? cwd : null, stdout: text.slice(newline + 1) };
+}
+
+/**
+ * Pure textual POSIX path normalization for the ssh_write cd bookkeeping:
+ * resolve `.`/`..` segments without touching the filesystem. An absolute
+ * base yields an absolute result; `..` past the root stays at the root.
+ */
+export function normalizePosixPath(...parts) {
+  const joined = parts.filter((p) => typeof p === 'string' && p !== '').join('/');
+  const absolute = joined.startsWith('/');
+  const out = [];
+  for (const seg of joined.split('/')) {
+    if (seg === '' || seg === '.') continue;
+    if (seg === '..') {
+      if (out.length > 0 && out[out.length - 1] !== '..') out.pop();
+      else if (!absolute) out.push('..');
+      continue;
+    }
+    out.push(seg);
+  }
+  let path = (absolute ? '/' : '') + out.join('/');
+  if (path === '') path = absolute ? '/' : '.';
+  return path;
 }
 export function execEchoWarning(cwd) {
   if (cwd !== null) return null;

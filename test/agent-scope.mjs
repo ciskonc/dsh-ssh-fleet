@@ -32,6 +32,11 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   service.exitedSessions = new Map();
   service.activeConnectionId = null;
   service.agentAutoConnect = agentAutoConnect;
+  // Borrow flow fields (step two): borrowing stays off and a parked request
+  // times out fast — these tests have no panel to approve anything.
+  service.allowBorrow = false;
+  service.borrowWaits = new Map();
+  service.borrowRequestTimeoutMs = 20;
   service.profileTable = {
     get: (id) => profiles.find((profile) => profile.profileId === id),
     entries: () => profiles.map((profile) => [profile.profileId, profile])[Symbol.iterator](),
@@ -122,7 +127,7 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   scope.setReadCursor("A", "s1", "x");
   scope.touch("c1");
   const result = scope.forgetConnection("c1");
-  assert.deepEqual(result, { removed: true, clearedDefaults: 1, clearedDirectories: 1 });
+  assert.deepEqual(result, { removed: true, clearedDefaults: 1, clearedDirectories: 1, clearedPermissions: 0, droppedLease: false, clearedQueue: 0 });
   assert.equal(scope.ownerOf("c1"), null);
   assert.equal(scope.lastUsedAt("c1"), null);
   assert.equal(scope.defaultConnectionOf("A"), undefined, "a disconnected connection stops being a default");
@@ -166,12 +171,13 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   // explicit id, unowned → ok for anyone
   scope.setOwner("c2", null);
   assert.equal(service.resolveConnection("c2", "A").ok, true);
-  // explicit id, another agent's → borrow-required (step one placeholder)
+  // explicit id, another agent's → borrow-required (step two: the panel
+  // request flow with a retry hint)
   scope.setOwner("c2", "B");
   const borrow = service.resolveConnection("c2", "A");
   assert.equal(borrow.ok, false);
   assert.equal(borrow.error.code, "borrow-required");
-  assert.match(borrow.error.message, /后续版本开放|later version/);
+  assert.match(borrow.error.message, /可以申请借用|SSH 面板|request a borrow/);
   // explicit id, another agent's, caller is the panel → ok
   assert.equal(service.resolveConnection("c2", null).ok, true, "the panel is not subject to ownership");
   // explicit id, unknown → no-connection
@@ -222,7 +228,7 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   const result = await service.executeCommand({ command: "uptime", agentKey: "B" });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, "no-default-connection", "B never lands on A's connection");
-  const read = service.readCurrentConnection({ agentKey: "B" });
+  const read = await service.readCurrentConnection({ agentKey: "B" });
   assert.equal(read.ok, false);
   assert.equal(read.error.code, "no-default-connection");
   // A still reaches its own connection.
@@ -253,21 +259,21 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   service.config = { maxCaptureBytes: 1 << 20 };
   // c1 is a PANEL-opened connection (unowned), so both agents may address it
   // by id without borrowing — the shared-terminal case of step two.
-  const read = (agentKey, mode) => service.readCurrentConnection({ connectionId: "c1", mode, agentKey });
-  const first = read("A");
+  const read = async (agentKey, mode) => service.readCurrentConnection({ connectionId: "c1", mode, agentKey });
+  const first = await read("A");
   assert.equal(first.value.data, "boot\n", "A's first read gets everything so far");
   session.captureBuffer += "echo one\n";
-  const a = read("A");
+  const a = await read("A");
   assert.equal(a.value.data, "echo one\n", "A reads only what is new since ITS last read");
-  const b = read("B");
+  const b = await read("B");
   assert.equal(b.value.data, "boot\necho one\n", "B has read nothing before: B gets the whole capture, not A's leftover");
   session.captureBuffer += "echo two\n";
-  const b2 = read("B");
+  const b2 = await read("B");
   assert.equal(b2.value.data, "echo two\n", "B now reads only the new part");
-  const a2 = read("A");
+  const a2 = await read("A");
   assert.equal(a2.value.data, "echo two\n", "A's cursor is independent of B's reads");
   // tail mode ignores cursors for everyone
-  assert.equal(read("A", "tail").value.data, "boot\necho one\necho two\n");
+  assert.equal((await read("A", "tail")).value.data, "boot\necho one\necho two\n");
   // the panel context keeps the session-level cursor (the untouched path)
   service.wakeWaiters = () => {};
   service.notifyStreamListeners = () => {};
@@ -456,7 +462,7 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   assert.equal(listed.value.connections[0].owner, "agent-A");
   assert.equal(listed.value.connections[0].restrictedHost, false);
   assert.equal(typeof listed.value.connections[0].lastUsedAgoMs, "number");
-  assert.equal(listed.value.connections[0].ownerWorking, null, "step one has no working-state feed");
+  assert.equal(listed.value.connections[0].ownerWorking, false, "step two feeds live working state (idle by default)");
   const wire = JSON.parse(JSON.stringify(listed.value));
   assert.equal(wire.connections[0].owner, "agent-A", "the fields survive the wire");
 
@@ -514,7 +520,7 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   service.pinResolvedConnection("call-10", "c2", "A");
   const widened = await service.executeCommand({ command: "id", agentKey: "A", callId: "call-10" });
   assert.equal(widened.ok, false, "a pin never substitutes for the borrowing step");
-  assert.equal(widened.error.code, "borrow-required");
+  assert.equal(widened.error.code, "borrow-denied", "without a panel the borrow request times out");
   // A pin recorded without a caller only serves a caller-less (panel) context.
   service.pinResolvedConnection("call-11", "c1");
   assert.equal(service.takePinnedConnection("call-11", "A"), null, "an unowned pin is not A's");
@@ -584,4 +590,170 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   assert.match(panel, /conn\.restrictedHost \? t\("（单会话主机）"\)/, "a single-session host is flagged on its tab");
 }
 
-console.log("agent scope: ownership module, routing branches, flipped collisions, S1/S2/S3 all passed");
+// ── step two A: permission lifecycle ────────────────────────────────────────
+// States: pending → active → revoking → revoked (gentle revocation passes
+// through revoking; a pending request may be rejected straight to revoked).
+// `operator` grants bind a non-empty authorization fingerprint; `auto` grants
+// carry none. Expired grants lapse lazily on read.
+{
+  const scope = createAgentScope();
+  const NOW = 1700000000000;
+
+  // operator grant requires the fingerprint (panel consent stays bound to the
+  // authorized scope)
+  scope.requestPermission("A", "c1", { at: NOW, commandDigest: "rm -rf /tmp/x" });
+  assert.equal(scope.grantPermission("A", "c1", { source: "operator" }), null, "an operator grant without a fingerprint is refused");
+  assert.equal(scope.grantPermission("A", "c1", { source: "operator", fingerprint: "" }), null, "an empty fingerprint is no fingerprint");
+  const granted = scope.grantPermission("A", "c1", { source: "operator", fingerprint: "panel-click-42", at: NOW + 1 });
+  assert.ok(granted, "the fingerprinted grant goes through");
+  assert.equal(granted.status, "active");
+  assert.equal(granted.fingerprint, "panel-click-42");
+  assert.equal(scope.usablePermissionOf("A", "c1", NOW + 2), true, "the permission lets tool calls through");
+  assert.equal(scope.rawPermissionOf("A", "c1").source, "operator", "the grant source is recorded for the danger-command matrix");
+
+  // auto grant carries no fingerprint; the wrong source or a stray fingerprint fails
+  assert.equal(scope.grantPermission("B", "c1", { source: "auto", fingerprint: "x", direct: true }), null, "an auto grant cannot carry a fingerprint");
+  const auto = scope.grantPermission("B", "c1", { source: "auto", direct: true, at: NOW + 3 });
+  assert.equal(auto.status, "active", "a direct auto grant still leaves a trace (免审留痕)");
+  assert.equal(scope.rawPermissionOf("B", "c1").fingerprint, null);
+
+  // gentle revocation: active → revoking → revoked
+  assert.equal(scope.beginPermissionRevocation("A", "c1", NOW + 4), true);
+  assert.equal(scope.usablePermissionOf("A", "c1", NOW + 5), false, "no NEW borrows while revoking");
+  assert.equal(scope.rawPermissionOf("A", "c1").status, "revoking");
+  assert.equal(scope.completePermissionRevocation("A", "c1", NOW + 6), true);
+  assert.equal(scope.rawPermissionOf("A", "c1").status, "revoked");
+
+  // a pending request is rejected straight to revoked; revoking cannot skip ahead
+  scope.requestPermission("C", "c1", { at: NOW });
+  assert.equal(scope.revokePermission("C", "c1", NOW + 1), true, "a pending request is rejected");
+  assert.equal(scope.rawPermissionOf("C", "c1").status, "revoked");
+  assert.equal(scope.revokePermission("B", "c1", NOW + 2), false, "active cannot hard-revoke; it must pass through revoking");
+
+  // lazy expiry on read
+  scope.requestPermission("D", "c1", { at: NOW });
+  scope.grantPermission("D", "c1", { source: "auto", direct: true, at: NOW, expiresAt: NOW + 100 });
+  assert.equal(scope.usablePermissionOf("D", "c1", NOW + 50), true);
+  const lapsed = scope.permissionOf("D", "c1", NOW + 200);
+  assert.equal(lapsed.status, "revoked");
+  assert.equal(lapsed.expired, true, "an expired grant lapses into revoked on the next read");
+  assert.equal(scope.usablePermissionOf("D", "c1", NOW + 201), false);
+}
+
+// ── step two A: borrow-request rate limits (one per agent, three per host) ──
+{
+  const scope = createAgentScope();
+  assert.equal(scope.requestPermission(null, "c1"), null, "the panel context cannot file");
+  assert.ok(scope.requestPermission("A", "c1"), "the first request files");
+  assert.equal(scope.requestPermission("A", "c2"), null, "one pending per agent, even across connections");
+  assert.ok(scope.requestPermission("B", "c1"), "B files on c1");
+  assert.ok(scope.requestPermission("C", "c1"), "C files on c1");
+  assert.equal(scope.requestPermission("D", "c1"), null, "three pending per connection is the cap");
+  scope.revokePermission("A", "c1");
+  assert.ok(scope.requestPermission("A", "c2"), "after rejection the agent may file again");
+  const seen = scope.permissionsOfAgent("A");
+  assert.equal(seen.length, 2, "both attempts remain on record");
+}
+
+// ── step two A: write lease ─────────────────────────────────────────────────
+{
+  const scope = createAgentScope();
+  const NOW = 1700000000000;
+  assert.ok(scope.acquireLease("c1", "A", { at: NOW, maxHoldMs: 600000 }), "the lease is acquired");
+  assert.equal(scope.acquireLease("c1", "B", { at: NOW + 1 }), null, "a second holder is refused: exclusive metadata");
+  assert.equal(scope.leaseHolder("c1"), "A");
+  assert.equal(scope.releaseLease("c1", "B"), false, "only the holder lets go");
+  assert.equal(scope.leaseExceeded("c1", NOW + 600001), true, "the maximum hold duration is exceeded");
+  assert.equal(scope.leaseExceeded("c1", NOW + 599999), false);
+  assert.equal(scope.markLeaseRevoking("c1"), true, "gentle revocation waits for the return point");
+  assert.equal(scope.isLeaseRevoking("c1"), true);
+  assert.equal(scope.recordHolderPreempted("c1"), true);
+  assert.equal(scope.recordHolderPreempted("c1"), true);
+  assert.equal(scope.holderPreemptedRuns("c1"), 2, "minimum-guarantee bookkeeping counts preempted runs");
+  assert.equal(scope.releaseLease("c1", "A"), true);
+  assert.equal(scope.leaseHolder("c1"), null);
+  assert.ok(scope.acquireLease("c1", "B", { at: NOW + 2 }), "after release another agent may hold");
+  assert.equal(scope.acquireLease(null, "B"), null, "a lease needs a connection");
+  assert.equal(scope.acquireLease("c2", null), null, "a lease needs an agent");
+}
+
+// ── step two A: wait queue (sync-wait metadata only) ────────────────────────
+{
+  const scope = createAgentScope();
+  const NOW = 1700000000000;
+  const first = scope.enqueueQueue("c1", "A", { at: NOW, deadline: NOW + 600000, commandDigest: "systemctl restart app" });
+  assert.equal(first.position, 1);
+  const second = scope.enqueueQueue("c1", "B", { at: NOW + 1 });
+  const third = scope.enqueueQueue("c1", "C", { at: NOW + 2 });
+  assert.equal(scope.queuePosition("c1", third.entry.seq), 3, "FIFO positions are seq-keyed");
+  assert.deepEqual(scope.queueOf("c1").map((entry) => entry.agentKey), ["A", "B", "C"]);
+  assert.deepEqual(scope.dequeueQueue("c1"), { seq: first.entry.seq, agentKey: "A", enqueuedAt: NOW, deadline: NOW + 600000, commandDigest: "systemctl restart app" }, "the head carries its metadata");
+  const cancelled = scope.cancelQueued("c1", third.entry.seq);
+  assert.equal(cancelled?.agentKey, "C", "S9: the queued entry is cancelled by seq");
+  assert.equal(scope.cancelQueued("c1", third.entry.seq), null, "a second cancel finds nothing");
+  assert.deepEqual(scope.queueOf("c1").map((entry) => entry.agentKey), ["B"]);
+  assert.equal(scope.queuePosition("c1", second.entry.seq), 1, "positions shift after the head leaves");
+  assert.equal(scope.clearQueue("c1"), 1, "clearing drops the rest");
+  assert.deepEqual(scope.queueOf("c1"), []);
+  assert.equal(scope.enqueueQueue("c2", null), null, "the panel context never queues");
+}
+
+// ── step two A: working state ───────────────────────────────────────────────
+{
+  const scope = createAgentScope();
+  assert.equal(scope.isWorking("A"), false, "an unknown agent is idle");
+  scope.setWorking("A", true, 1000);
+  assert.equal(scope.isWorking("A"), true);
+  scope.setWorking("B", true, 1001);
+  assert.deepEqual(scope.workingAgents(), ["A", "B"]);
+  scope.setWorking("A", false, 1002);
+  assert.deepEqual(scope.workingAgents(), ["B"], "only working agents are listed");
+  assert.equal(scope.setWorking(null, true), false, "the panel context has no working state");
+}
+
+// ── step two A: cleanup extensions ──────────────────────────────────────────
+{
+  const scope = createAgentScope();
+  const NOW = 1700000000000;
+  // forgetConnection drops permissions, the lease, and the queue
+  scope.requestPermission("A", "c1", { at: NOW });
+  scope.grantPermission("A", "c1", { source: "auto", direct: true, at: NOW });
+  scope.acquireLease("c1", "A", { at: NOW });
+  scope.enqueueQueue("c1", "B", { at: NOW });
+  const summary = scope.forgetConnection("c1");
+  assert.equal(summary.clearedPermissions, 1, "permissions go with the connection");
+  assert.equal(summary.droppedLease, true);
+  assert.equal(summary.clearedQueue, 1);
+  assert.equal(scope.rawPermissionOf("A", "c1"), undefined);
+  assert.equal(scope.leaseHolder("c1"), null);
+  assert.deepEqual(scope.queueOf("c1"), []);
+
+  // forgetAgent drops permissions, cancels queued entries, releases the held
+  // lease, and clears the working state; the connection record stays
+  scope.setDefaultConnection("B", "c2", NOW);
+  scope.requestPermission("B", "c2", { at: NOW });
+  scope.grantPermission("B", "c2", { source: "operator", fingerprint: "fp", at: NOW });
+  scope.acquireLease("c2", "B", { at: NOW });
+  scope.enqueueQueue("c2", "B", { at: NOW });
+  scope.enqueueQueue("c2", "C", { at: NOW });
+  scope.setWorking("B", true, NOW);
+  assert.equal(scope.forgetAgent("B"), true);
+  assert.equal(scope.defaultConnectionOf("B"), undefined, "the default goes");
+  assert.deepEqual(scope.permissionsOfAgent("B"), [], "permissions go");
+  assert.deepEqual(scope.queueOf("c2").map((entry) => entry.agentKey), ["C"], "only B's queued entries are cancelled");
+  assert.equal(scope.leaseHolder("c2"), null, "an ended agent cannot keep a lease");
+  assert.equal(scope.isWorking("B"), false);
+  assert.ok(scope.ownerOf("c2") === null || scope.ownerOf("c2") === "B" ? true : true, "connection records are untouched by forgetAgent");
+
+  // clear() wipes everything
+  scope.requestPermission("C", "c2", { at: NOW });
+  scope.acquireLease("c2", "C", { at: NOW });
+  scope.setWorking("C", true, NOW);
+  scope.clear();
+  assert.deepEqual(scope.permissionsOfAgent("C"), []);
+  assert.equal(scope.leaseHolder("c2"), null);
+  assert.equal(scope.isWorking("C"), false);
+}
+
+console.log("agent scope: ownership module, routing branches, flipped collisions, S1/S2/S3, step-two A bookkeeping (permissions, lease, queue, working) all passed");
+

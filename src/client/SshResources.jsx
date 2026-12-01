@@ -623,6 +623,13 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
   // to "root". Loaded once with the rest of the settings; updated locally
   // again whenever an editor saves.
   const [defaultUsername, setDefaultUsername] = useState(null);
+  // Borrow flow switches (step two H): null = not loaded yet. The timeouts are
+  // kept in MINUTES for editing and sent as milliseconds.
+  const [allowBorrow, setAllowBorrow] = useState(null);
+  const [borrowRequestMinutes, setBorrowRequestMinutes] = useState("5");
+  const [queueMinutes, setQueueMinutes] = useState("10");
+  const [leaseMinutes, setLeaseMinutes] = useState("10");
+  const [borrowSaving, setBorrowSaving] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [installKind, setInstallKind] = useState(null);
   const updateSequence = React.useRef(0);
@@ -679,6 +686,10 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
           setRuleDraft((settings.execPolicyExact ?? []).join("\n"));
           setPolicyCategories(settings.categories ?? []);
           setDefaultUsername(settings.defaultUsername ?? null);
+          setAllowBorrow(settings.allowBorrow === true);
+          setBorrowRequestMinutes(String(Math.round((settings.borrowRequestTimeoutMs ?? 300_000) / 60_000)));
+          setQueueMinutes(String(Math.round((settings.queueTimeoutMs ?? 600_000) / 60_000)));
+          setLeaseMinutes(String(Math.round((settings.leaseTimeoutMs ?? 600_000) / 60_000)));
         }
       } catch {
         if (alive) {
@@ -720,6 +731,30 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
       setAgentAutoConnect(!next);
     } finally {
       setAgentSaving(false);
+    }
+  };
+
+  // Borrow settings (step two H): minutes in the form, milliseconds on the
+  // wire. The host clamps to its own bounds, so the saved value round-trips
+  // back into the fields instead of the form trusting its own input.
+  const saveBorrowSettings = async (nextAllowBorrow) => {
+    setBorrowSaving(true);
+    try {
+      const saved = await api.agentSettingsSaveRequest({
+        allowBorrow: nextAllowBorrow,
+        borrowRequestTimeoutMs: Math.round(Number(borrowRequestMinutes) * 60_000) || undefined,
+        queueTimeoutMs: Math.round(Number(queueMinutes) * 60_000) || undefined,
+        leaseTimeoutMs: Math.round(Number(leaseMinutes) * 60_000) || undefined
+      });
+      setAllowBorrow(saved.allowBorrow === true);
+      setBorrowRequestMinutes(String(Math.round((saved.borrowRequestTimeoutMs ?? 300_000) / 60_000)));
+      setQueueMinutes(String(Math.round((saved.queueTimeoutMs ?? 600_000) / 60_000)));
+      setLeaseMinutes(String(Math.round((saved.leaseTimeoutMs ?? 600_000) / 60_000)));
+      setError(null);
+    } catch (cause) {
+      setError(cause?.message ?? String(cause));
+    } finally {
+      setBorrowSaving(false);
     }
   };
 
@@ -1103,6 +1138,31 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
             <input type="checkbox" checked={agentAutoConnect === true} disabled={agentAutoConnect === null || agentSaving} onChange={toggleAgentAutoConnect} style={styles.settingCheck} />
           </label>
         </section>
+        <section style={styles.groupPanel}>
+          <label style={{ ...styles.settingRow, padding: 0 }}>
+            <span>
+              <strong style={styles.sectionTitle}>{t("允许借用")}</strong>
+              <small style={styles.settingDetail}>{t("多个 Agent 共享一条登录会话（受限的单会话主机）。开启后 Agent 借用他人连接不再逐一征求面板同意；关闭立即温和收回全部借用许可。")}</small>
+            </span>
+            <input type="checkbox" checked={allowBorrow === true} disabled={allowBorrow === null || borrowSaving} onChange={(event) => { void saveBorrowSettings(event.target.checked); }} style={styles.settingCheck} />
+          </label>
+          <div style={styles.borrowSettingRow}>
+            <label style={styles.borrowSettingItem}>
+              <span style={styles.settingDetail}>{t("借用申请等待（分钟）")}</span>
+              <input type="number" min={1} max={60} value={borrowRequestMinutes} onChange={(event) => setBorrowRequestMinutes(event.target.value)} onBlur={() => { void saveBorrowSettings(allowBorrow === true); }} disabled={allowBorrow === null || borrowSaving} style={{ ...styles.input, width: 88 }} aria-label={t("借用申请等待分钟数")} />
+            </label>
+            <label style={styles.borrowSettingItem}>
+              <span style={styles.settingDetail}>{t("排队超时（分钟）")}</span>
+              <input type="number" min={1} max={60} value={queueMinutes} onChange={(event) => setQueueMinutes(event.target.value)} onBlur={() => { void saveBorrowSettings(allowBorrow === true); }} disabled={allowBorrow === null || borrowSaving} style={{ ...styles.input, width: 88 }} aria-label={t("排队超时分钟数")} />
+            </label>
+            <label style={styles.borrowSettingItem}>
+              <span style={styles.settingDetail}>{t("租约最长持有（分钟）")}</span>
+              <input type="number" min={1} max={60} value={leaseMinutes} onChange={(event) => setLeaseMinutes(event.target.value)} onBlur={() => { void saveBorrowSettings(allowBorrow === true); }} disabled={allowBorrow === null || borrowSaving} style={{ ...styles.input, width: 88 }} aria-label={t("租约最长持有分钟数")} />
+            </label>
+            <button type="button" style={styles.secondary} disabled={borrowSaving} onClick={() => { void saveBorrowSettings(allowBorrow === true); }}>{borrowSaving ? t("保存中…") : t("保存")}</button>
+          </div>
+          <div style={styles.settingDetail}>{t("数值在保存时自动收敛到插件允许的范围（各 1–60 分钟）。借用与排队不设数量上限；面板始终显示前 3 个等待者。")}</div>
+        </section>
       </div>}
       {setupTab === "groups" && <div style={styles.sectionStack}>
         <section style={styles.groupPanel}>
@@ -1231,6 +1291,8 @@ const styles = {
   settingRows: { display: "grid", gap: 0 },
   settingRow: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, minHeight: 30, padding: "7px 0", borderTop: "1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.2))", fontSize: 13, overflowWrap: "anywhere" },
   settingCheck: { accentColor: "var(--dsw-alias-button-primary-fill, #2d6cdf)", width: 15, height: 15, margin: 0, flexShrink: 0, cursor: "pointer" },
+  borrowSettingRow: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, padding: "6px 0" },
+  borrowSettingItem: { display: "flex", alignItems: "center", gap: 8, fontSize: 12 },
   settingDetail: { display: "block", marginTop: 2, fontSize: 12, lineHeight: 1.45, color: "var(--dsw-alias-label-secondary, inherit)" },
   credentialName: { fontWeight: 600, lineHeight: 1.45 },
   segmented: { position: "relative", display: "flex", gap: 3, padding: 3, borderRadius: 8, background: "rgba(127,127,127,.14)", border: "1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.22))", marginBottom: 14 },

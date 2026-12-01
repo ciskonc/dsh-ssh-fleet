@@ -444,6 +444,12 @@ export function createAgentScope() {
       return lease === undefined ? undefined : { ...lease };
     },
 
+    /** Every live lease as read copies — the idle-recovery sweep and any
+     * future panel ledger iterate this. */
+    allLeases() {
+      return [...leases.entries()].map(([connectionId, lease]) => ({ connectionId, ...lease }));
+    },
+
     /** Gentle revocation: collect the lease at the next natural return point. */
     markLeaseRevoking(connectionId) {
       const lease = leases.get(connectionId);

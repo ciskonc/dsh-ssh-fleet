@@ -346,7 +346,12 @@ export const profileSaveRequestSchema = profileMetadataSchema.extend({
   // Execution policy override for this resource (null = follow the global
   // setting). Only the tier travels here; the custom tier's released-category
   // set stays a single global list in ssh_fleet_settings.
-  execPolicy: execPolicyModeSchema.nullable().optional()
+  execPolicy: execPolicyModeSchema.nullable().optional(),
+  // Operator-ticked "single-session host" (step two G): the host only keeps
+  // one login session alive at a time, so failed re-connects and a second
+  // login under the same profile tell the agent about the borrow flow
+  // instead of inviting another attempt.
+  singleSessionHost: z.boolean().nullable().optional()
 });
 
 export const profileCredentialRefsSchema = z.object({
@@ -374,7 +379,8 @@ export const profileInfoSchema = profileMetadataSchema.extend({
   proxyJump: z.array(savedJumpSchema),
   defaultProjectPath: projectDirectorySchema.nullable(),
   loginCommand: loginCommandSchema.nullable(),
-  execPolicy: execPolicyModeSchema.nullable()
+  execPolicy: execPolicyModeSchema.nullable(),
+  singleSessionHost: z.boolean()
 });
 
 const credentialInfoSchema = z.object({ credentialId: credentialIdSchema, name: z.string(), authKind: profileAuthKindSchema, credentialConfigured: z.boolean(), passphraseConfigured: z.boolean(), secondaryConfigured: z.boolean() });

@@ -988,5 +988,8 @@ export const en = {
   "你建立的连接 ${connection} 刚被同一宿主上的某个 Agent 借用。授权与许可可在 SSH 面板查看或收回；本条提醒不会唤醒你的会话。": "One of your connections (${connection}) has just been borrowed by an agent on this host. Grants and permissions can be reviewed or revoked in the SSH panel; this notice does not wake your session.",
   "该连接在等待借用确认期间断开，本次调用已取消；请稍后重试或改用自己的连接。": "The connection dropped while the borrow confirmation was pending and this call was cancelled; retry later or use your own connection.",
   "服务器「${name}」在上次插件重启前由某个 Agent 建立连接；需要操作者在 SSH 面板确认归属后，Agent 才能再次使用该服务器。": "The server \"${name}\" had a connection opened by an agent before the last plugin restart; an operator must confirm its ownership in the SSH panel before agents may use it again.",
-  "请指定要确认归属的服务器（profileId 或 connectionId），或 all: true 全部确认。": "Name the server whose ownership to confirm (profileId or connectionId), or pass all: true to confirm every pending one."
+  "请指定要确认归属的服务器（profileId 或 connectionId），或 all: true 全部确认。": "Name the server whose ownership to confirm (profileId or connectionId), or pass all: true to confirm every pending one.",
+  // ── Single-session hosts and the usage log (step two G) ────────────────────
+  "该服务器已被操作者标记为「单会话主机」：同一资源同时只能保持一条登录会话。": "This server is ticked as a single-session host: one saved resource may keep only one login session at a time.",
+  "请不要再新建连接；让 Agent 在调用里带上现有连接的 connection_id 走借用流程（操作者在 SSH 面板批准后生效）。": "Do not open another connection; have the agent name the existing connection_id so the call goes through the borrow flow (effective once the operator approves it in the SSH panel)."
 };

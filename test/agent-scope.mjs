@@ -462,7 +462,7 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   assert.equal(listed.value.connections[0].owner, "agent-A");
   assert.equal(listed.value.connections[0].restrictedHost, false);
   assert.equal(typeof listed.value.connections[0].lastUsedAgoMs, "number");
-  assert.equal(listed.value.connections[0].ownerWorking, null, "step one has no working-state feed");
+  assert.equal(listed.value.connections[0].ownerWorking, false, "step two feeds live working state (idle by default)");
   const wire = JSON.parse(JSON.stringify(listed.value));
   assert.equal(wire.connections[0].owner, "agent-A", "the fields survive the wire");
 

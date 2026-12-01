@@ -27,6 +27,7 @@ import { EXEC_CWD_ERROR_PREFIX, buildAgentCwdCommand, buildCwdAwareCommand, exec
 import { buildTrashCommand, parseSimpleDeleteCommand, parseTrashOutput } from "./trash.js";
 import { scpCommand, scpDownload, scpDownloadToFile, scpUpload, scpUploadFromFile } from "./scp.js";
 import { redactForModel } from "./redact.js";
+import { createUsageLog, digestCommand } from "./usage-log.js";
 import { isTransientConnectError } from "./net-errors.js";
 import { isIdentMismatchError, withRepairedBanner } from "./ssh-banner.js";
 import { createAuthTracker, makeAuthHandler, classifyConnectFailure, formatConnectFailure, wasAuthCut } from "./ssh-auth.js";
@@ -208,6 +209,9 @@ const profileRecordSchema = z.object({
   // setting. Only the tier lives here — the custom tier's released-category
   // set is one operator-maintained global list.
   execPolicy: z.string().nullable().optional(),
+  // Operator-ticked single-session host (step two G). Optional so records
+  // saved before the flag existed keep loading without a migration.
+  singleSessionHost: z.boolean().nullable().optional(),
   proxyJump: z.array(z.union([z.object({ profileId: z.string().uuid() }), z.object({
     host: z.string(), port: z.number().int(), username: z.string(),
     authKind: z.enum(["credential", "password", "key"]).optional(), credentialId: z.string().uuid().optional(), hostKeyMode: z.string().optional()
@@ -307,6 +311,26 @@ export const ownershipDomainSpec = defineDomain({
   version: 1,
   tables: {
     ownership: domainTable(ownershipRecordSchema)
+  }
+});
+
+// Step-two G: the usage log's durable half. Events are the same shape the
+// in-memory ring keeps (see src/usage-log.js); `digest` is the redacted,
+// 80-character command summary — never raw commands, never secrets.
+const usageRecordSchema = z.object({
+  kind: z.string(),
+  agentKey: z.string().nullable(),
+  connectionId: z.string().nullable(),
+  digest: z.string().nullable(),
+  source: z.string().nullable(),
+  at: z.string()
+});
+
+export const usageDomainSpec = defineDomain({
+  name: "ssh_fleet_usage",
+  version: 1,
+  tables: {
+    events: domainTable(usageRecordSchema)
   }
 });
 
@@ -633,6 +657,10 @@ export default class SshOpsService extends TypertRemoteService {
    * profile in the panel, an agent may not re-bind it. profileId → {ownerKey, at}.
    */
   staleOwnership = new Map();
+  /** Usage-log durable half (step two G); null until [Service.init]. */
+  usageTable = null;
+  /** Usage-log in-memory ring (step two G): bounded, redacted, panel-safe. */
+  usageLog = createUsageLog();
 
   constructor(ctx, config = {}) {
     super(ctx, "sshOps");
@@ -846,6 +874,23 @@ export default class SshOpsService extends TypertRemoteService {
       }
     } catch (error) {
       this.log?.(`borrow ownership persistence unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // Step-two G: the usage log's durable half. Read back the newest events
+    // into the ring so the panel sees history across restarts; a failed read
+    // only means the panel starts from an empty ring.
+    try {
+      const usageDomain = await this.ctx.storageDomain.open(usageDomainSpec);
+      this.usageTable = usageDomain.table("events");
+      this.ctx.effect(() => () => usageDomain.close(), "ssh-fleet: usage-log domain close");
+      const history = [...(await this.usageTable.entries()).map(([rowId, record]) => ({ rowId, record }))];
+      history.sort((left, right) => String(left.record?.at ?? "").localeCompare(String(right.record?.at ?? "")));
+      for (const { record } of history.slice(-500)) {
+        if (typeof record?.kind === "string") {
+          this.usageLog.record({ kind: record.kind, agentKey: record.agentKey ?? null, connectionId: record.connectionId ?? null, source: record.source ?? null, command: record.digest === null ? undefined : record.digest });
+        }
+      }
+    } catch (error) {
+      this.log?.(`usage log persistence unavailable: ${error instanceof Error ? error.message : String(error)}`);
     }
     this.ftpHub = createFtpHub();
     this.ctx.effect(() => () => this.ftpHub?.disposeAll(), "ssh-fleet: ftp hub dispose");
@@ -1511,6 +1556,10 @@ export default class SshOpsService extends TypertRemoteService {
       dead: true,
       closing: false,
       connecting: true,
+      // Single-session-host flag copied from the saved resource after the
+      // handshake (step two G): it feeds the panel rows and the failure
+      // guidance when a second login under the same profile fails.
+      restrictedHost: false,
       reconnectTimer: null,
       reconnectAttempts: 0,
       reconnectWaiters: []
@@ -1523,7 +1572,7 @@ export default class SshOpsService extends TypertRemoteService {
       try { record.client?.end(); } catch {}
       for (const hop of record.hops) { try { hop.end(); } catch {} }
       this.connections.delete(id);
-      return { ok: false, error: fail("connect-failed", `${error?.message ?? String(error)}${this.connectFailureGuidance(agentKey)}`) };
+      return { ok: false, error: fail("connect-failed", `${error?.message ?? String(error)}${this.singleSessionConnectNote(profileId)}${this.connectFailureGuidance(agentKey)}`) };
     } finally {
       record.connecting = false;
     }
@@ -1531,10 +1580,15 @@ export default class SshOpsService extends TypertRemoteService {
       this.connections.delete(id);
       // An agent's failed attempt must not loop on retries (decision 50).
       if (isAgentKey(agentKey) && connected.error?.message !== undefined) {
-        return { ...connected, error: fail(connected.error.code ?? "connect-failed", `${connected.error.message}${this.connectFailureGuidance(agentKey)}`) };
+        return { ...connected, error: fail(connected.error.code ?? "connect-failed", `${connected.error.message}${this.singleSessionConnectNote(profileId)}${this.connectFailureGuidance(agentKey)}`) };
       }
       return connected;
     }
+    // Carry the saved single-session flag onto the live record (step two G):
+    // quick connects without a saved resource stay unflagged.
+    try {
+      record.restrictedHost = profileId !== undefined && this.profileTable?.get?.(profileId)?.singleSessionHost === true;
+    } catch { /* a storage hiccup must not fail the connect */ }
     this.attachTransportHandlers(record);
     const value = {
       connectionId: id,
@@ -2206,6 +2260,7 @@ export default class SshOpsService extends TypertRemoteService {
       defaultProjectPath: record.defaultProjectPath ?? null,
       loginCommand: record.loginCommand ?? null,
       execPolicy: ["standard", "custom", "allowAll"].includes(record.execPolicy) ? record.execPolicy : null,
+      singleSessionHost: record.singleSessionHost === true,
       groupId: group === undefined ? null : record.groupId,
       groupName: group?.name ?? null,
       credentialConfigured: primary.configured,
@@ -2377,6 +2432,9 @@ export default class SshOpsService extends TypertRemoteService {
       const execPolicy = Object.hasOwn(request, "execPolicy")
         ? request.execPolicy
         : (previous?.execPolicy ?? null);
+      const singleSessionHost = Object.hasOwn(request, "singleSessionHost")
+        ? request.singleSessionHost === true
+        : (previous?.singleSessionHost === true);
       const seenJumpProfiles = new Set();
       for (const hop of proxyJump) {
         if (hop.profileId) {
@@ -2403,6 +2461,7 @@ export default class SshOpsService extends TypertRemoteService {
         defaultProjectPath,
         loginCommand,
         execPolicy: ["standard", "custom", "allowAll"].includes(execPolicy) ? execPolicy : null,
+        singleSessionHost,
         proxyJump,
         groupId,
         createdAt: previous?.createdAt ?? now,
@@ -4456,9 +4515,10 @@ export default class SshOpsService extends TypertRemoteService {
     return this.shortConnectionLabel(agentKey).replace("#", "agent-");
   }
 
-  /** Whether an agent's owner is currently working. Step one has no status feed yet. */
-  agentWorkingState(_agentKey) {
-    return null;
+  /** Whether an agent's owner is currently working. Step two wires the
+   * working counter (exec-queue enter/leave) into this feed. */
+  agentWorkingState(agentKey) {
+    return this.agentScope().isWorking(agentKey) === true;
   }
 
   /**
@@ -4523,6 +4583,30 @@ export default class SshOpsService extends TypertRemoteService {
       t("该主机可能只允许一个登录会话（或暂时不可达）。"),
       existing,
       t("改用时带上 connection_id；指名他人建立的连接会触发借用流程（操作者在 SSH 面板批准后生效）。")
+    ].join("\n");
+  }
+
+  /**
+   * Step-two G: the failure note for a SECOND login under a resource the
+   * operator ticked as a single-session host. Fired only when the saved
+   * profile carries the flag AND a live connection under that same profile
+   * already exists — that pairing is exactly the collision the flag warns
+   * about, and the guidance points at the borrow flow rather than another
+   * attempt. Nothing is emitted for unflagged profiles or quiet hosts, so
+   * the panel's plain error stays untouched.
+   * @param {string|undefined} profileId - the saved resource being connected.
+   */
+  singleSessionConnectNote(profileId) {
+    if (profileId === undefined || profileId === null) return "";
+    let profile;
+    try { profile = this.profileTable?.get?.(profileId); } catch { return ""; }
+    if (profile?.singleSessionHost !== true) return "";
+    const live = [...this.connections.values()].some((connection) => connection.profileId === profileId && connection.dead !== true && connection.closing !== true);
+    if (!live) return "";
+    return [
+      "",
+      t("该服务器已被操作者标记为「单会话主机」：同一资源同时只能保持一条登录会话。"),
+      t("请不要再新建连接；让 Agent 在调用里带上现有连接的 connection_id 走借用流程（操作者在 SSH 面板批准后生效）。")
     ].join("\n");
   }
 
@@ -6382,11 +6466,41 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /** The digest a borrow-request card shows: redacted, whitespace-collapsed,
-   * capped at the first 80 characters (decision: 申请条=命令前 80 字符摘要). */
+   * capped at the first 80 characters (decision: 申请条=命令前 80 字符摘要).
+   * The implementation lives in src/usage-log.js so the usage log shares the
+   * exact same redaction. */
   borrowCommandDigest(command) {
-    const { text } = redactForModel(String(command ?? ""));
-    const oneLine = text.replace(/\s+/g, " ").trim();
-    return oneLine.length > 80 ? `${oneLine.slice(0, 80)}` : oneLine;
+    return digestCommand(command);
+  }
+
+  /**
+   * Step-two G: append one event to the usage log — the memory ring always,
+   * the storage table best-effort. Callers fire-and-forget (`void this
+   * .logUsage(...)`): the log is a decoration on top of an already-completed
+   * flow, and a storage hiccup must never surface to the caller.
+   */
+  async logUsage(kind, { agentKey = null, connectionId = null, command = undefined, source = null } = {}) {
+    // Guard: bare-prototype test worlds (Object.create(SshOpsService
+    // .prototype)) have no usageLog field; the log must stay decoration-only.
+    const entry = this.usageLog?.record({ kind, agentKey, connectionId, command, source });
+    if (entry === undefined) return;
+    try {
+      await this.usageTable.put(`${Date.now()}-${randomUUID().slice(0, 8)}`, {
+        kind: entry.kind,
+        agentKey: entry.agentKey,
+        connectionId: entry.connectionId,
+        digest: entry.digest,
+        source: entry.source,
+        at: entry.at
+      });
+    } catch { /* the ring still has it */ }
+  }
+
+  /** The panel's view of the usage log: the newest events, oldest first. */
+  usageLogList(request) {
+    const requested = request?.limit;
+    const limit = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 500) : 200;
+    return { ok: true, value: { events: this.usageLog.list(limit) } };
   }
 
   /** Every not-yet-revoked permission, for the panel's borrow ledger. */
@@ -6610,6 +6724,7 @@ export default class SshOpsService extends TypertRemoteService {
     // refused immediately instead of parking on a dead transport (the flag
     // clears when the transport is restored).
     this.borrowDeadConnections?.add(connectionId);
+    void this.logUsage("connection-lost", { connectionId });
     // Wake suspended borrow calls on THIS connection with "connection lost".
     for (const [waitKey, wait] of [...(this.borrowWaits ?? [])]) {
       if (!waitKey.endsWith(`\u0000${connectionId}`)) continue;
@@ -6621,6 +6736,7 @@ export default class SshOpsService extends TypertRemoteService {
       if (record.connectionId !== connectionId) continue;
       if (record.status !== "pending") continue;
       scope.revokePermission(record.agentKey, connectionId, Date.now());
+      void this.logUsage("borrow-request-withdrawn", { agentKey: record.agentKey, connectionId, source: "connection-lost" });
       this.settleBorrowWait(`${record.agentKey}\u0000${connectionId}`, { granted: false, reason: "connection-lost" });
     }
   }
@@ -6656,6 +6772,7 @@ export default class SshOpsService extends TypertRemoteService {
       const granted = scope.grantPermission(agentKey, connectionId, { source: "auto", direct: true, at: now, commandDigest: digest });
       if (granted !== null) {
         this.notifyOwnerOfBorrow(connectionId, agentKey);
+        void this.logUsage("borrow-granted", { agentKey, connectionId, command, source: "auto" });
         return { ok: true, borrowed: true };
       }
     } else if (effectiveMeta !== null && Array.isArray(effectiveMeta.ancestors)) {
@@ -6666,7 +6783,11 @@ export default class SshOpsService extends TypertRemoteService {
         const rootId = effectiveMeta.ancestors[effectiveMeta.ancestors.length - 1] ?? ownerKey;
         if (this.isConversationRootIdle(rootId)) {
           const granted = scope.grantPermission(agentKey, connectionId, { source: "auto", direct: true, at: now, commandDigest: digest });
-          if (granted !== null) return { ok: true, borrowed: true };
+          if (granted !== null) {
+            this.notifyOwnerOfBorrow(connectionId, agentKey);
+            void this.logUsage("borrow-granted", { agentKey, connectionId, command, source: "auto" });
+            return { ok: true, borrowed: true };
+          }
         }
       }
     }
@@ -6687,6 +6808,7 @@ export default class SshOpsService extends TypertRemoteService {
       // waiting on it anymore (design: 申请人消失时自动撤销). A lost
       // connection withdraws it too — the card could never be answered now.
       scope.revokePermission(agentKey, connectionId, Date.now());
+      void this.logUsage("borrow-request-withdrawn", { agentKey, connectionId, source: outcome.reason });
       const message = outcome.reason === "timeout"
         ? t("借用申请超时未获同意，本次调用已取消。可请操作者在 SSH 面板处理申请后重试，或改用自己的连接。")
         : outcome.reason === "connection-lost"
@@ -6752,6 +6874,7 @@ export default class SshOpsService extends TypertRemoteService {
       return { ok: false, error: fail("borrow-grant-failed", t("借用授予失败，请重试。")) };
     }
     this.notifyOwnerOfBorrow(connectionId, agentKey);
+    void this.logUsage("borrow-granted", { agentKey, connectionId, source: "operator" });
     this.settleBorrowWait(`${agentKey}\u0000${connectionId}`, { granted: true, reason: "operator" });
     return { ok: true, value: {} };
   }
@@ -6767,6 +6890,7 @@ export default class SshOpsService extends TypertRemoteService {
       return { ok: false, error: fail("no-borrow-request", t("没有对应的待批借用申请（可能已超时或被撤回）。")) };
     }
     scope.revokePermission(agentKey, connectionId, Date.now());
+    void this.logUsage("borrow-denied", { agentKey, connectionId, source: "rejected" });
     this.settleBorrowWait(`${agentKey}\u0000${connectionId}`, { granted: false, reason: "rejected" });
     return { ok: true, value: {} };
   }
@@ -6782,6 +6906,7 @@ export default class SshOpsService extends TypertRemoteService {
       return { ok: false, error: fail("no-borrow-permission", t("该借用许可不存在或已撤销。")) };
     }
     scope.beginPermissionRevocation(agentKey, connectionId, Date.now());
+    void this.logUsage("borrow-revoking", { agentKey, connectionId, source: "panel" });
     return { ok: true, value: {} };
   }
 
@@ -6843,9 +6968,12 @@ export default class SshOpsService extends TypertRemoteService {
     const scope = this.agentScope();
     const now = Date.now();
     for (const record of this.borrowPermissionSummaries()) {
-      if (record.status === "active") scope.beginPermissionRevocation(record.agentKey, record.connectionId, now);
-      else if (record.status === "pending") {
+      if (record.status === "active") {
+        scope.beginPermissionRevocation(record.agentKey, record.connectionId, now);
+        void this.logUsage("borrow-revoking", { agentKey: record.agentKey, connectionId: record.connectionId, source: "switch-off" });
+      } else if (record.status === "pending") {
         scope.revokePermission(record.agentKey, record.connectionId, now);
+        void this.logUsage("borrow-request-withdrawn", { agentKey: record.agentKey, connectionId: record.connectionId, source: "switch-off" });
         this.settleBorrowWait(`${record.agentKey}\u0000${record.connectionId}`, { granted: false, reason: "rejected" });
       }
     }
@@ -6871,6 +6999,11 @@ export default class SshOpsService extends TypertRemoteService {
    * request card can show a digest of what the caller is about to do.
    */
   async resolveCallTarget(connectionId, agentKey, request = {}) {
+    // Step-two G: the idle-lease sweep deliberately does NOT run here or in
+    // the lease gate loop — both run BEFORE the caller's working marker is
+    // set, so the sweep would yank a lease its own holder (or a scope-level
+    // holder with no in-flight write) still needs. The sweep instead runs
+    // once a writer has SAFELY acquired the lease (see acquireWriteLease).
     const resolved = this.resolveConnection(connectionId, agentKey);
     if (!resolved.ok) {
       const command = request?.command ?? request?.remotePath ?? request?.path ?? request?.localPath ?? request?.resource ?? "";
@@ -7020,31 +7153,55 @@ export default class SshOpsService extends TypertRemoteService {
     }
     if (isAgentKey(agentKey)) {
       const scope = this.agentScope();
-      const ownerKey = scope.ownerOf(selected.connectionId);
-      const holder = scope.leaseHolder(selected.connectionId);
-      // Two paths park here (step two D): writing a BORROWED connection
-      // always takes the lease first; the OWNER arriving while a borrower
-      // holds the lease parks too — with owner priority (gentle preemption,
-      // S5) instead of barging in mid-write.
-      const borrowedConnection = ownerKey !== null && ownerKey !== agentKey;
-      const leaseHeldByOther = holder !== null && holder !== agentKey;
-      if (borrowedConnection || leaseHeldByOther) {
-        const gate = await this.acquireWriteLease(selected.connectionId, agentKey, ownerKey, { signal: request?.signal ?? null });
-        if (!gate.ok) return gate;
+      // Step two G: a parked or in-flight writer is NOT idle — mark it
+      // working for the whole lease lifecycle (gate + write + give-back), or
+      // the idle sweep would yank the lease out from under it (S5 gentle
+      // preemption would degenerate into a silent steal).
+      scope.setWorking(agentKey, true);
+      try {
+        const ownerKey = scope.ownerOf(selected.connectionId);
+        const holder = scope.leaseHolder(selected.connectionId);
+        // Two paths park here (step two D): writing a BORROWED connection
+        // always takes the lease first; the OWNER arriving while a borrower
+        // holds the lease parks too — with owner priority (gentle preemption,
+        // S5) instead of barging in mid-write.
+        const borrowedConnection = ownerKey !== null && ownerKey !== agentKey;
+        const leaseHeldByOther = holder !== null && holder !== agentKey;
+        if (borrowedConnection || leaseHeldByOther) {
+          const gate = await this.acquireWriteLease(selected.connectionId, agentKey, ownerKey, { signal: request?.signal ?? null });
+          if (!gate.ok) return gate;
+        }
+        // NOTE: `return promise` inside try/finally runs the finally BEFORE
+        // the promise settles (classic JS trap) — the give-back must happen
+        // AFTER the write completes, so await explicitly.
+        let result;
+        try {
+          result = await this.writeToConnection(selected.connectionId, request.input);
+        } finally {
+          // Clear working BEFORE the give-back: the moment the lease is
+          // free, parked waiters may take it, and this writer must no longer
+          // look busy.
+          scope.setWorking(agentKey, false);
+          this.maybeReturnWriteLease(selected.connectionId, agentKey);
+        }
+        // Step two E: a bare `cd` typed through the shared terminal updates the
+        // WRITING agent's recorded directory (plugin-side parse of the input
+        // line — no shell probing involved).
+        if (result.ok) this.noteWriteDirectory(selected.connectionId, agentKey, request.input);
+        return result;
+      } catch (error) {
+        scope.setWorking(agentKey, false);
+        this.maybeReturnWriteLease(selected.connectionId, agentKey);
+        throw error;
       }
     }
-    // NOTE: `return promise` inside try/finally runs the finally BEFORE the
-    // promise settles (classic JS trap) — the give-back must happen AFTER the
-    // write completes, so await explicitly.
+    // Panel / non-agent writers: no lease lifecycle to manage.
     let result;
     try {
       result = await this.writeToConnection(selected.connectionId, request.input);
     } finally {
       this.maybeReturnWriteLease(selected.connectionId, agentKey);
     }
-    // Step two E: a bare `cd` typed through the shared terminal updates the
-    // WRITING agent's recorded directory (plugin-side parse of the input
-    // line — no shell probing involved).
     if (result.ok) this.noteWriteDirectory(selected.connectionId, agentKey, request.input);
     return result;
   }
@@ -7095,6 +7252,10 @@ export default class SshOpsService extends TypertRemoteService {
       if (signal?.aborted) {
         return { ok: false, error: fail("lease-wait-cancelled", t("本次写入已取消，不再等待写租约。")) };
       }
+      // NO idle sweep here: the loop runs while a holder may legitimately be
+      // mid-write without a working marker (scope-level leases), and the
+      // sweep would silently steal the lease instead of the owner's gentle
+      // preemption marking it (S5). Idle recovery runs AFTER a safe acquire.
       const lease = scope.leaseOf(connectionId);
       // Already mine: nothing to wait for.
       if (lease !== undefined && lease.holder === agentKey && !scope.leaseExceeded(connectionId)) {
@@ -7107,7 +7268,14 @@ export default class SshOpsService extends TypertRemoteService {
           this.kickLeaseWaiters(connectionId);
         }
         const acquired = scope.acquireLease(connectionId, agentKey, { maxHoldMs: this.leaseTimeoutMs ?? 600_000 });
-        if (acquired !== null) return { ok: true };
+        if (acquired !== null) {
+          void this.logUsage("lease-acquired", { agentKey, connectionId });
+          // Step-two G: lazy idle recovery at a SAFE point — we hold the
+          // lease ourselves now, so sweeping cannot steal it from under a
+          // parked writer; other idle holders let go here.
+          this.maybeReleaseIdleLeases(agentKey);
+          return { ok: true };
+        }
       } else if (agentKey === ownerKey) {
         // Owner priority: mark the gentle collection ONCE per wait (each
         // mark counts one lost run for the holder), unless the holder is
@@ -7167,9 +7335,28 @@ export default class SshOpsService extends TypertRemoteService {
     const scope = this.agentScope();
     const released = scope.releaseLease(connectionId, agentKey);
     if (!released) return false;
+    void this.logUsage("lease-released", { agentKey, connectionId });
     scope.clearLeaseGuard(connectionId);
     this.kickLeaseWaiters(connectionId);
     return true;
+  }
+
+  /**
+   * Step-two G (minimal recovery): release write leases whose holder has
+   * gone idle — an agent whose turn ended without a tool call keeps nobody
+   * waiting on purpose. Runs once a writer has SAFELY acquired a lease (its
+   * own fresh lease is protected by `exceptAgent`); the maximum-hold clock
+   * remains the backstop for a holder that never calls again. Revoking
+   * leases release too: idle IS the gentle-collection return point.
+   */
+  maybeReleaseIdleLeases(exceptAgent = null) {
+    const scope = this.agentScope();
+    for (const lease of scope.allLeases()) {
+      if (lease.holder === null || !isAgentKey(lease.holder)) continue;
+      if (lease.holder === exceptAgent) continue;
+      if (scope.isWorking(lease.holder)) continue;
+      this.returnWriteLease(lease.connectionId, lease.holder);
+    }
   }
 
   kickLeaseWaiters(connectionId) {

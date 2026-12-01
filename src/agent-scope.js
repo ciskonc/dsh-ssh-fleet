@@ -33,9 +33,18 @@ export function createAgentScope() {
   const readCursors = new Map();
   /** `${agentKey}\u0000${connectionId}` -> directory */
   const directories = new Map();
+  /** `${agentKey}\u0000${connectionId}` -> permission record (step two) */
+  const permissions = new Map();
+  /** connectionId -> lease record (step two); one live lease per connection */
+  const leases = new Map();
+  /** connectionId -> [queued entry, …] FIFO (step two; sync-wait metadata only) */
+  const queues = new Map();
+  /** agentKey -> { working: boolean, at: number } (step two) */
+  const workingStates = new Map();
 
   const readKey = (agentKey, sessionId) => `${String(agentKey)}\u0000${String(sessionId)}`;
   const directoryKey = (agentKey, connectionId) => `${String(agentKey)}\u0000${String(connectionId)}`;
+  const permissionKey = (agentKey, connectionId) => `${String(agentKey)}\u0000${String(connectionId)}`;
 
   const scope = {
     /** Every live entry, for tests and diagnostics. */
@@ -152,9 +161,292 @@ export function createAgentScope() {
       return true;
     },
 
+    // ── permissions (step two: borrow approvals) ─────────────────────────────
+    //
+    // One permission per (agent, connection): `pending` waits for the panel,
+    // `active` allows tool calls, `revoking` means a revocation was requested
+    // while work may still be in flight (gentle revocation: in-flight work
+    // finishes, queued work is cancelled, no NEW borrows), and `revoked` is
+    // final. `source` records how it was granted: `operator` (panel consent,
+    // requires a non-empty authorization fingerprint) or `auto` (borrowing
+    // switch on / same-conversation direct grant, no fingerprint).
+
+    /** The stored record without expiry resolution; callers needing the lazy
+     * expiry go through `permissionOf`. */
+    rawPermissionOf(agentKey, connectionId) {
+      return permissions.get(permissionKey(agentKey, connectionId));
+    },
+
+    /** The record as of `now`: an active permission past `expiresAt` has
+     * lapsed into `revoked` (lazy expiry; the module keeps no timers). */
+    permissionOf(agentKey, connectionId, now = Date.now()) {
+      const record = permissions.get(permissionKey(agentKey, connectionId));
+      if (record === undefined) return undefined;
+      if (record.status === "active" && record.expiresAt !== null && record.expiresAt <= now) {
+        record.status = "revoked";
+        record.revokedAt = now;
+        record.expired = true;
+      }
+      return record;
+    },
+
+    /** Whether the permission currently lets tool calls through. */
+    usablePermissionOf(agentKey, connectionId, now = Date.now()) {
+      return scope.permissionOf(agentKey, connectionId, now)?.status === "active";
+    },
+
+    /** File a borrow request. Rate limits: one pending per agent, three per
+     * connection. Returns the created record or null when a limit applies. */
+    requestPermission(agentKey, connectionId, { at = Date.now(), commandDigest = null } = {}) {
+      if (!isAgentKey(agentKey) || connectionId === undefined || connectionId === null) return null;
+      let pendingForAgent = 0;
+      for (const record of permissions.values()) {
+        if (record.agentKey === agentKey && record.status === "pending") pendingForAgent += 1;
+      }
+      if (pendingForAgent >= 1) return null;
+      let pendingForConnection = 0;
+      for (const record of permissions.values()) {
+        if (record.connectionId === connectionId && record.status === "pending") pendingForConnection += 1;
+      }
+      if (pendingForConnection >= 3) return null;
+      const record = {
+        agentKey, connectionId,
+        status: "pending",
+        source: null,
+        fingerprint: null,
+        commandDigest,
+        requestedAt: at,
+        grantedAt: null,
+        revokingAt: null,
+        revokedAt: null,
+        expiresAt: null,
+        expired: false
+      };
+      permissions.set(permissionKey(agentKey, connectionId), record);
+      return record;
+    },
+
+    /**
+     * Activate a pending permission, or file-and-activate directly with
+     * `direct: true` (unreviewed auto grants still leave a trace). `operator`
+     * grants MUST carry a non-empty `fingerprint` — the panel consent and the
+     * authorized scope stay bound together.
+     */
+    grantPermission(agentKey, connectionId, { source, fingerprint = null, at = Date.now(), expiresAt = null, direct = false } = {}) {
+      if (!isAgentKey(agentKey) || connectionId === undefined || connectionId === null) return null;
+      if (source !== "operator" && source !== "auto") return null;
+      if (source === "operator" && (typeof fingerprint !== "string" || fingerprint === "")) return null;
+      if (source === "auto" && fingerprint !== null) return null;
+      const key = permissionKey(agentKey, connectionId);
+      let record = permissions.get(key);
+      if (record === undefined && direct) {
+        record = scope.requestPermission(agentKey, connectionId, { at });
+        if (record === null) return null;
+      }
+      if (record === undefined || record.status !== "pending") return null;
+      record.status = "active";
+      record.source = source;
+      record.fingerprint = fingerprint;
+      record.grantedAt = at;
+      record.expiresAt = expiresAt;
+      return record;
+    },
+
+    /** Gentle revocation starts: no new borrows, queued work cancels, the
+     * lease is collected at its normal return point. */
+    beginPermissionRevocation(agentKey, connectionId, at = Date.now()) {
+      const record = scope.permissionOf(agentKey, connectionId, at);
+      if (record === undefined || record.status !== "active") return false;
+      record.status = "revoking";
+      record.revokingAt = at;
+      return true;
+    },
+
+    /** The gentle revocation completed (in-flight work has finished and the
+     * lease came back). */
+    completePermissionRevocation(agentKey, connectionId, at = Date.now()) {
+      const record = permissions.get(permissionKey(agentKey, connectionId));
+      if (record === undefined || record.status !== "revoking") return false;
+      record.status = "revoked";
+      record.revokedAt = at;
+      return true;
+    },
+
+    /** Reject a pending request or hard-revoke: only `pending` goes straight
+     * to `revoked`; anything else must pass through `revoking`. */
+    revokePermission(agentKey, connectionId, at = Date.now()) {
+      const record = permissions.get(permissionKey(agentKey, connectionId));
+      if (record === undefined) return false;
+      if (record.status !== "pending") return false;
+      record.status = "revoked";
+      record.revokedAt = at;
+      return true;
+    },
+
+    permissionsOfAgent(agentKey) {
+      const found = [];
+      for (const record of permissions.values()) {
+        if (record.agentKey === agentKey) found.push(record);
+      }
+      return found;
+    },
+
+    permissionsOfConnection(connectionId) {
+      const found = [];
+      for (const record of permissions.values()) {
+        if (record.connectionId === connectionId) found.push(record);
+      }
+      return found;
+    },
+
+    // ── write lease (step two) ───────────────────────────────────────────────
+
+    /** Exclusive metadata only: the sync-wait queue blocks callers elsewhere;
+     * this record just says who holds the connection's write lease. */
+    acquireLease(connectionId, agentKey, { at = Date.now(), maxHoldMs = null } = {}) {
+      if (connectionId === undefined || connectionId === null || !isAgentKey(agentKey)) return null;
+      const current = leases.get(connectionId);
+      if (current !== undefined && current.holder !== null) return null;
+      const lease = {
+        connectionId,
+        holder: agentKey,
+        acquiredAt: at,
+        maxHoldUntil: maxHoldMs === null ? null : at + maxHoldMs,
+        revoking: false,
+        preemptedRuns: 0
+      };
+      leases.set(connectionId, lease);
+      return lease;
+    },
+
+    /** Only the holder (or an explicit takeover with `agentKey === null`
+     * after ownership surgery) may let go. */
+    releaseLease(connectionId, agentKey) {
+      const lease = leases.get(connectionId);
+      if (lease === undefined || lease.holder === null) return false;
+      if (agentKey !== null && lease.holder !== agentKey) return false;
+      leases.delete(connectionId);
+      return true;
+    },
+
+    leaseHolder(connectionId) {
+      return leases.get(connectionId)?.holder ?? null;
+    },
+
+    leaseOf(connectionId) {
+      const lease = leases.get(connectionId);
+      return lease === undefined ? undefined : { ...lease };
+    },
+
+    /** Gentle revocation: collect the lease at the next natural return point. */
+    markLeaseRevoking(connectionId) {
+      const lease = leases.get(connectionId);
+      if (lease === undefined || lease.holder === null) return false;
+      lease.revoking = true;
+      return true;
+    },
+
+    isLeaseRevoking(connectionId) {
+      return leases.get(connectionId)?.revoking === true;
+    },
+
+    /** Whether the holder has held past the configured maximum. */
+    leaseExceeded(connectionId, now = Date.now()) {
+      const lease = leases.get(connectionId);
+      return lease !== undefined && lease.maxHoldUntil !== null && lease.maxHoldUntil <= now;
+    },
+
+    /** Minimum-guarantee bookkeeping: count full runs the holder lost to the
+     * owner's preemption. */
+    recordHolderPreempted(connectionId) {
+      const lease = leases.get(connectionId);
+      if (lease === undefined) return false;
+      lease.preemptedRuns += 1;
+      return true;
+    },
+
+    holderPreemptedRuns(connectionId) {
+      return leases.get(connectionId)?.preemptedRuns ?? 0;
+    },
+
+    // ── wait queue (step two: sync-wait metadata, never holds a call) ────────
+
+    /** FIFO append. `deadline` is the queue-wait timeout (separate from any
+     * command timeout); `commandDigest` is the redacted first-80-chars digest
+     * the panel shows. */
+    enqueueQueue(connectionId, agentKey, { at = Date.now(), deadline = null, commandDigest = null } = {}) {
+      if (connectionId === undefined || connectionId === null || !isAgentKey(agentKey)) return null;
+      const queue = queues.get(connectionId) ?? [];
+      const entry = { agentKey, enqueuedAt: at, deadline, commandDigest };
+      queue.push(entry);
+      queues.set(connectionId, queue);
+      return { position: queue.length, entry };
+    },
+
+    /** Take the head (the call it described proceeds elsewhere). */
+    dequeueQueue(connectionId) {
+      const queue = queues.get(connectionId);
+      if (queue === undefined || queue.length === 0) return undefined;
+      const [head] = queue.splice(0, 1);
+      if (queue.length === 0) queues.delete(connectionId);
+      return head;
+    },
+
+    queueOf(connectionId) {
+      return (queues.get(connectionId) ?? []).map((entry) => ({ ...entry }));
+    },
+
+    queuePosition(connectionId, agentKey) {
+      const queue = queues.get(connectionId) ?? [];
+      const index = queue.findIndex((entry) => entry.agentKey === agentKey);
+      return index === -1 ? null : index + 1;
+    },
+
+    /** Cancel one agent's queued entry (S9: the stop button or a caller
+     * abort). Returns the removed entry or null. */
+    cancelQueued(connectionId, agentKey) {
+      const queue = queues.get(connectionId);
+      if (queue === undefined) return null;
+      const index = queue.findIndex((entry) => entry.agentKey === agentKey);
+      if (index === -1) return null;
+      const [removed] = queue.splice(index, 1);
+      if (queue.length === 0) queues.delete(connectionId);
+      return removed;
+    },
+
+    /** Drop the whole queue (connection closed): entries learn "connection
+     * lost" from their callers, this only clears metadata. */
+    clearQueue(connectionId) {
+      const queue = queues.get(connectionId);
+      if (queue === undefined) return 0;
+      queues.delete(connectionId);
+      return queue.length;
+    },
+
+    // ── working state (step two: status tracking) ────────────────────────────
+
+    setWorking(agentKey, working, at = Date.now()) {
+      if (!isAgentKey(agentKey)) return false;
+      workingStates.set(agentKey, { working: working === true, at });
+      return true;
+    },
+
+    isWorking(agentKey) {
+      return workingStates.get(agentKey)?.working === true;
+    },
+
+    workingAgents() {
+      const found = [];
+      for (const [agentKey, state] of workingStates) {
+        if (state.working) found.push(agentKey);
+      }
+      return found;
+    },
+
     // ── cleanup ──────────────────────────────────────────────────────────────
 
-    /** A connection went away: drop its record and every default pointing at it. */
+    /** A connection went away: drop its record and every default pointing at
+     * it, plus every permission, the lease, and the wait queue tied to it. */
     forgetConnection(connectionId) {
       const removed = connections.delete(connectionId);
       let clearedDefaults = 0;
@@ -171,10 +463,23 @@ export function createAgentScope() {
           clearedDirectories += 1;
         }
       }
-      return { removed, clearedDefaults, clearedDirectories };
+      let clearedPermissions = 0;
+      for (const [key, record] of [...permissions]) {
+        if (record.connectionId === connectionId) {
+          permissions.delete(key);
+          clearedPermissions += 1;
+        }
+      }
+      const droppedLease = leases.delete(connectionId);
+      const clearedQueue = scope.clearQueue(connectionId);
+      return { removed, clearedDefaults, clearedDirectories, clearedPermissions, droppedLease, clearedQueue };
     },
 
-    /** An agent ended: drop its default, cursors and directories. Connections stay. */
+    /**
+     * An agent ended: drop its default, cursors, directories, permissions and
+     * working state; its queued entries are cancelled; a held lease is
+     * released (an ended agent cannot keep borrowing). Connections stay.
+     */
     forgetAgent(agentKey) {
       if (!isAgentKey(agentKey)) return false;
       defaults.delete(agentKey);
@@ -184,6 +489,24 @@ export function createAgentScope() {
       for (const key of [...directories.keys()]) {
         if (key.startsWith(`${agentKey}\u0000`)) directories.delete(key);
       }
+      for (const [key, record] of [...permissions]) {
+        if (record.agentKey === agentKey) permissions.delete(key);
+      }
+      let cancelledQueue = 0;
+      for (const [connectionId, queue] of [...queues]) {
+        const remaining = queue.filter((entry) => entry.agentKey !== agentKey);
+        cancelledQueue += queue.length - remaining.length;
+        if (remaining.length === 0) queues.delete(connectionId);
+        else queues.set(connectionId, remaining);
+      }
+      let releasedLease = false;
+      for (const [connectionId, lease] of [...leases]) {
+        if (lease.holder === agentKey) {
+          leases.delete(connectionId);
+          releasedLease = true;
+        }
+      }
+      workingStates.delete(agentKey);
       return true;
     },
 
@@ -193,6 +516,10 @@ export function createAgentScope() {
       defaults.clear();
       readCursors.clear();
       directories.clear();
+      permissions.clear();
+      leases.clear();
+      queues.clear();
+      workingStates.clear();
     }
   };
   return scope;

@@ -322,6 +322,9 @@ const settingsRecordSchema = z.object({
   // doc: 借用申请超时默认 5 分钟).
   allowBorrow: z.boolean().optional(),
   borrowRequestTimeoutMs: z.number().optional(),
+  // Step two C: how long one exec may sit in a connection's FIFO before it
+  // is dropped with queue-timeout (separate from the command's own timeout).
+  queueTimeoutMs: z.number().optional(),
   updatedAt: z.string().optional()
 });
 
@@ -368,7 +371,8 @@ export function loadSettingsRecord(record = {}) {
     disclosureEnabled: record.disclosureEnabled !== false,
     disclosureAutoRelease: record.disclosureAutoRelease !== false,
     allowBorrow: record.allowBorrow === true,
-    borrowRequestTimeoutMs: normalizeDuration(record.borrowRequestTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 300_000 })
+    borrowRequestTimeoutMs: normalizeDuration(record.borrowRequestTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 300_000 }),
+    queueTimeoutMs: normalizeDuration(record.queueTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 600_000 })
   };
 }
 
@@ -553,6 +557,21 @@ export default class SshOpsService extends TypertRemoteService {
    */
   borrowWaits = new Map();
   /**
+   * How long an exec may wait in a connection's FIFO slot before it is
+   * dropped with queue-timeout (step two C). Separate from any command
+   * timeout; the settings page carries it from step two H on.
+   */
+  queueTimeoutMs = 600_000;
+  /** connectionId -> [resolve, …]: sleepers waiting for a queue kick. */
+  execKicks = new Map();
+  /** connectionId -> seq of the slot currently RUNNING (the FIFO head leaves
+   * the queue when it starts, so the next waiter must not mistake itself for
+   * the head before the running one has finished). */
+  execRunning = new Map();
+  /** agentKey -> count of live queue slots (queued or running); drives the
+   * shared working flag so concurrent calls do not clear each other's state. */
+  workingCounts = new Map();
+  /**
    * Interface language last resolved from DSH's own Settings → Language by
    * the browser half ("zh" | "en"), or null before the first write-back.
    * There is no manual language switch: the plugin always follows the host,
@@ -624,6 +643,13 @@ export default class SshOpsService extends TypertRemoteService {
         try { wait.resolve({ granted: false, reason: "unloaded" }); } catch {}
       }
       this.borrowWaits.clear();
+      // Queued execs wake with a clean refusal too: no plugin, no turn.
+      for (const sleepers of this.execKicks.values()) {
+        for (const resolve of sleepers) {
+          try { resolve(false); } catch {}
+        }
+      }
+      this.execKicks.clear();
       this.activeConnectionId = null;
       this.pinnedConnections?.clear();
       this.agentScopeStore?.clear();
@@ -714,6 +740,7 @@ export default class SshOpsService extends TypertRemoteService {
       // bounds a borrower's suspension on the panel card.
       this.allowBorrow = loaded.allowBorrow;
       this.borrowRequestTimeoutMs = loaded.borrowRequestTimeoutMs;
+      this.queueTimeoutMs = loaded.queueTimeoutMs;
       // Materialize the default: the flag is an operator-editable field of
       // ssh_fleet_settings.json, so a record that predates it must gain the
       // explicit "true" on first load after the upgrade — otherwise the
@@ -2496,6 +2523,7 @@ export default class SshOpsService extends TypertRemoteService {
         // Borrowing switches (step two); the panel mirrors them.
         allowBorrow: this.allowBorrow === true,
         borrowRequestTimeoutMs: this.borrowRequestTimeoutMs,
+        queueTimeoutMs: this.queueTimeoutMs,
         // Live borrow permissions the panel can revoke individually, and
         // pending requests it can answer. Both read from the scope module.
         borrowPermissions: this.borrowPermissionSummaries(),
@@ -2528,6 +2556,10 @@ export default class SshOpsService extends TypertRemoteService {
       request.borrowRequestTimeoutMs ?? this.borrowRequestTimeoutMs,
       { min: 60_000, max: 3_600_000, fallback: 300_000 }
     );
+    const queueTimeoutMs = normalizeDuration(
+      request.queueTimeoutMs ?? this.queueTimeoutMs,
+      { min: 60_000, max: 3_600_000, fallback: 600_000 }
+    );
     // Optional like the policy fields: absent keeps whatever is stored. The
     // panel normally never sends this — profileSave is what moves it — but the
     // explicit path stays honest (null clears back to the root fallback).
@@ -2548,6 +2580,7 @@ export default class SshOpsService extends TypertRemoteService {
         disclosureAutoRelease: request.disclosureAutoRelease === undefined ? (previous.disclosureAutoRelease ?? true) : request.disclosureAutoRelease === true,
         allowBorrow,
         borrowRequestTimeoutMs,
+        queueTimeoutMs,
         updatedAt: new Date().toISOString()
       }));
     } catch (error) {
@@ -2564,6 +2597,7 @@ export default class SshOpsService extends TypertRemoteService {
     this.disclosureAutoRelease = loaded.disclosureAutoRelease;
     this.allowBorrow = loaded.allowBorrow;
     this.borrowRequestTimeoutMs = loaded.borrowRequestTimeoutMs;
+    this.queueTimeoutMs = loaded.queueTimeoutMs;
     // Decision 55: flipping the switch off gently revokes every live borrow
     // permission, exactly like revoking them one by one. In-flight calls
     // finish; new borrows are refused from now on (see acquireBorrow).
@@ -3495,7 +3529,9 @@ export default class SshOpsService extends TypertRemoteService {
     if (this.activeConnectionId === request.connectionId) {
       this.activeConnectionId = null;
     }
-    // Drop the ownership record and every agent default that pointed here.
+    // Drop the ownership record and every agent default that pointed here,
+    // and wake every queued exec with "connection lost" (step two C/F).
+    this.cancelExecQueue(request.connectionId);
     this.agentScope().forgetConnection(request.connectionId);
     try { conn.client.end(); } catch {}
     for (const hop of conn.hops ?? []) { try { hop.end(); } catch {} }
@@ -6284,6 +6320,127 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /**
+   * Step two C: the FIFO gate around execOnConnection. One live slot per
+   * queued-or-running call; the call sleeps until it reaches the head, runs,
+   * and the RESULT COMES BACK FROM THIS CALL (sync-wait, decision 1). The
+   * abort signal drops the slot immediately (S9); an already-running command
+   * is never interrupted (decision 6⑤). Queue timeout is its own clock.
+   */
+  async acquireExecSlot(connectionId, agentKey, { command = "", signal = null } = {}) {
+    if (!isAgentKey(agentKey)) return { ok: true, seq: null };
+    const scope = this.agentScope();
+    const digest = this.borrowCommandDigest(command);
+    const deadline = Date.now() + (this.queueTimeoutMs ?? 600_000);
+    this.execKicks = this.execKicks ?? new Map();
+    this.workingCounts = this.workingCounts ?? new Map();
+    this.execRunning = this.execRunning ?? new Map();
+    const queued = scope.enqueueQueue(connectionId, agentKey, { deadline, commandDigest: digest });
+    if (queued === null) return { ok: false, error: fail("exec-queue-refused", t("命令无法进入该连接的执行队列，请稍后重试。")) };
+    const { seq } = queued.entry;
+    this.setWorkingCount(agentKey, +1);
+    while (true) {
+      if (signal?.aborted) {
+        scope.cancelQueued(connectionId, seq);
+        this.setWorkingCount(agentKey, -1);
+        return { ok: false, error: fail("exec-queue-cancelled", t("本次执行已取消，排队位置已释放。")) };
+      }
+      // The running slot is held OUTSIDE the queue (see execRunning): an
+      // empty queue plus no runner means this caller may start at once.
+      const runningSeq = this.execRunning.get(connectionId);
+      if (runningSeq === undefined) {
+        const queue = scope.queueOf(connectionId);
+        const head = queue[0];
+        if (head !== undefined && head.seq === seq) {
+          scope.dequeueQueue(connectionId);
+          this.execRunning.set(connectionId, seq);
+          return { ok: true, seq };
+        }
+      }
+      const position = scope.queuePosition(connectionId, seq);
+      if (position === null) {
+        // Cancelled out from under us (connection closed / panel stop).
+        this.setWorkingCount(agentKey, -1);
+        return { ok: false, error: fail("exec-queue-cancelled", t("本次执行已取消，排队位置已释放。")) };
+      }
+      const waitMs = Math.max(deadline - Date.now(), 0);
+      let kicked = false;
+      if (waitMs > 0) {
+        const sleep = new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(false), waitMs);
+          const list = this.execKicks.get(connectionId) ?? [];
+          list.push(() => { clearTimeout(timer); resolve(true); });
+          this.execKicks.set(connectionId, list);
+        });
+        const abort = new Promise((resolve) => {
+          if (signal === null || signal === undefined) return;
+          signal.addEventListener("abort", () => resolve(false), { once: true });
+        });
+        kicked = await Promise.race([sleep, abort]);
+        if (signal?.aborted) continue;
+      }
+      if (!kicked) {
+        scope.cancelQueued(connectionId, seq);
+        this.setWorkingCount(agentKey, -1);
+        return {
+          ok: false,
+          error: fail("exec-queue-timeout", t(`排队等待超过 ${Math.round(this.queueTimeoutMs / 1000)} 秒，本次执行已取消（排队超时与命令超时分开计）。可稍后重试或改用自己的连接。`))
+        };
+      }
+    }
+    // Head of the line: the queued entry becomes the running record; the
+    // exec proceeds while later callers keep waiting behind it.
+    scope.dequeueQueue(connectionId);
+    return { ok: true, seq };
+  }
+
+  /** Leave the FIFO (after the exec finished or failed): free the RUNNING
+   * slot for the next waiter. Running commands are NOT interrupted here —
+   * the slot only opens once the command has fully settled (decision 6⑤). */
+  releaseExecSlot(connectionId, agentKey, seq) {
+    if (seq === null || seq === undefined) return;
+    this.execRunning = this.execRunning ?? new Map();
+    if (this.execRunning.get(connectionId) === seq) this.execRunning.delete(connectionId);
+    this.setWorkingCount(agentKey, -1);
+    const sleepers = this.execKicks?.get(connectionId);
+    if (sleepers !== undefined && sleepers.length > 0) {
+      const kick = sleepers.shift();
+      try { kick(); } catch {}
+      if (sleepers.length === 0) this.execKicks.delete(connectionId);
+    }
+  }
+
+  /** Track the agent's live exec slots so the shared working flag only
+   * clears when the LAST one ends (concurrent calls must not fight). */
+  setWorkingCount(agentKey, delta) {
+    if (!isAgentKey(agentKey)) return;
+    const next = (this.workingCounts?.get(agentKey) ?? 0) + delta;
+    if (next <= 0) {
+      this.workingCounts?.delete(agentKey);
+      this.agentScope().setWorking(agentKey, false);
+    } else {
+      this.workingCounts.set(agentKey, next);
+      this.agentScope().setWorking(agentKey, true);
+    }
+  }
+
+  /** Drop a connection's whole queue (closing / disconnecting): every waiter
+   * wakes up with "connection lost" and no slot is ever handed to it. */
+  cancelExecQueue(connectionId) {
+    const scope = this.agentScope();
+    const dropped = scope.clearQueue(connectionId);
+    this.execRunning?.delete(connectionId);
+    const sleepers = this.execKicks?.get(connectionId);
+    if (sleepers !== undefined) {
+      const kicks = sleepers.splice(0, sleepers.length);
+      this.execKicks.delete(connectionId);
+      for (const kick of kicks) {
+        try { kick(); } catch {}
+      }
+    }
+    return dropped;
+  }
+
+  /**
    * Run the borrow flow for one foreign connection. Callers arrive here with
    * resolveConnection's `borrow-required` verdict; the connection is live and
    * somebody else owns it. Returns `{ ok: true }` when a permission now
@@ -6504,44 +6661,59 @@ export default class SshOpsService extends TypertRemoteService {
     return resolved;
   }
 
-  /** Execute a command on the caller's (explicit, pinned or default) SSH connection. */
+  /** Execute a command on the caller's (explicit, pinned or default) SSH
+   * connection. An agent caller first takes a slot in the connection's FIFO
+   * (step two C: sync-wait queueing): the call blocks until its turn, then
+   * runs, and the result comes back from THIS call — nothing is deferred.
+   * Queue timeout and command timeout are separate clocks and separate
+   * refusals. The panel and system callers (no agentKey) never queue. */
   async executeCommand(request) {
     const selected = await this.resolveCallConnection(request, request?.agentKey ?? null);
     if (!selected.ok) return selected;
-    const result = await this.execOnConnection(selected.connectionId, request.command, request.timeoutMs, false, request.approvalToken);
-    if (result.blocked) {
+    const agentKey = request?.agentKey ?? null;
+    const slot = await this.acquireExecSlot(selected.connectionId, agentKey, {
+      command: request?.command ?? "",
+      signal: request?.signal ?? null
+    });
+    if (!slot.ok) return slot;
+    try {
+      const result = await this.execOnConnection(selected.connectionId, request.command, request.timeoutMs, false, request.approvalToken);
+      if (result.blocked) {
+        return {
+          ok: true,
+          value: {
+            connectionId: selected.connectionId,
+            host: selected.connection.host,
+            ...result.value,
+            redacted: false
+          }
+        };
+      }
+      if (!result.ok) return result;
+      const { exitCode, stdout, stderr, cwd, commandId, startedAt, finishedAt, durationMs, truncated, timedOut } = result.value;
+      const safeStdout = redactForModel(stdout);
+      const safeStderr = redactForModel(stderr);
       return {
         ok: true,
         value: {
           connectionId: selected.connectionId,
           host: selected.connection.host,
-          ...result.value,
-          redacted: false
+          exitCode,
+          stdout: safeStdout.text,
+          stderr: safeStderr.text,
+          cwd,
+          commandId,
+          startedAt,
+          finishedAt,
+          durationMs,
+          truncated,
+          timedOut,
+          redacted: safeStdout.redacted || safeStderr.redacted
         }
       };
+    } finally {
+      this.releaseExecSlot(selected.connectionId, agentKey, slot.seq);
     }
-    if (!result.ok) return result;
-    const { exitCode, stdout, stderr, cwd, commandId, startedAt, finishedAt, durationMs, truncated, timedOut } = result.value;
-    const safeStdout = redactForModel(stdout);
-    const safeStderr = redactForModel(stderr);
-    return {
-      ok: true,
-      value: {
-        connectionId: selected.connectionId,
-        host: selected.connection.host,
-        exitCode,
-        stdout: safeStdout.text,
-        stderr: safeStderr.text,
-        cwd,
-        commandId,
-        startedAt,
-        finishedAt,
-        durationMs,
-        truncated,
-        timedOut,
-        redacted: safeStdout.redacted || safeStderr.redacted
-      }
-    };
   }
 
   /** Read terminal output; the read position is the CALLING agent's own.

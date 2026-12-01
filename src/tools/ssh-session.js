@@ -443,7 +443,9 @@ export function registerSshSessionTools(ctx, service) {
         // the inner gate consumes it so an operator-approved command runs.
         approvalToken: exec?.callId,
         agentKey: agentKeyOf(exec),
-        callId: exec?.callId
+        callId: exec?.callId,
+        // Queue cancellation (S9): a caller abort drops the FIFO slot.
+        signal: exec?.signal ?? null
       });
       if (!result.ok) throw new Error(`ssh_exec failed: ${result.error.message}`);
       return result.value;

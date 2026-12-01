@@ -75,6 +75,7 @@ export function createAgentScope() {
   const leases = new Map();
   /** connectionId -> [queued entry, …] FIFO (step two; sync-wait metadata only) */
   const queues = new Map();
+  let queueSeqCounter = 0;
   /** agentKey -> { working: boolean, at: number } (step two) */
   const workingStates = new Map();
 
@@ -439,11 +440,13 @@ export function createAgentScope() {
 
     /** FIFO append. `deadline` is the queue-wait timeout (separate from any
      * command timeout); `commandDigest` is the redacted first-80-chars digest
-     * the panel shows. */
+     * the panel shows. Entries are seq-keyed: one agent may have several
+     * calls waiting on the same connection, so the agent key alone cannot
+     * address an entry. */
     enqueueQueue(connectionId, agentKey, { at = Date.now(), deadline = null, commandDigest = null } = {}) {
       if (connectionId === undefined || connectionId === null || !isAgentKey(agentKey)) return null;
       const queue = queues.get(connectionId) ?? [];
-      const entry = { agentKey, enqueuedAt: at, deadline, commandDigest };
+      const entry = { seq: ++queueSeqCounter, agentKey, enqueuedAt: at, deadline, commandDigest };
       queue.push(entry);
       queues.set(connectionId, queue);
       return { position: queue.length, entry };
@@ -462,18 +465,19 @@ export function createAgentScope() {
       return (queues.get(connectionId) ?? []).map((entry) => ({ ...entry }));
     },
 
-    queuePosition(connectionId, agentKey) {
+    /** 1-based position by seq; null once the entry is gone. */
+    queuePosition(connectionId, seq) {
       const queue = queues.get(connectionId) ?? [];
-      const index = queue.findIndex((entry) => entry.agentKey === agentKey);
+      const index = queue.findIndex((entry) => entry.seq === seq);
       return index === -1 ? null : index + 1;
     },
 
-    /** Cancel one agent's queued entry (S9: the stop button or a caller
+    /** Cancel one queued entry by seq (S9: the stop button or a caller
      * abort). Returns the removed entry or null. */
-    cancelQueued(connectionId, agentKey) {
+    cancelQueued(connectionId, seq) {
       const queue = queues.get(connectionId);
       if (queue === undefined) return null;
-      const index = queue.findIndex((entry) => entry.agentKey === agentKey);
+      const index = queue.findIndex((entry) => entry.seq === seq);
       if (index === -1) return null;
       const [removed] = queue.splice(index, 1);
       if (queue.length === 0) queues.delete(connectionId);

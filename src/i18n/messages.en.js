@@ -976,5 +976,8 @@ export const en = {
   "收回": "Revoke",
   "收回中…": "Revoking…",
   "收回中：在途操作结束后该借用自动失效": "Revoking: the borrow lapses automatically once in-flight work finishes",
-  "收回借用（温和收回：在途操作执行完，新操作立即被拒）": "Revoke the borrow (gentle: in-flight work finishes; new operations are refused immediately)"
+  "收回借用（温和收回：在途操作执行完，新操作立即被拒）": "Revoke the borrow (gentle: in-flight work finishes; new operations are refused immediately)",
+  "命令无法进入该连接的执行队列，请稍后重试。": "The command could not enter this connection's execution queue; please try again later.",
+  "本次执行已取消，排队位置已释放。": "This execution was cancelled and its queue slot released.",
+  "排队等待超过 ${seconds} 秒，本次执行已取消（排队超时与命令超时分开计）。可稍后重试或改用自己的连接。": "The queue wait exceeded ${seconds} seconds and this execution was cancelled (the queue timeout is counted separately from the command timeout). Retry later or use your own connection."
 };

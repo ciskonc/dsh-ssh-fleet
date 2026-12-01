@@ -13,6 +13,8 @@
 - 面板：连接行新增「被某 Agent 借用中」「排队 N」徽标与「设为默认连接」按钮（指向他人连接走借用流程，不改变归属）；设置页新增「允许借用」开关与三个超时（借用申请等待默认 5 分钟、排队超时默认 10 分钟、租约最长持有默认 10 分钟）；服务器资源新增「单会话主机」勾选——同一资源只允许一条登录会话，Agent 重复新建时明确提示走借用流程；面板新增借用账本卡片（同意 / 拒绝 / 收回）。
 - 新增使用日志（内存环形 500 条 + 存储域 `ssh_fleet_usage`）：借用授予 / 拒绝 / 收回、租约获取 / 交还、断线撤销、默认连接设置等事件，命令仅以脱敏摘要（80 字符）落存；只读 RPC `usageLogList` 供面板读取。
 - 修复 `ftp_upload` / `ftp_download` / `ftp_delete` / `ftp_mkdir` / `ftp_disconnect` 返回值与工具输出契约不一致的问题（#2）；`ftp_upload` / `ftp_download` 返回值新增 `remotePath` / `localPath` / `bytes` 字段。
+- 修复第二步面板 RPC 未挂线（#4）：`borrowList` / `borrowApprove` / `borrowReject` / `borrowRevoke` / `agentsList` / `setDefaultConnectionForAgent` / `usageLogList` / `ownershipConfirm` / `ownershipPendingList` 九个方法补齐 wire 描述符、zod schema 与 Typert manifest 双向声明（`typert-sync` 测试强制一致）；服务注入宿主 `agents` 注册表（祖先链 / 空闲判定 / 提醒 / 面板 Agent 清单的数据源，宿主缺注册表时全部优雅降级）。
+- 真机 E2E（Manjaro 靶机 + fleet-e2e 实例）验证通过：跨 Agent 借用全链路（申请条挂起 → 面板同意 → 挂起调用唤醒拿到结果 → 许可持续生效免重复批准 → 面板收回 → 后续调用立即拒绝并返回「借用已被收回」文案）、同会话自有连接免借用手续、断线重启后连接转无主语义。
 
 ## 0.5.0 - 2026-11-30
 

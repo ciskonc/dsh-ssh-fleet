@@ -1,0 +1,302 @@
+/**
+ * Multi-agent connection ownership, step two — reminders, reconnect and
+ * restart semantics (docs/working/多Agent连接归属第二步实施提纲.md, 环节 F).
+ *
+ * What must hold:
+ * - the borrow-start reminder: one fixed template to the owner via
+ *   ctx.agents.get(owner).inject (never waking), covering the auto grants
+ *   AND the operator's 同意; a second acquire on a live permission does not
+ *   re-announce; a missing owner degrades to silence (decision 6②);
+ * - a connection lost while a borrow call waits: the caller wakes with
+ *   "connection lost", the pending card is withdrawn, active permissions
+ *   SURVIVE the outage (S10);
+ * - reconnection stamps the surviving permissions (panel shows the
+ *   re-anchor) and the ledger carries the stamp;
+ * - restart semantics (decision 5): an agent-owned profile connection is
+ *   persisted at connect time, an agent cannot re-bind it after a restart
+ *   until the operator confirms, the owner's own teardown retires the
+ *   record, and ownershipConfirm clears single/all pending confirmations.
+ */
+import assert from "node:assert/strict";
+import SshOpsService from "../src/index.js";
+import { ownershipDomainSpec } from "../src/index.js";
+import { createAgentScope } from "../src/agent-scope.js";
+
+const OWNER = "owner-session-0001";
+const SUB = "sub-owner-0001";
+const STRANGER = "stranger-session-0001";
+const CONN = "conn-aaaaaaaa";
+const PROFILE = "profile-manjaro";
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function connection(id, overrides = {}) {
+  return { id, profileId: null, host: "10.0.0.5", port: 22, username: "root", dead: false, closing: false, connecting: false, sessions: new Set(), ...overrides };
+}
+
+/** An injectable agent stub: records every delivery. */
+function makeInjectableAgent(status = "idle") {
+  const agent = {
+    status,
+    injected: [],
+    inject(input) { agent.injected.push(input); }
+  };
+  return agent;
+}
+
+/**
+ * A service stub with the reminder/health/restart surface: borrow fields,
+ * an ownership table spy, an optional stale-ownership set and a profile
+ * table with one record.
+ */
+function makeRemindersService({ registry = null, stale = [], timeoutMs = 60_000 } = {}) {
+  const service = Object.create(SshOpsService.prototype);
+  service.connections = new Map([[CONN, connection(CONN)]]);
+  service.sessions = new Map();
+  service.exitedSessions = new Map();
+  service.activeConnectionId = null;
+  service.agentAutoConnect = true;
+  service.allowBorrow = false;
+  service.borrowRequestTimeoutMs = timeoutMs;
+  service.borrowWaits = new Map();
+  service.borrowDeadConnections = new Set();
+  service.execKicks = new Map();
+  service.ownershipCalls = { put: [], deleted: [] };
+  service.ownershipTable = {
+    async put(profileId, record) { service.ownershipCalls.put.push([profileId, record]); },
+    async delete(profileId) { service.ownershipCalls.deleted.push(profileId); }
+  };
+  service.staleOwnership = new Map(stale);
+  service.profileTable = new Map([[PROFILE, { profileId: PROFILE, name: "manjaro-test", host: "192.168.5.101", port: 22, username: "gamer" }]]);
+  if (registry !== null) service.ctx = { agents: registry };
+  return service;
+}
+
+// ── the borrow-start reminder reaches the owner without waking it ─────────────
+{
+  const ownerAgent = makeInjectableAgent();
+  const service = makeRemindersService();
+  service.ctx = { agents: new Map([[OWNER, ownerAgent]]) };
+  const scope = service.agentScope();
+  scope.setOwner(CONN, OWNER);
+
+  service.allowBorrow = true;
+  const outcome = await service.acquireBorrow(CONN, STRANGER, { command: "uptime" });
+  assert.equal(outcome.ok, true, "the borrow is granted");
+  assert.equal(ownerAgent.injected.length, 1, "the owner gets exactly one reminder");
+  const delivered = ownerAgent.injected[0];
+  assert.equal(delivered.role, "user", "the reminder is a user-role message");
+  const text = delivered.content?.[0]?.text ?? "";
+  assert.ok(text.includes("aaaa"), "the reminder names the connection by its short tail label");
+  assert.ok(!text.includes(STRANGER), "the reminder never names the borrower's key");
+  assert.ok(!text.includes("uptime"), "the reminder carries no command text");
+
+  // A second acquire on the now-live permission must not re-announce.
+  await service.acquireBorrow(CONN, STRANGER, { command: "uptime" });
+  assert.equal(ownerAgent.injected.length, 1, "a live permission does not re-send the reminder");
+}
+
+// ── the operator's 同意 also announces the borrow ─────────────────────────────
+{
+  const ownerAgent = makeInjectableAgent();
+  const service = makeRemindersService({ registry: new Map([[OWNER, ownerAgent]]) });
+  const scope = service.agentScope();
+  scope.setOwner(CONN, OWNER);
+
+  scope.requestPermission(STRANGER, CONN, { commandDigest: "ls" });
+  const decided = await service.borrowApprove({ agentKey: STRANGER, connectionId: CONN });
+  assert.equal(decided.ok, true, "the panel approves the request");
+  assert.equal(ownerAgent.injected.length, 1, "the operator-approved borrow reminds the owner too");
+}
+
+// ── a missing owner degrades to silence ──────────────────────────────────────
+{
+  const service = makeRemindersService({ registry: new Map() }); // owner not live
+  const scope = service.agentScope();
+  scope.setOwner(CONN, OWNER);
+  service.allowBorrow = true;
+  const outcome = await service.acquireBorrow(CONN, STRANGER, { command: "uptime" });
+  assert.equal(outcome.ok, true, "the grant itself still succeeds");
+  assert.equal(service.ctx.agents.size, 0, "no agent was contacted");
+}
+
+// ── a connection lost while a borrow call waits ───────────────────────────────
+{
+  const service = makeRemindersService({ timeoutMs: 30_000 });
+  const scope = service.agentScope();
+  scope.setOwner(CONN, OWNER);
+
+  const pending = scope.requestPermission(STRANGER, CONN, { commandDigest: "ls" });
+  assert.equal(pending.status, "pending");
+  // Park a suspended caller the way waitBorrowDecision would (borrowWaits is
+  // the same registry handleConnectionLostForAgents settles).
+  let settled = null;
+  const realSettle = service.settleBorrowWait.bind(service);
+  const waitPromise = new Promise((resolve) => {
+    service.borrowWaits.set(`${STRANGER}\u0000${CONN}`, { resolve, timer: undefined, onAbort: undefined, signal: null });
+  });
+  void waitPromise.then((outcome) => { settled = outcome; });
+
+  service.handleConnectionLostForAgents(CONN);
+  await sleep(5);
+  assert.deepEqual(settled, { granted: false, reason: "connection-lost" }, "the suspended borrow call wakes with connection-lost");
+  const record = scope.rawPermissionOf(STRANGER, CONN);
+  assert.equal(record.status, "revoked", "the pending card is withdrawn with the connection");
+
+  // acquireBorrow reports the honest connection-lost refusal — immediately,
+  // without parking on the dead transport.
+  const denied = await service.acquireBorrow(CONN, STRANGER, { command: "ls" });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error.code, "borrow-denied");
+  assert.ok(denied.error.message.includes("断开"), "the refusal names the dropped connection");
+
+  // Once the transport is restored the flag clears and borrowing works again.
+  service.borrowDeadConnections.delete(CONN);
+  service.allowBorrow = true;
+  const afterRestore = await service.acquireBorrow(CONN, STRANGER, { command: "ls" });
+  assert.equal(afterRestore.ok, true, "after the transport is restored the borrow can be granted again");
+}
+
+// ── active permissions survive the outage; reconnect stamps them ──────────────
+{
+  const service = makeRemindersService();
+  const scope = service.agentScope();
+  scope.setOwner(CONN, OWNER);
+  scope.requestPermission(STRANGER, CONN, { commandDigest: "ls" });
+  scope.grantPermission(STRANGER, CONN, { source: "operator", fingerprint: "fp-1" });
+
+  service.handleConnectionLostForAgents(CONN);
+  const record = scope.rawPermissionOf(STRANGER, CONN);
+  assert.equal(record.status, "active", "an active permission survives the outage");
+  assert.equal(record.reconnectedAt, null, "nothing stamped the permission yet");
+
+  const marked = scope.markPermissionsReconnected(CONN, 1_700_000_000_000);
+  assert.equal(marked, 1, "the live permission is stamped on reconnect");
+  assert.equal(scope.rawPermissionOf(STRANGER, CONN).reconnectedAt, 1_700_000_000_000);
+
+  // The panel ledger carries the stamp.
+  const summaries = service.borrowPermissionSummaries();
+  assert.equal(summaries.length, 1);
+  assert.equal(summaries[0].reconnectedAt, 1_700_000_000_000, "the ledger shows the re-anchor");
+  // A pending permission is never stamped.
+  scope.requestPermission("other-agent-1", CONN, { commandDigest: "x" });
+  scope.markPermissionsReconnected(CONN, 1_700_000_100_000);
+  assert.equal(scope.rawPermissionOf("other-agent-1", CONN).reconnectedAt, null, "pending records are not stamped");
+}
+
+// ── restart semantics: agents cannot re-bind a stale profile ──────────────────
+{
+  const service = makeRemindersService({ stale: [[PROFILE, { ownerKey: OWNER, at: "2026-12-01T00:00:00.000Z" }]] });
+  service.profileConnect = async () => ({ ok: true, value: { connectionId: "conn-new-1", host: "192.168.5.101", port: 22, username: "gamer" } });
+
+  const refused = await service.agentConnectProfile({ resource: PROFILE, agentKey: STRANGER });
+  assert.equal(refused.ok, false, "an agent cannot re-bind a stale profile");
+  assert.equal(refused.error.code, "ownership-unconfirmed");
+  assert.equal(refused.staleOwnerKey, OWNER, "the refusal carries the stale owner for the panel");
+  assert.equal(service.ownershipCalls.put.length, 0, "no ownership record was written by the refusal path");
+
+  // The panel path (no agentKey) is not gated.
+  service.openSession = async () => ({ ok: true, value: {} });
+  service.connections.set("conn-new-1", connection("conn-new-1", { profileId: PROFILE }));
+  const panelConnect = await service.agentConnectProfile({ resource: PROFILE });
+  assert.equal(panelConnect.ok, true, "the operator connects without the confirm gate");
+  assert.equal(service.ownershipCalls.put.length, 0, "a panel connect writes no agent ownership record");
+}
+
+// ── restart semantics: a successful agent connect persists the ownership ──────
+{
+  const service = makeRemindersService();
+  service.profileConnect = async () => ({ ok: true, value: { connectionId: "conn-new-2", host: "192.168.5.101", port: 22, username: "gamer" } });
+  service.openSession = async () => ({ ok: true, value: {} });
+  service.connections.set("conn-new-2", connection("conn-new-2", { profileId: PROFILE }));
+
+  const outcome = await service.agentConnectProfile({ resource: PROFILE, agentKey: STRANGER });
+  assert.equal(outcome.ok, true);
+  assert.equal(service.ownershipCalls.put.length, 1, "the ownership record is persisted at connect time");
+  assert.deepEqual(service.ownershipCalls.put[0][0], PROFILE);
+  assert.equal(service.ownershipCalls.put[0][1].ownerKey, STRANGER);
+  assert.equal(service.agentScope().ownerOf("conn-new-2"), STRANGER, "the agent owns the new connection");
+  // And with the record present, the NEXT instance would gate this profile.
+  service.staleOwnership.set(PROFILE, service.ownershipCalls.put[0][1]);
+  const regated = await service.agentConnectProfile({ resource: PROFILE, agentKey: "another-agent-1" });
+  assert.equal(regated.ok, false, "the persisted record gates the next restart's re-bind");
+}
+
+// ── the owner's own teardown retires the record ───────────────────────────────
+{
+  const service = makeRemindersService({ stale: [[PROFILE, { ownerKey: STRANGER, at: "2026-12-01T00:00:00.000Z" }]] });
+  service.agentScope().setOwner(CONN, STRANGER);
+  service.connections.set(CONN, connection(CONN, { profileId: PROFILE }));
+  let disconnects = 0;
+  service.disconnect = async (disconnectRequest) => {
+    disconnects += 1;
+    // The real disconnect clears the scope's bookkeeping; mirror that so the
+    // retire-record branch sees the owner-less connection.
+    service.agentScope().forgetConnection(disconnectRequest.connectionId, Date.now());
+    return { ok: true, value: { disconnected: true } };
+  };
+
+  const outcome = await service.disconnectCurrentConnection({ connectionId: CONN, agentKey: STRANGER });
+  assert.equal(outcome.ok, true);
+  assert.equal(disconnects, 1);
+  assert.deepEqual(service.ownershipCalls.deleted, [PROFILE], "the persisted record is retired with the connection");
+  assert.equal(service.staleOwnership.has(PROFILE), false, "the confirm gate no longer lists the profile");
+}
+
+// ── ownershipConfirm: single, by live connection, all, and refusal ────────────
+{
+  const service = makeRemindersService({ stale: [
+    ["profile-a", { ownerKey: OWNER, at: "2026-12-01T00:00:00.000Z" }],
+    ["profile-b", { ownerKey: SUB, at: "2026-12-01T00:01:00.000Z" }]
+  ] });
+
+  const byProfile = await service.ownershipConfirm({ profileId: "profile-a" });
+  assert.equal(byProfile.ok, true);
+  assert.equal(byProfile.value.remaining, 1, "one confirmation cleared one record");
+  assert.deepEqual(service.ownershipCalls.deleted, ["profile-a"]);
+
+  // By a live connection that carries the profileId.
+  service.connections.set(CONN, connection(CONN, { profileId: "profile-b" }));
+  const byConnection = await service.ownershipConfirm({ connectionId: CONN });
+  assert.equal(byConnection.ok, true);
+  assert.equal(byConnection.value.remaining, 0);
+
+  // Unknown ids are an idempotent no-op.
+  const unknown = await service.ownershipConfirm({ profileId: "profile-none" });
+  assert.equal(unknown.ok, true);
+
+  // all: true clears everything at once.
+  service.staleOwnership.set("profile-c", { ownerKey: OWNER, at: "x" });
+  service.staleOwnership.set("profile-d", { ownerKey: SUB, at: "y" });
+  const all = await service.ownershipConfirm({ all: true });
+  assert.equal(all.ok, true);
+  assert.equal(all.value.remaining, 0);
+  assert.equal(service.staleOwnership.size, 0);
+
+  // No target at all is an honest refusal.
+  const none = await service.ownershipConfirm({});
+  assert.equal(none.ok, false);
+  assert.equal(none.error.code, "ownership-no-target");
+}
+
+// ── the operator's pending list describes each stale profile ──────────────────
+{
+  const service = makeRemindersService({ stale: [[PROFILE, { ownerKey: OWNER, at: "2026-12-01T00:00:00.000Z" }]] });
+  service.connections.set(CONN, connection(CONN, { profileId: PROFILE }));
+  const rows = service.ownershipPendingList();
+  assert.equal(rows.length, 1);
+  assert.deepEqual(
+    [rows[0].profileId, rows[0].profileName, rows[0].host, rows[0].staleOwnerLabel, rows[0].liveConnectionId],
+    [PROFILE, "manjaro-test", "192.168.5.101", rows[0].staleOwnerLabel, CONN],
+    "the row names the profile, its host and the live connection"
+  );
+  assert.ok(rows[0].staleOwnerLabel.includes(OWNER.slice(-8).replace("#", "agent-")), "the stale owner is shown with the short agent label");
+}
+
+// ── the ownership domain spec is registered for the boot read-back ────────────
+{
+  assert.equal(ownershipDomainSpec.name, "ssh_fleet_borrow_ownership");
+  assert.ok(ownershipDomainSpec.tables.ownership, "the ownership table exists");
+}
+
+console.log("reminders, reconnect and restart semantics: all scenarios passed");

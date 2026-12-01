@@ -15,6 +15,10 @@ import net from "node:net";
 import ssh2 from "ssh2";
 import { Service } from "@deepseek-ai/cordis";
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
+// Borrow-start reminders (step two F): the same message factory the DSH
+// scheduler uses for its own agent.inject deliveries — frozen user messages
+// with branded ids, dropped into the owner's inbox WITHOUT waking it.
+import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { defineDomain, domainTable } from "@deepseek-ai/dsh-storage-domain";
 import { TypertRemoteService } from "@deepseek-ai/dsh-typert-protocol";
 import { z } from "zod";
@@ -288,6 +292,24 @@ export const knownHostDomainSpec = defineDomain({
   }
 });
 
+// Restart semantics (step two F, decision 5): when the plugin reloads, its
+// in-memory ownership dies with it, but the operator must confirm who owns
+// what before an agent may re-bind a profile connection. Persisted at connect
+// time (profileId → owner), read back at boot into `staleOwnership`, and
+// cleared per profile by the panel's ownershipConfirm.
+const ownershipRecordSchema = z.object({
+  ownerKey: z.string(),
+  at: z.string()
+});
+
+export const ownershipDomainSpec = defineDomain({
+  name: "ssh_fleet_borrow_ownership",
+  version: 1,
+  tables: {
+    ownership: domainTable(ownershipRecordSchema)
+  }
+});
+
 // Operator-level plugin settings (one row, id "main"). New fields must be
 // optional so records written by older builds keep loading.
 const settingsRecordSchema = z.object({
@@ -558,6 +580,9 @@ export default class SshOpsService extends TypertRemoteService {
    * resolves the wait; the timeout and the caller's abort signal remove it.
    */
   borrowWaits = new Map();
+  /** Connections whose transport dropped while borrows were in flight;
+   * new borrow requests refuse immediately until the transport is restored. */
+  borrowDeadConnections = new Set();
   /**
    * How long an exec may wait in a connection's FIFO slot before it is
    * dropped with queue-timeout (step two C). Separate from any command
@@ -600,6 +625,14 @@ export default class SshOpsService extends TypertRemoteService {
   /** Remote-workspace bindings table and its adapter; null until [Service.init]. */
   remoteWorkspaceTable = null;
   remoteWorkspaces = null;
+  /** Borrow-ownership persistence (step two F); null until [Service.init]. */
+  ownershipTable = null;
+  /**
+   * Profile connections whose agent owner died with the previous plugin
+   * instance (restart semantics, decision 5). Until the operator confirms a
+   * profile in the panel, an agent may not re-bind it. profileId → {ownerKey, at}.
+   */
+  staleOwnership = new Map();
 
   constructor(ctx, config = {}) {
     super(ctx, "sshOps");
@@ -628,8 +661,15 @@ export default class SshOpsService extends TypertRemoteService {
         // Unload closes tunnel listeners too: a surviving listener's late
         // accept would call forwardOut on an ended client (#32).
         this.closeConnectionTunnels(conn);
-        try { conn.client?.end(); } catch {}
-        for (const hop of conn.hops ?? []) { try { hop.end(); } catch {} }
+        // Decision 5 (restart semantics): in-flight commands are left to
+        // finish on their own — NO conn.client.end() here. Closing the
+        // transport would hang up the remote session mid-command (the remote
+        // sshd SIGHUPs its children), which is exactly the interruption the
+        // operator declined. The orphaned client dies with the host process,
+        // or earlier when the remote side drops the idle session; the
+        // persisted ownership records + the panel's confirm gate keep an
+        // agent from immediately re-binding the same single-session host
+        // while that orphan session is still holding the seat.
       }
       this.connections.clear();
       this.sessions.clear();
@@ -645,6 +685,7 @@ export default class SshOpsService extends TypertRemoteService {
         try { wait.resolve({ granted: false, reason: "unloaded" }); } catch {}
       }
       this.borrowWaits.clear();
+      this.borrowDeadConnections.clear();
       // Queued execs wake with a clean refusal too: no plugin, no turn.
       for (const sleepers of this.execKicks.values()) {
         for (const resolve of sleepers) {
@@ -786,6 +827,25 @@ export default class SshOpsService extends TypertRemoteService {
       if (skillDispose !== null) this.ctx.effect(() => () => { try { skillDispose(); } catch {} }, "ssh-fleet: fleet-ops skill provider");
     } catch (error) {
       this.log?.(`progressive disclosure unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // Restart semantics (step two F): read back which profile connections had
+    // an agent owner when the plugin last ran. Until the operator confirms
+    // each one in the panel, an agent may not re-bind that profile. Storage
+    // trouble degrades to "no stale records": the gate simply stays open.
+    try {
+      const ownershipDomain = await this.ctx.storageDomain.open(ownershipDomainSpec);
+      this.ownershipTable = ownershipDomain.table("ownership");
+      this.ctx.effect(() => () => ownershipDomain.close(), "ssh-fleet: ownership domain close");
+      for (const [profileId, record] of await this.ownershipTable.entries()) {
+        if (typeof record?.ownerKey === "string" && record.ownerKey !== "") {
+          this.staleOwnership.set(profileId, { ownerKey: record.ownerKey, at: record.at });
+        }
+      }
+      if (this.staleOwnership.size > 0) {
+        this.log?.(`borrow ownership: ${this.staleOwnership.size} profile connection(s) await operator confirmation after restart`);
+      }
+    } catch (error) {
+      this.log?.(`borrow ownership persistence unavailable: ${error instanceof Error ? error.message : String(error)}`);
     }
     this.ftpHub = createFtpHub();
     this.ctx.effect(() => () => this.ftpHub?.disposeAll(), "ssh-fleet: ftp hub dispose");
@@ -1962,6 +2022,14 @@ export default class SshOpsService extends TypertRemoteService {
     }
     record.sessions.clear();
     this.closeConnectionTunnels(record);
+    // Step two F: with the transport gone, suspended borrow calls stop
+    // waiting (their pending cards are withdrawn — nobody approves a borrow
+    // of a dead connection) and a held write lease is torn down so parked
+    // owners/waiters wake instead of circling a dead socket. Active
+    // permissions survive; the reconnect path stamps them (S10).
+    this.handleConnectionLostForAgents(record.id);
+    try { this.agentScope().releaseLease(record.id, null); } catch {}
+    try { this.kickLeaseWaiters(record.id); } catch {}
     this.scheduleReconnect(record);
   }
 
@@ -1992,6 +2060,12 @@ export default class SshOpsService extends TypertRemoteService {
         }
         this.attachTransportHandlers(record);
         this.log(`SSH transport restored: connection=${record.id}`);
+        // Step two F (S10): the connection came back. Permissions were kept
+        // through the outage; stamping them lets the panel show the
+        // re-anchor instead of pretending the loss never happened.
+        try { this.agentScope().markPermissionsReconnected(record.id, Date.now()); } catch {}
+        // The transport is back: new borrow requests may park on it again.
+        this.borrowDeadConnections?.delete(record.id);
         for (const tunnel of record.tunnels.values()) {
           if (tunnel.kind === "remote" && tunnel.bridgeInfo?.bridge) {
             record.client.prependListener("tcp connection", tunnel.bridgeInfo.bridge);
@@ -2884,6 +2958,16 @@ export default class SshOpsService extends TypertRemoteService {
       return { ok: false, error: fail("profile-list-failed", error.message) };
     }
     if (!resolved.ok) return { ok: false, error: fail(resolved.code, resolved.message) };
+    // Restart semantics (decision 5): this profile had an agent owner when
+    // the plugin last ran. Until the operator confirms the ownership in the
+    // panel, an agent may not re-bind it — not by reusing (never happens for
+    // agents anyway) and not by opening a fresh connection under the same
+    // profile, which on a single-session host would collide with the orphan
+    // session the previous instance left behind.
+    if (isAgentKey(agentKey) && this.staleOwnership?.has(resolved.profileId)) {
+      const stale = this.staleOwnership?.get(resolved.profileId);
+      return { ok: false, error: fail("ownership-unconfirmed", t(`服务器「${resolved.name}」在上次插件重启前由某个 Agent 建立连接；需要操作者在 SSH 面板确认归属后，Agent 才能再次使用该服务器。`)), staleOwnerKey: stale?.ownerKey ?? null };
+    }
     // Always a fresh physical connection: never reuse another agent's (or
     // even one's own) live connection for the same profile.
     const connected = await this.profileConnect({ profileId: resolved.profileId, reuseExisting: false });
@@ -2899,7 +2983,16 @@ export default class SshOpsService extends TypertRemoteService {
     const connection = this.connections.get(connectionId);
     if (connection === undefined) return rollback(fail("no-connection", `connection "${connectionId}" disappeared before its terminal opened`));
     // The calling agent owns the new connection and it becomes its default.
-    if (isAgentKey(agentKey)) this.agentScope().setDefaultConnection(agentKey, connectionId);
+    if (isAgentKey(agentKey)) {
+      this.agentScope().setDefaultConnection(agentKey, connectionId);
+      // Persist the ownership (step two F): after a plugin restart this
+      // profile must go through the operator's confirm gate before an agent
+      // may re-bind it. Written at connect time — the unload path is a
+      // synchronous cleanup and cannot await storage.
+      try {
+        await this.ownershipTable?.put(resolved.profileId, { ownerKey: agentKey, at: new Date().toISOString() });
+      } catch { /* best effort: a failed record only skips the confirm gate */ }
+    }
     // Visibility is the safeguard: the agent's target machine must appear in
     // the right-side panel, not just exist as an invisible transport.
     if (connection.sessions.size === 0) {
@@ -3550,6 +3643,7 @@ export default class SshOpsService extends TypertRemoteService {
     // and wake every queued exec with "connection lost" (step two C/F).
     this.cancelExecQueue(request.connectionId);
     this.kickLeaseWaiters(request.connectionId);
+    this.handleConnectionLostForAgents(request.connectionId);
     this.agentScope().forgetConnection(request.connectionId);
     try { conn.client.end(); } catch {}
     for (const hop of conn.hops ?? []) { try { hop.end(); } catch {} }
@@ -6308,7 +6402,8 @@ export default class SshOpsService extends TypertRemoteService {
         commandDigest: record.commandDigest,
         grantedAt: record.grantedAt,
         revokingAt: record.revokingAt,
-        requestedAt: record.requestedAt
+        requestedAt: record.requestedAt,
+        reconnectedAt: record.reconnectedAt ?? null
       });
     }
     return summaries;
@@ -6476,6 +6571,61 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /**
+   * One fixed-template reminder to the connection's owner (design: 借用开始
+   * 提醒, decision 6②). The main-agent owner gets `agent.inject` on the
+   * session registry; a sub-agent owner is reached the same way — every live
+   * agent is in `ctx.agents` keyed by its session id. Both paths are
+   * fire-and-forget and NEVER wake the owner (`inject` = next-step, wakeup
+   * false); the panel badge stays the always-on signal. Failures are
+   * swallowed: a broken reminder must not break the borrow it announces.
+   */
+  notifyOwnerOfBorrow(connectionId, agentKey) {
+    try {
+      const scope = this.agentScope();
+      const ownerKey = scope.ownerOf(connectionId);
+      if (!isAgentKey(ownerKey) || ownerKey === agentKey) return;
+      const agent = this.ctx?.agents?.get?.(ownerKey);
+      if (agent === undefined || typeof agent?.inject !== "function") return;
+      const label = this.shortConnectionLabel(connectionId);
+      const text = t(`你建立的连接 ${label} 刚被同一宿主上的某个 Agent 借用。授权与许可可在 SSH 面板查看或收回；本条提醒不会唤醒你的会话。`);
+      agent.inject(createUserMessage({ content: [{ type: "text", text }], source: { kind: "plugin", plugin: "dsh-ssh-fleet" } }));
+    } catch { /* the reminder is decoration; the borrow itself already succeeded */ }
+  }
+
+  /**
+   * The connection's transport died (design: 断线语义, S10). Queued execs and
+   * parked lease waiters already get their clean wake-ups from disconnect /
+   * the transport-close path; this adds the borrow side: a suspended borrow
+   * call stops waiting (排队项「连接已断」), its pending request is withdrawn
+   * (nobody will answer a card for a dead connection), while active or
+   * revoking permissions SURVIVE — the design keeps them and stamps the
+   * reconnection instead. `kickLeaseWaiters` (lease 部分的租约作废) and
+   * `cancelExecQueue` (排队部分) are called by the disconnect/transport paths
+   * already; they stay there so manual disconnects behave identically.
+   */
+  handleConnectionLostForAgents(connectionId) {
+    if (connectionId === undefined || connectionId === null) return;
+    const scope = this.agentScope();
+    // Remember the outage: NEW borrow requests for this connection are
+    // refused immediately instead of parking on a dead transport (the flag
+    // clears when the transport is restored).
+    this.borrowDeadConnections?.add(connectionId);
+    // Wake suspended borrow calls on THIS connection with "connection lost".
+    for (const [waitKey, wait] of [...(this.borrowWaits ?? [])]) {
+      if (!waitKey.endsWith(`\u0000${connectionId}`)) continue;
+      this.settleBorrowWait(waitKey, { granted: false, reason: "connection-lost" });
+    }
+    // Withdraw this connection's pending requests: the panel cannot approve
+    // a borrow of a dead transport.
+    for (const record of scope.allPermissions()) {
+      if (record.connectionId !== connectionId) continue;
+      if (record.status !== "pending") continue;
+      scope.revokePermission(record.agentKey, connectionId, Date.now());
+      this.settleBorrowWait(`${record.agentKey}\u0000${connectionId}`, { granted: false, reason: "connection-lost" });
+    }
+  }
+
+  /**
    * Run the borrow flow for one foreign connection. Callers arrive here with
    * resolveConnection's `borrow-required` verdict; the connection is live and
    * somebody else owns it. Returns `{ ok: true }` when a permission now
@@ -6497,11 +6647,17 @@ export default class SshOpsService extends TypertRemoteService {
     if (existing?.status === "revoking") {
       return { ok: false, error: fail("borrow-revoked", t("你对该连接的借用已被收回，正在等待在途操作结束；请改用自己的连接。")) };
     }
+    if (this.borrowDeadConnections?.has(connectionId)) {
+      return { ok: false, error: fail("borrow-denied", t("该连接在等待借用确认期间断开，本次调用已取消；请稍后重试或改用自己的连接。")) };
+    }
     const digest = this.borrowCommandDigest(command);
     // Switch on: grant directly (source "auto"), still leaving a trace.
     if (this.allowBorrow === true) {
       const granted = scope.grantPermission(agentKey, connectionId, { source: "auto", direct: true, at: now, commandDigest: digest });
-      if (granted !== null) return { ok: true, borrowed: true };
+      if (granted !== null) {
+        this.notifyOwnerOfBorrow(connectionId, agentKey);
+        return { ok: true, borrowed: true };
+      }
     } else if (effectiveMeta !== null && Array.isArray(effectiveMeta.ancestors)) {
       // Switch off: same conversation (the caller descends from the owner's
       // conversation) AND the conversation root idle → grant directly.
@@ -6528,11 +6684,14 @@ export default class SshOpsService extends TypertRemoteService {
     const outcome = await this.waitBorrowDecision(waitKey, { timeoutMs: this.borrowRequestTimeoutMs, signal });
     if (!outcome.granted) {
       // A timeout or an aborted caller withdraws the request: nobody is
-      // waiting on it anymore (design: 申请人消失时自动撤销).
+      // waiting on it anymore (design: 申请人消失时自动撤销). A lost
+      // connection withdraws it too — the card could never be answered now.
       scope.revokePermission(agentKey, connectionId, Date.now());
       const message = outcome.reason === "timeout"
         ? t("借用申请超时未获同意，本次调用已取消。可请操作者在 SSH 面板处理申请后重试，或改用自己的连接。")
-        : t("本次借用调用已取消，借用申请一并撤回。");
+        : outcome.reason === "connection-lost"
+          ? t("该连接在等待借用确认期间断开，本次调用已取消；请稍后重试或改用自己的连接。")
+          : t("本次借用调用已取消，借用申请一并撤回。");
       return { ok: false, error: fail("borrow-denied", message) };
     }
     return { ok: true, borrowed: true };
@@ -6592,6 +6751,7 @@ export default class SshOpsService extends TypertRemoteService {
     if (granted === null) {
       return { ok: false, error: fail("borrow-grant-failed", t("借用授予失败，请重试。")) };
     }
+    this.notifyOwnerOfBorrow(connectionId, agentKey);
     this.settleBorrowWait(`${agentKey}\u0000${connectionId}`, { granted: true, reason: "operator" });
     return { ok: true, value: {} };
   }
@@ -6623,6 +6783,57 @@ export default class SshOpsService extends TypertRemoteService {
     }
     scope.beginPermissionRevocation(agentKey, connectionId, Date.now());
     return { ok: true, value: {} };
+  }
+
+  /**
+   * Operator confirms the ownership of a profile connection after a restart
+   * (step two F, decision 5). Identifies the profile by its persisted id, or
+   * by any live connection opened under it. Clearing the stale record lets
+   * agents re-bind that profile again; confirming everything is the "trust
+   * them all" path. Unknown ids are an idempotent no-op.
+   */
+  async ownershipConfirm(request) {
+    if (this.ownershipTable === null) {
+      return { ok: false, error: fail("storage-not-ready", "borrow-ownership storage is not ready") };
+    }
+    let profileId = request?.profileId ?? null;
+    if (profileId === null && typeof request?.connectionId === "string" && request.connectionId !== "") {
+      profileId = this.connections.get(request.connectionId)?.profileId ?? null;
+    }
+    if (profileId !== null && typeof profileId === "string") {
+      try { await this.ownershipTable.delete(profileId); } catch { /* in-memory still clears */ }
+      this.staleOwnership?.delete(profileId);
+    } else if (request?.all === true) {
+      for (const staleId of [...(this.staleOwnership?.keys() ?? [])]) {
+        try { await this.ownershipTable.delete(staleId); } catch { /* keep going */ }
+        this.staleOwnership?.delete(staleId);
+      }
+    } else {
+      return { ok: false, error: fail("ownership-no-target", t("请指定要确认归属的服务器（profileId 或 connectionId），或 all: true 全部确认。")) };
+    }
+    return { ok: true, value: { remaining: this.staleOwnership?.size ?? 0 } };
+  }
+
+  /** The operator's view of the confirm gate: which profile connections are
+   * still waiting for an ownership confirmation after the last restart. */
+  ownershipPendingList() {
+    const rows = [];
+    for (const [profileId, stale] of this.staleOwnership ?? []) {
+      const profile = this.profileTable?.get?.(profileId);
+      const live = [...this.connections.values()].find((connection) => connection.profileId === profileId);
+      rows.push({
+        profileId,
+        profileName: profile?.name ?? profileId,
+        host: profile?.host ?? live?.host ?? null,
+        port: profile?.port ?? live?.port ?? null,
+        username: profile?.username ?? live?.username ?? null,
+        staleOwnerKey: stale.ownerKey,
+        staleOwnerLabel: this.shortAgentLabel(stale.ownerKey),
+        staleAt: stale.at,
+        liveConnectionId: live?.id ?? null
+      });
+    }
+    return rows;
   }
 
   /** Gentle revocation of every live borrow permission (decision 55: flipping
@@ -6989,7 +7200,19 @@ export default class SshOpsService extends TypertRemoteService {
     }
     const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
-    return this.disconnect({ connectionId: selected.connectionId });
+    // The owner agent giving up its own connection also retires the persisted
+    // ownership record (step two F): the next plugin restart must not demand
+    // a confirm for a profile the agent itself has since released. Only the
+    // agent's own teardown clears it — a failed connect's rollback and the
+    // operator's disconnect leave the record alone.
+    const connProfileId = this.connections.get(selected.connectionId)?.profileId ?? null;
+    const result = await this.disconnect({ connectionId: selected.connectionId });
+    if (result.ok && isAgentKey(request?.agentKey ?? null) && connProfileId !== null
+        && this.agentScope().ownerOf(selected.connectionId) === null) {
+      try { await this.ownershipTable?.delete(connProfileId); } catch {}
+      this.staleOwnership?.delete(connProfileId);
+    }
+    return result;
   }
 
   /** Append transport data and retain a bounded, explicit-read capture. */

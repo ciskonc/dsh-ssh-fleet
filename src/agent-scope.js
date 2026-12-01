@@ -162,6 +162,31 @@ export function createAgentScope() {
       return owner === null || owner === agentKey;
     },
 
+    /** Every [connectionId, ownerKey] pair that has a live owner — the
+     * restart semantics (step two F) persist exactly these across reloads. */
+    ownedConnections() {
+      const pairs = [];
+      for (const [connectionId, entry] of connections) {
+        if (isAgentKey(entry.owner)) pairs.push([connectionId, entry.owner]);
+      }
+      return pairs;
+    },
+
+    /** The connection's transport came back after a loss: keep every
+     * permission (design: 许可保留标注) but stamp when it was re-anchored, so
+     * the panel can show "reconnected" instead of pretending nothing happened. */
+    markPermissionsReconnected(connectionId, at = Date.now()) {
+      if (connectionId === undefined || connectionId === null) return 0;
+      let marked = 0;
+      for (const record of permissions.values()) {
+        if (record.connectionId !== connectionId) continue;
+        if (record.status !== "active" && record.status !== "revoking") continue;
+        record.reconnectedAt = at;
+        marked += 1;
+      }
+      return marked;
+    },
+
     // ── last use ─────────────────────────────────────────────────────────────
 
     lastUsedAt(connectionId) {
@@ -262,7 +287,10 @@ export function createAgentScope() {
         revokingAt: null,
         revokedAt: null,
         expiresAt: null,
-        expired: false
+        expired: false,
+        // Set when the connection came back after a transport loss (step two
+        // F): the permission survives, but the panel shows it was re-anchored.
+        reconnectedAt: null
       };
       permissions.set(permissionKey(agentKey, connectionId), record);
       return record;
@@ -304,6 +332,12 @@ export function createAgentScope() {
       if (source === "auto" && fingerprint !== null) return null;
       const key = permissionKey(agentKey, connectionId);
       let record = permissions.get(key);
+      if (record !== undefined && record.status === "revoked") {
+        // A finished permission can start over only via a direct grant: the
+        // new request replaces the record (its history fields reset with it).
+        if (!direct) return null;
+        record = undefined;
+      }
       if (record === undefined && direct) {
         record = scope.requestPermission(agentKey, connectionId, { at, commandDigest });
         if (record === null) return null;

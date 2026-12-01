@@ -183,15 +183,16 @@ function makeRegistry(entries) {
   assert.equal(refused.ok, false);
   assert.equal(refused.error.code, "borrow-revoked", "the caller is told the borrow is being wound down");
 
-  // In-flight work drains: completing the revocation ends the permission,
-  // and a fresh request can then be filed and approved again.
+  // In-flight work drains: completing the revocation ends the permission.
+  // A fresh borrow then follows the grant matrix again — this caller is the
+  // owner conversation's own descendant with an idle root, so the matrix
+  // grants DIRECTLY (auto, no card); the pending-card path after a refusal
+  // is covered by the stranger scenarios above.
   scope.completePermissionRevocation(SUB, CONN, Date.now());
   assert.equal(scope.rawPermissionOf(SUB, CONN).status, "revoked");
-  const pending = service.acquireBorrow(CONN, SUB, { command: "echo once-more" });
-  await sleep(5);
-  assert.equal(scope.rawPermissionOf(SUB, CONN).status, "pending");
-  await service.borrowApprove({ agentKey: SUB, connectionId: CONN });
-  assert.equal((await pending).ok, true, "a re-approved borrow works after the gentle revocation finished");
+  const regrant = await service.acquireBorrow(CONN, SUB, { command: "echo once-more" });
+  assert.equal(regrant.ok, true, "a re-granted borrow works after the gentle revocation finished");
+  assert.equal(scope.rawPermissionOf(SUB, CONN).status, "active", "the same-conversation grant is direct again");
 }
 
 // ── decision 55: flipping the switch off revokes everything live ─────────────

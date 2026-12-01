@@ -110,11 +110,30 @@ export function createAgentScope() {
      * Make `connectionId` the agent's default; the agent becomes its owner.
      * Opening (or adopting) a connection counts as using it, so "last used"
      * is never unknown for a default.
+     *
+     * Ownership is only claimed when the connection has NO owner (step two H):
+     * re-pointing a default at a connection another agent opened must not
+     * steal it — the borrow flow stays the only way to USE someone else's
+     * connection. Unowned adoption (own new connection) keeps the old
+     * behavior of recording ownership.
      */
     setDefaultConnection(agentKey, connectionId, at = Date.now()) {
       if (!isAgentKey(agentKey) || connectionId === undefined || connectionId === null) return false;
       defaults.set(agentKey, connectionId);
-      scope.setOwner(connectionId, agentKey);
+      if (scope.ownerOf(connectionId) === null) scope.setOwner(connectionId, agentKey);
+      scope.touch(connectionId, at);
+      return true;
+    },
+
+    /**
+     * Panel action "设为我的默认连接" (design: 连接上的按钮): point the
+     * agent's default at a connection WITHOUT ever touching ownership. When
+     * the target belongs to someone else the agent's next call resolves
+     * through the borrow flow — pointing is not using.
+     */
+    setDefaultConnectionUnowned(agentKey, connectionId, at = Date.now()) {
+      if (!isAgentKey(agentKey) || connectionId === undefined || connectionId === null) return false;
+      defaults.set(agentKey, connectionId);
       scope.touch(connectionId, at);
       return true;
     },

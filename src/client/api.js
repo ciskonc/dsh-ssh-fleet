@@ -110,6 +110,11 @@ export class SshApi {
     return this.call("agentSettingsSave", request);
   }
 
+  /** Raw-request variant for the borrow settings block (step two H). */
+  agentSettingsSaveRequest(request) {
+    return this.call("agentSettingsSave", request);
+  }
+
   execPolicyGet(connectionId) {
     return this.call("execPolicyGet", connectionId ? { connectionId } : {});
   }
@@ -493,6 +498,20 @@ export class SshApi {
   /** The borrow account book: pending requests + active permissions. */
   borrowList() {
     return this.call("borrowList", {});
+  }
+
+  /** Live agents the operator can address from the panel (step two H). */
+  agentsList() {
+    return this.call("agentsList", {});
+  }
+
+  /**
+   * Panel action "设为我的默认连接": point the chosen agent's default at a
+   * connection. Pointing never takes ownership — a foreign connection goes
+   * through the borrow flow on the agent's next call.
+   */
+  setDefaultConnectionForAgent(agentKey, connectionId) {
+    return this.call("setDefaultConnectionForAgent", { agentKey, connectionId });
   }
 
   // ── Known-hosts management (operator only) ────────────────────────────────

@@ -1208,7 +1208,7 @@ export default class SshOpsService extends TypertRemoteService {
    * browser never guesses a canonical path.
    */
   async remoteWorkspaceList() {
-    if (this.remoteWorkspaces === null) return { ok: false, error: fail("storage-not-ready", "remote workspace storage is not ready") };
+    if (this.remoteWorkspaces === null) return { ok: false, error: fail("storage-not-ready", t("远程工作区存储尚未就绪")) };
     try {
       const connectedProfileIds = new Set([...this.connections.values()].map((connection) => connection.profileId).filter(Boolean));
       const bindings = [];
@@ -1244,7 +1244,7 @@ export default class SshOpsService extends TypertRemoteService {
    * and the resource must still exist.
    */
   async remoteWorkspaceSave(request) {
-    if (this.remoteWorkspaces === null) return { ok: false, error: fail("storage-not-ready", "remote workspace storage is not ready") };
+    if (this.remoteWorkspaces === null) return { ok: false, error: fail("storage-not-ready", t("远程工作区存储尚未就绪")) };
     try {
       const profile = this.requireProfileTable().get(request.profileId);
       if (profile === undefined) return { ok: false, error: fail("no-profile", `SSH resource "${request.profileId}" does not exist`) };
@@ -1283,7 +1283,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Unbind one workspace. Unknown paths are an idempotent no-op. */
   async remoteWorkspaceDelete(request) {
-    if (this.remoteWorkspaces === null) return { ok: false, error: fail("storage-not-ready", "remote workspace storage is not ready") };
+    if (this.remoteWorkspaces === null) return { ok: false, error: fail("storage-not-ready", t("远程工作区存储尚未就绪")) };
     try {
       const removed = await this.remoteWorkspaces.remove(request.workspacePath);
       return { ok: true, value: { removed } };
@@ -3169,7 +3169,7 @@ export default class SshOpsService extends TypertRemoteService {
   async forgetHostKey(request) {
     try {
       if (this.knownHosts === null) {
-        return { ok: false, error: fail("known-hosts-not-ready", "known-host storage is not ready") };
+        return { ok: false, error: fail("known-hosts-not-ready", t("已知主机存储尚未就绪")) };
       }
       const forgotten = await this.knownHosts.forget(request.host, request.port);
       return { ok: true, value: { forgotten } };
@@ -3307,7 +3307,7 @@ export default class SshOpsService extends TypertRemoteService {
     try {
       text = decodeData(request.data);
     } catch {
-      return { ok: false, error: fail("bad-data", "input is not valid base64") };
+      return { ok: false, error: fail("bad-data", t("输入不是有效的 base64 数据")) };
     }
     try {
       if (text) {
@@ -4539,6 +4539,27 @@ export default class SshOpsService extends TypertRemoteService {
       fields.lastUsedAt = new Date(lastUsedAt).toISOString();
       fields.lastUsedAgoMs = Math.max(0, Date.now() - lastUsedAt);
     }
+    // Step-two H panel fields: who is borrowing right now (active/revoking
+    // permissions — the badge shows for the permission's whole life), and
+    // who is queued for the exec FIFO (first 3 + "and N more", decision 6⑧).
+    const borrowers = [];
+    let leaseRevoking = false;
+    for (const record of scope.allPermissions()) {
+      if (record.connectionId !== connectionId) continue;
+      if (record.status === "revoking") leaseRevoking = true;
+      if (record.status !== "active" && record.status !== "revoking") continue;
+      borrowers.push({ agentKey: record.agentKey, label: this.shortAgentLabel(record.agentKey), revoking: record.status === "revoking" });
+    }
+    if (borrowers.length > 0) fields.borrowers = borrowers;
+    if (leaseRevoking) fields.leaseRevoking = true;
+    if (scope.leaseHolder(connectionId) !== null) fields.leaseHeld = true;
+    const queue = scope.queueOf(connectionId);
+    if (queue.length > 0) {
+      fields.queue = {
+        depth: queue.length,
+        waiters: queue.slice(0, 3).map((entry) => this.shortAgentLabel(entry.agentKey))
+      };
+    }
     return fields;
   }
 
@@ -4660,28 +4681,32 @@ export default class SshOpsService extends TypertRemoteService {
    *  - omitted, caller is the panel → the historical fallback (viewing
    *    pointer, then the single connection), unchanged
    */
+  /**
+   * The single access gate every resolve path shares (explicit id AND the
+   * agent's default connection). A granted borrow permission (operator or
+   * auto) counts as "own" here — otherwise the borrow flow grants and the
+   * gate still refuses (deadlock). A refusal carries the borrow-routing
+   * metadata (connectionId/ownerKey) so the tool layer can run acquireBorrow;
+   * the user-facing message names only short labels.
+   */
+  checkAgentAccess(connectionId, agentKey) {
+    const scope = this.agentScope();
+    if (scope.isOwn(connectionId, agentKey)) return { ok: true };
+    if (scope.usablePermissionOf(agentKey, connectionId)) return { ok: true };
+    const error = fail("borrow-required", t(`连接 ${this.shortConnectionLabel(connectionId)} 属于对话 ${this.shortConnectionLabel(scope.ownerOf(connectionId))}，不是你建立的。可以申请借用：重试本次调用并保持参数不变，操作者会在 SSH 面板看到你的申请（同意后本次调用继续）；也可以改用自己的连接（省略 connection_id，或新建一条）。`));
+    error.connectionId = connectionId;
+    error.ownerKey = scope.ownerOf(connectionId);
+    return { ok: false, error };
+  }
+
   resolveConnection(connectionId, agentKey = null) {
     const resourceNames = this.savedResourceNameList();
     const scope = this.agentScope();
     if (connectionId !== undefined && connectionId !== null && connectionId !== "") {
       const connection = this.connections.get(connectionId);
       if (connection === undefined) return { ok: false, error: fail("no-connection", noConnectionGuidance(connectionId, resourceNames, this.agentAutoConnect)) };
-      if (!scope.isOwn(connectionId, agentKey)) {
-        // A granted borrow permission (operator or auto) opens the door:
-        // resolveConnection is the single gate every tool body passes, so a
-        // usable permission must count as "own" here — otherwise the borrow
-        // flow grants and the gate still refuses (deadlock).
-        if (!scope.usablePermissionOf(agentKey, connectionId)) {
-          const error = fail("borrow-required", t(`连接 ${this.shortConnectionLabel(connectionId)} 属于对话 ${this.shortConnectionLabel(scope.ownerOf(connectionId))}，不是你建立的。可以申请借用：重试本次调用并保持参数不变，操作者会在 SSH 面板看到你的申请（同意后本次调用继续）；也可以改用自己的连接（省略 connection_id，或新建一条）。`));
-          // Step-two routing metadata for the borrow flow: the tool layer
-          // catches this code and runs acquireBorrow against the target. The
-          // owner key rides along for the same-conversation check; the
-          // user-facing message still names only short labels.
-          error.connectionId = connectionId;
-          error.ownerKey = scope.ownerOf(connectionId);
-          return { ok: false, error };
-        }
-      }
+      const access = this.checkAgentAccess(connectionId, agentKey);
+      if (!access.ok) return access;
       scope.touch(connectionId);
       return { ok: true, connectionId, connection };
     }
@@ -4690,6 +4715,12 @@ export default class SshOpsService extends TypertRemoteService {
       if (defaultId !== undefined) {
         const connection = this.connections.get(defaultId);
         if (connection !== undefined) {
+          // Step-two H: the default rides through the SAME gate as an explicit
+          // id. "设为我的默认连接" may point an agent at someone else's
+          // connection (pointing is not using) — but the agent's next call
+          // must then borrow it, not slip past the gate on the default path.
+          const access = this.checkAgentAccess(defaultId, agentKey);
+          if (!access.ok) return access;
           scope.touch(defaultId);
           return { ok: true, connectionId: defaultId, connection };
         }
@@ -4711,7 +4742,7 @@ export default class SshOpsService extends TypertRemoteService {
     if (this.connections.size === 0) {
       return { ok: false, error: fail("no-connection", noConnectionGuidance(undefined, resourceNames, this.agentAutoConnect)) };
     }
-    return { ok: false, error: fail("connection-selection-required", "multiple SSH connections are open; select a server in the SSH panel or provide connection_id") };
+    return { ok: false, error: fail("connection-selection-required", t("当前有多条 SSH 连接；请在 SSH 面板选择一个服务器，或在调用里给出 connection_id")) };
   }
 
   // ── SFTP (file management) ─────────────────────────────────────────────────
@@ -5811,7 +5842,7 @@ export default class SshOpsService extends TypertRemoteService {
     tasks.attach(selected.connectionId ?? conn.id, conn);
     const previous = request.resumeId ? tasks.entries.get(request.resumeId) : null;
     if (request.resumeId && (!previous || previous.connectionId !== conn.id || previous.source !== request.localPath || previous.target !== request.remotePath || previous.status === "running" || previous.status === "done")) {
-      return { ok: false, error: fail("sftp-resume-invalid", "Resume task not found, already running, or does not match the source and destination") };
+      return { ok: false, error: fail("sftp-resume-invalid", t("断点续传任务不存在、已在运行，或与源/目标不匹配")) };
     }
     const task = previous ?? tasks.start({ connectionId: conn.id, identity: transferConnectionIdentity(conn), source: request.localPath, target: request.remotePath, partial: `${request.remotePath}.dsh-upload-${randomUUID()}.tmp`, total: 0, digest: "", checkpoint: 0 });
     if (previous) { task.status = "running"; task.error = ""; task.controller = new AbortController(); tasks.ownedIds.add(task.id); }
@@ -5925,9 +5956,9 @@ export default class SshOpsService extends TypertRemoteService {
       await this.transferTasks.load();
       this.transferTasks.attach(selected.connectionId, selected.connection);
       const task = this.transferTasks.entries.get(request.id);
-      if (!task || task.connectionId !== selected.connectionId || task.status === "running" || task.status === "done") return { ok: false, error: fail("sftp-transfer-invalid", "Transfer not found, active, or on another server") };
+      if (!task || task.connectionId !== selected.connectionId || task.status === "running" || task.status === "done") return { ok: false, error: fail("sftp-transfer-invalid", t("传输任务不存在、正在进行，或属于另一台服务器")) };
       const suffix = task.partial.startsWith(`${task.target}.dsh-upload-`) ? task.partial.slice(`${task.target}.dsh-upload-`.length) : "";
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i.test(suffix)) return { ok: false, error: fail("sftp-transfer-invalid", "Refusing to remove an unrecognized partial path") };
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/i.test(suffix)) return { ok: false, error: fail("sftp-transfer-invalid", t("拒绝删除无法识别的残留分片路径")) };
       candidate = task;
       task.status = "running";
       this.transferTasks.ownedIds.add(task.id);
@@ -6389,7 +6420,7 @@ export default class SshOpsService extends TypertRemoteService {
   /** Internal agent-only byte snapshot; the panel continues to use raw paging. */
   async sessionLogSnapshot(sessionId, maxBytes) {
     const store = this.sessionLogStore();
-    if (store === null) return { ok: false, error: fail("session-log-disabled", "Session recording is disabled") };
+    if (store === null) return { ok: false, error: fail("session-log-disabled", t("会话记录功能未启用")) };
     const result = await store.snapshot(sessionId, maxBytes);
     if (!result.ok) return { ok: false, error: fail("session-log-read-failed", `Cannot safely read session log: ${result.reason}`) };
     return { ok: true, value: result.data };
@@ -6919,7 +6950,7 @@ export default class SshOpsService extends TypertRemoteService {
    */
   async ownershipConfirm(request) {
     if (this.ownershipTable === null) {
-      return { ok: false, error: fail("storage-not-ready", "borrow-ownership storage is not ready") };
+      return { ok: false, error: fail("storage-not-ready", t("借用归属存储尚未就绪")) };
     }
     let profileId = request?.profileId ?? null;
     if (profileId === null && typeof request?.connectionId === "string" && request.connectionId !== "") {
@@ -6977,6 +7008,55 @@ export default class SshOpsService extends TypertRemoteService {
         this.settleBorrowWait(`${record.agentKey}\u0000${record.connectionId}`, { granted: false, reason: "rejected" });
       }
     }
+  }
+
+  /**
+   * Live agents the panel can address (design: 连接上的按钮「设为我的默认
+   * 连接」needs a target agent; the panel itself has no conversation
+   * context, so the operator picks from this list). Root agents first, then
+   * sub-agents; running ones before idle ones.
+   */
+  agentsList() {
+    const rows = [];
+    const agents = this.ctx?.agents;
+    if (agents !== undefined && agents !== null && typeof agents.entries === "function") {
+      for (const [agentKey, agent] of agents.entries()) {
+        const header = agent?.session?.header ?? {};
+        rows.push({
+          agentKey,
+          label: this.shortAgentLabel(agentKey),
+          isSubagent: header.origin === "subagent",
+          running: (agent?.status ?? "idle") === "running"
+        });
+      }
+    }
+    rows.sort((left, right) => Number(left.isSubagent) - Number(right.isSubagent) || Number(right.running) - Number(left.running) || left.label.localeCompare(right.label, "zh-Hans-CN"));
+    return { ok: true, value: { agents: rows } };
+  }
+
+  /**
+   * Panel action "设为我的默认连接" (design: 连接上的按钮): point the chosen
+   * agent's default at this connection. Pointing NEVER takes ownership —
+   * when the connection belongs to someone else the agent's next call goes
+   * through the borrow flow (pointing is not using). A connection an agent
+   * opened itself (unowned or own) keeps the normal adopt-as-owner behavior.
+   */
+  async setDefaultConnectionForAgent(request) {
+    const agentKey = request?.agentKey ?? null;
+    if (!isAgentKey(agentKey)) return { ok: false, error: fail("agent-required", t("请指定要设置默认连接的 Agent。")) };
+    const connectionId = request?.connectionId ?? null;
+    const connection = this.connections.get(connectionId);
+    if (connection === undefined) return { ok: false, error: fail("no-connection", noConnectionGuidance(connectionId, this.savedResourceNameList(), this.agentAutoConnect)) };
+    if (connection.dead || connection.closing) return { ok: false, error: fail("connection-lost", t(`连接 ${this.shortConnectionLabel(connectionId)} 已断开，不能设为默认连接。`)) };
+    const scope = this.agentScope();
+    const owner = scope.ownerOf(connectionId);
+    if (owner !== null && owner !== agentKey) {
+      scope.setDefaultConnectionUnowned(agentKey, connectionId);
+    } else {
+      scope.setDefaultConnection(agentKey, connectionId);
+    }
+    void this.logUsage("default-set", { agentKey, connectionId, source: "panel" });
+    return { ok: true, value: { agentKey, connectionId, borrowed: owner !== null && owner !== agentKey } };
   }
 
   /**

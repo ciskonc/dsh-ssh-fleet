@@ -534,8 +534,14 @@ export function normalizeTerminalEol(text) {
  * connections and their PTY shell sessions for the web profile.
  */
 export default class SshOpsService extends TypertRemoteService {
-  /** Host-owned profiles and secrets never cross the agent tool boundary. */
-  static inject = ["tools", "storageDomain", "credentials"];
+  /**
+   * Host-owned profiles and secrets never cross the agent tool boundary.
+   * `agents` is the host's live AgentRegistry (ctx.agents): the borrow flow
+   * reads it for ancestor chains, idle checks, reminders (inject), and the
+   * panel's agentsList. Optional in every consumer — a host without the
+   * registry degrades gracefully (empty lists, reminders skipped).
+   */
+  static inject = ["tools", "storageDomain", "credentials", "agents"];
 
   /** connectionId -> live connection record */
   connections = new Map();
@@ -6543,8 +6549,8 @@ export default class SshOpsService extends TypertRemoteService {
         agentLabel: this.shortAgentLabel(record.agentKey),
         connectionId: record.connectionId,
         status: record.status,
-        source: record.source,
-        commandDigest: record.commandDigest,
+        source: record.source ?? null,
+        commandDigest: record.commandDigest ?? null,
         grantedAt: record.grantedAt,
         revokingAt: record.revokingAt,
         requestedAt: record.requestedAt,
@@ -6563,7 +6569,7 @@ export default class SshOpsService extends TypertRemoteService {
           agentKey: record.agentKey,
           agentLabel: this.shortAgentLabel(record.agentKey),
           connectionId: record.connectionId,
-          commandDigest: record.commandDigest,
+          commandDigest: record.commandDigest ?? null,
           requestedAt: record.requestedAt
         });
       }
@@ -6903,7 +6909,7 @@ export default class SshOpsService extends TypertRemoteService {
     this.notifyOwnerOfBorrow(connectionId, agentKey);
     void this.logUsage("borrow-granted", { agentKey, connectionId, source: "operator" });
     this.settleBorrowWait(`${agentKey}\u0000${connectionId}`, { granted: true, reason: "operator" });
-    return { ok: true, value: {} };
+    return { ok: true, value: { ok: true } };
   }
 
   /** Operator answered a borrow-request card with 拒绝. The caller wakes up
@@ -6919,7 +6925,7 @@ export default class SshOpsService extends TypertRemoteService {
     scope.revokePermission(agentKey, connectionId, Date.now());
     void this.logUsage("borrow-denied", { agentKey, connectionId, source: "rejected" });
     this.settleBorrowWait(`${agentKey}\u0000${connectionId}`, { granted: false, reason: "rejected" });
-    return { ok: true, value: {} };
+    return { ok: true, value: { ok: true } };
   }
 
   /** Operator revokes one live permission from the panel ledger (gentle:
@@ -6934,7 +6940,7 @@ export default class SshOpsService extends TypertRemoteService {
     }
     scope.beginPermissionRevocation(agentKey, connectionId, Date.now());
     void this.logUsage("borrow-revoking", { agentKey, connectionId, source: "panel" });
-    return { ok: true, value: {} };
+    return { ok: true, value: { ok: true } };
   }
 
   /**

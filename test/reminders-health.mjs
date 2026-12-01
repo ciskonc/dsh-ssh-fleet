@@ -283,11 +283,11 @@ function makeRemindersService({ registry = null, stale = [], timeoutMs = 60_000 
   service.connections.set(CONN, connection(CONN, { profileId: PROFILE }));
   const rows = service.ownershipPendingList();
   assert.equal(rows.length, 1);
-  assert.deepEqual(
-    [rows[0].profileId, rows[0].profileName, rows[0].host, rows[0].staleOwnerLabel, rows[0].liveConnectionId],
-    [PROFILE, "manjaro-test", "192.168.5.101", rows[0].staleOwnerLabel, CONN],
-    "the row names the profile, its host and the live connection"
-  );
+  assert.equal(rows[0].profileId, PROFILE);
+  assert.equal(rows[0].profileName, "manjaro-test");
+  assert.equal(rows[0].host, "192.168.5.101");
+  assert.equal(rows[0].staleOwnerLabel.includes(OWNER.slice(-8)), true);
+  assert.equal(rows[0].liveConnectionId, CONN);
   assert.ok(rows[0].staleOwnerLabel.includes(OWNER.slice(-8).replace("#", "agent-")), "the stale owner is shown with the short agent label");
 }
 

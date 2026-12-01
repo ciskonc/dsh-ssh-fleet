@@ -117,7 +117,16 @@ export const TYPERT = {
           { kind: "method", name: "dbProfileList", signature: "async dbProfileList(request: DbProfileListRequest): Promise<DbProfileListResult>" },
           { kind: "method", name: "dbProfileSave", signature: "async dbProfileSave(request: DbProfileSaveRequest): Promise<DbProfileSaveResult>" },
           { kind: "method", name: "dbProfileDelete", signature: "async dbProfileDelete(request: DbProfileDeleteRequest): Promise<DbProfileDeleteResult>" },
-          { kind: "method", name: "dbProfileConnect", signature: "async dbProfileConnect(request: DbProfileConnectRequest): Promise<DbProfileConnectResult>" }
+          { kind: "method", name: "dbProfileConnect", signature: "async dbProfileConnect(request: DbProfileConnectRequest): Promise<DbProfileConnectResult>" },
+          { kind: "method", name: "borrowApprove", signature: "async borrowApprove(request: SshBorrowActionRequest): Promise<SshBorrowActionOkResult>" },
+          { kind: "method", name: "borrowReject", signature: "async borrowReject(request: SshBorrowActionRequest): Promise<SshBorrowActionOkResult>" },
+          { kind: "method", name: "borrowRevoke", signature: "async borrowRevoke(request: SshBorrowActionRequest): Promise<SshBorrowActionOkResult>" },
+          { kind: "method", name: "borrowList", signature: "borrowList(request: SshBorrowListRequest): Promise<SshBorrowListResult>" },
+          { kind: "method", name: "agentsList", signature: "agentsList(request: SshAgentsListRequest): Promise<SshAgentsListResult>" },
+          { kind: "method", name: "setDefaultConnectionForAgent", signature: "async setDefaultConnectionForAgent(request: SshSetDefaultConnectionRequest): Promise<SshSetDefaultConnectionResult>" },
+          { kind: "method", name: "usageLogList", signature: "usageLogList(request: SshUsageLogListRequest): Promise<SshUsageLogListResult>" },
+          { kind: "method", name: "ownershipConfirm", signature: "async ownershipConfirm(request: SshOwnershipConfirmRequest): Promise<SshOwnershipConfirmResult>" },
+          { kind: "method", name: "ownershipPendingList", signature: "ownershipPendingList(request: SshOwnershipPendingListRequest): Promise<SshOwnershipPendingListResult>" }
         ],
         types: [
           { name: "SshListRequest", declaration: "export interface SshListRequest {}" },
@@ -313,7 +322,22 @@ export const TYPERT = {
           { name: "DbProfileDeleteResult", declaration: "export type DbProfileDeleteResult = SshResult<{ deleted: boolean }>;" },
           { name: "DbProfileConnectRequest", declaration: "export interface DbProfileConnectRequest { readonly dbProfileId: string; }" },
           { name: "DbProfileConnectResult", declaration: "export type DbProfileConnectResult = DbConnectResult;" },
-          { name: "DbProfileInfo", declaration: "export interface DbProfileInfo { readonly dbProfileId: string; readonly name: string; readonly type: 'mysql' | 'postgresql' | 'opengauss' | 'sqlite' | 'clickhouse' | 'redis' | 'mongodb'; readonly host?: string; readonly port?: number; readonly database: string | null; readonly username: string | null; readonly ssl: string; readonly sshProfileId: string | null; readonly credentialConfigured: boolean; readonly connected: boolean; }" }
+          { name: "DbProfileInfo", declaration: "export interface DbProfileInfo { readonly dbProfileId: string; readonly name: string; readonly type: 'mysql' | 'postgresql' | 'opengauss' | 'sqlite' | 'clickhouse' | 'redis' | 'mongodb'; readonly host?: string; readonly port?: number; readonly database: string | null; readonly username: string | null; readonly ssl: string; readonly sshProfileId: string | null; readonly credentialConfigured: boolean; readonly connected: boolean; }" },
+          { name: "SshBorrowActionRequest", declaration: "export interface SshBorrowActionRequest { readonly agentKey: string; readonly connectionId: string; }" },
+          { name: "SshBorrowActionOkResult", declaration: "export type SshBorrowActionOkResult = SshResult<{ ok: true }>" },
+          { name: "SshBorrowListRequest", declaration: "export interface SshBorrowListRequest {}" },
+          { name: "SshBorrowListResult", declaration: "export type SshBorrowListResult = SshResult<{ pending: Array<{ agentKey: string; agentLabel: string; connectionId: string; commandDigest: string | null; requestedAt: number }>; permissions: Array<{ agentKey: string; agentLabel: string; connectionId: string; status: 'pending' | 'active' | 'revoking' | 'revoked'; source: 'operator' | 'auto' | null; commandDigest: string | null; grantedAt: number | null; revokingAt: number | null; requestedAt: number | null; reconnectedAt: number | null }> }>" },
+          { name: "SshAgentsListRequest", declaration: "export interface SshAgentsListRequest {}" },
+          { name: "SshAgentsListResult", declaration: "export type SshAgentsListResult = SshResult<{ agents: Array<{ agentKey: string; label: string; isSubagent: boolean; running: boolean }> }>" },
+          { name: "SshSetDefaultConnectionRequest", declaration: "export interface SshSetDefaultConnectionRequest { readonly agentKey: string; readonly connectionId: string; }" },
+          { name: "SshSetDefaultConnectionResult", declaration: "export type SshSetDefaultConnectionResult = SshResult<{ agentKey: string; connectionId: string; borrowed: boolean }>" },
+          { name: "SshUsageLogListRequest", declaration: "export interface SshUsageLogListRequest { readonly limit?: number; }" },
+          { name: "SshUsageLogEntry", declaration: "export interface SshUsageLogEntry { readonly at: string; readonly kind: string; readonly agentKey?: string | null; readonly connectionId?: string | null; readonly digest?: string | null; readonly source?: string | null; }" },
+          { name: "SshUsageLogListResult", declaration: "export type SshUsageLogListResult = SshResult<{ events: SshUsageLogEntry[] }>" },
+          { name: "SshOwnershipConfirmRequest", declaration: "export interface SshOwnershipConfirmRequest { readonly profileId?: string; readonly connectionId?: string; readonly all?: boolean; }" },
+          { name: "SshOwnershipConfirmResult", declaration: "export type SshOwnershipConfirmResult = SshResult<{ remaining: number }>" },
+          { name: "SshOwnershipPendingListRequest", declaration: "export interface SshOwnershipPendingListRequest {}" },
+          { name: "SshOwnershipPendingListResult", declaration: "export type SshOwnershipPendingListResult = SshResult<{ pending: Array<{ profileId: string; profileName: string | null; host: string | null; port: number | null; username: string | null; staleOwnerKey: string; staleOwnerLabel: string; staleAt: string; liveConnectionId: string | null }> }>" }
         ]
       }
     ]

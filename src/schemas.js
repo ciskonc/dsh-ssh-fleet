@@ -274,6 +274,80 @@ export const languageResultSchema = resultSchema(z.object({
 }));
 export const languageSaveRequestSchema = z.object({ language: languageValueSchema });
 
+// ── step-two borrow surface (panel-only RPCs: approval, ledger, ownership) ──
+
+const borrowEntryBaseSchema = z.object({
+  agentKey: z.string(),
+  agentLabel: z.string(),
+  connectionId: z.string(),
+  commandDigest: z.string().nullable().optional()
+});
+export const borrowPendingEntrySchema = borrowEntryBaseSchema.extend({
+  requestedAt: z.number().int()
+});
+export const borrowPermissionEntrySchema = borrowEntryBaseSchema.extend({
+  status: z.enum(["pending", "active", "revoking", "revoked"]),
+  source: z.enum(["operator", "auto"]).nullable().optional(),
+  grantedAt: z.number().int().nullable().optional(),
+  revokingAt: z.number().int().nullable().optional(),
+  requestedAt: z.number().int().nullable().optional(),
+  reconnectedAt: z.number().int().nullable().optional()
+});
+export const borrowActionRequestSchema = z.object({ agentKey: z.string(), connectionId: z.string() });
+export const borrowActionOkResultSchema = resultSchema(z.object({ ok: z.literal(true) }));
+export const borrowListRequestSchema = z.object({});
+export const borrowListResultSchema = resultSchema(z.object({
+  pending: z.array(borrowPendingEntrySchema),
+  permissions: z.array(borrowPermissionEntrySchema)
+}));
+export const agentsListRequestSchema = z.object({});
+export const agentsListResultSchema = resultSchema(z.object({
+  agents: z.array(z.object({
+    agentKey: z.string(),
+    label: z.string(),
+    isSubagent: z.boolean(),
+    running: z.boolean()
+  }))
+}));
+export const setDefaultConnectionRequestSchema = z.object({ agentKey: z.string(), connectionId: z.string() });
+export const setDefaultConnectionResultSchema = resultSchema(z.object({
+  agentKey: z.string(),
+  connectionId: z.string(),
+  // false = the connection was unowned and got adopted by this agent; true =
+  // the connection belongs to someone else and only the pointer moved.
+  borrowed: z.boolean()
+}));
+export const usageLogListRequestSchema = z.object({ limit: z.number().int().positive().optional() });
+export const usageLogEntrySchema = z.object({
+  at: z.string(),
+  kind: z.string(),
+  agentKey: z.string().nullable().optional(),
+  connectionId: z.string().nullable().optional(),
+  digest: z.string().nullable().optional(),
+  source: z.string().nullable().optional()
+});
+export const usageLogListResultSchema = resultSchema(z.object({ events: z.array(usageLogEntrySchema) }));
+export const ownershipConfirmRequestSchema = z.object({
+  profileId: z.string().uuid().optional(),
+  connectionId: z.string().optional(),
+  all: z.boolean().optional()
+});
+export const ownershipConfirmResultSchema = resultSchema(z.object({ remaining: z.number().int() }));
+export const ownershipPendingListRequestSchema = z.object({});
+export const ownershipPendingListResultSchema = resultSchema(z.object({
+  pending: z.array(z.object({
+    profileId: z.string(),
+    profileName: z.string().nullable(),
+    host: z.string().nullable(),
+    port: z.number().int().nullable(),
+    username: z.string().nullable(),
+    staleOwnerKey: z.string(),
+    staleOwnerLabel: z.string(),
+    staleAt: z.string(),
+    liveConnectionId: z.string().nullable()
+  }))
+}));
+
 // ── saved SSH resources ────────────────────────────────────────────────────
 
 const profileIdSchema = z.string().uuid();

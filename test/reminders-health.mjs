@@ -20,7 +20,6 @@
 import assert from "node:assert/strict";
 import SshOpsService from "../src/index.js";
 import { ownershipDomainSpec } from "../src/index.js";
-import { createAgentScope } from "../src/agent-scope.js";
 
 const OWNER = "owner-session-0001";
 const SUB = "sub-owner-0001";
@@ -131,7 +130,6 @@ function makeRemindersService({ registry = null, stale = [], timeoutMs = 60_000 
   // Park a suspended caller the way waitBorrowDecision would (borrowWaits is
   // the same registry handleConnectionLostForAgents settles).
   let settled = null;
-  const realSettle = service.settleBorrowWait.bind(service);
   const waitPromise = new Promise((resolve) => {
     service.borrowWaits.set(`${STRANGER}\u0000${CONN}`, { resolve, timer: undefined, onAbort: undefined, signal: null });
   });

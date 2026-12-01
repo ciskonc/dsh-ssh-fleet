@@ -8,7 +8,6 @@ import { digestCommand, createUsageLog } from "../src/usage-log.js";
 import { usageDomainSpec } from "../src/index.js";
 import { default as SshOpsService } from "../src/index.js";
 
-const NOW = Date.parse("2026-12-01T00:00:00.000Z");
 const CONN = "conn-gggggggg";
 const CONN2 = "conn-hhhhhhhh";
 const OWNER = "root-conversation-0001";

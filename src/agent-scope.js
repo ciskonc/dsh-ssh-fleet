@@ -664,19 +664,13 @@ export function createAgentScope() {
       for (const [key, record] of [...permissions]) {
         if (record.agentKey === agentKey) permissions.delete(key);
       }
-      let cancelledQueue = 0;
       for (const [connectionId, queue] of [...queues]) {
         const remaining = queue.filter((entry) => entry.agentKey !== agentKey);
-        cancelledQueue += queue.length - remaining.length;
         if (remaining.length === 0) queues.delete(connectionId);
         else queues.set(connectionId, remaining);
       }
-      let releasedLease = false;
       for (const [connectionId, lease] of [...leases]) {
-        if (lease.holder === agentKey) {
-          leases.delete(connectionId);
-          releasedLease = true;
-        }
+        if (lease.holder === agentKey) leases.delete(connectionId);
       }
       workingStates.delete(agentKey);
       return true;

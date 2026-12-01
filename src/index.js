@@ -9,7 +9,7 @@ import { extractCliPrompt, promptReturned, cliPageRequested, stripCliOutput, san
 import { createHash, randomUUID } from "node:crypto";
 import { findReusableProfileConnection } from "./profile-connection.js";
 import { resolveProfileRef, noConnectionGuidance, AUTO_CONNECT_DISABLED_MESSAGE, formatSavedResources } from "./agent-connect.js";
-import { agentKeyOf, agentMetaOf, ancestorsFromHeader, createAgentScope, isAgentKey } from "./agent-scope.js";
+import { agentKeyOf, ancestorsFromHeader, createAgentScope, isAgentKey } from "./agent-scope.js";
 import { migrateLegacyStorageDomains } from "./legacy-migration.js";
 import net from "node:net";
 import ssh2 from "ssh2";
@@ -6662,10 +6662,6 @@ export default class SshOpsService extends TypertRemoteService {
         };
       }
     }
-    // Head of the line: the queued entry becomes the running record; the
-    // exec proceeds while later callers keep waiting behind it.
-    scope.dequeueQueue(connectionId);
-    return { ok: true, seq };
   }
 
   /** Leave the FIFO (after the exec finished or failed): free the RUNNING
@@ -6757,7 +6753,7 @@ export default class SshOpsService extends TypertRemoteService {
     this.borrowDeadConnections?.add(connectionId);
     void this.logUsage("connection-lost", { connectionId });
     // Wake suspended borrow calls on THIS connection with "connection lost".
-    for (const [waitKey, wait] of [...(this.borrowWaits ?? [])]) {
+    for (const waitKey of [...(this.borrowWaits ?? []).keys()]) {
       if (!waitKey.endsWith(`\u0000${connectionId}`)) continue;
       this.settleBorrowWait(waitKey, { granted: false, reason: "connection-lost" });
     }

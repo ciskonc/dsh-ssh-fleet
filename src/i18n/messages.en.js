@@ -971,8 +971,6 @@ export const en = {
   "借用申请等待分钟数": "Borrow request wait in minutes",
   "排队超时分钟数": "Queue timeout in minutes",
   "租约最长持有分钟数": "Max lease hold in minutes",
-  "保存中…": "Saving…",
-  "保存": "Save",
   "数值在保存时自动收敛到插件允许的范围（各 1–60 分钟）。借用与排队不设数量上限；面板始终显示前 3 个等待者。": "Values are clamped to the plugin's allowed range on save (1–60 minutes each). Borrowing and queueing have no cap; the panel always shows the first three waiters.",
   "无法确定目标 Agent：当前没有正在工作的对话。请先让目标对话开始工作，再点「设为默认连接」。": "Cannot pick the target agent: no conversation is currently working. Start the target conversation, then click “set as default connection”.",
   "当前有多个正在工作的对话，无法自动确定目标 Agent；请只保留目标对话在工作状态后重试。": "Several conversations are working, so the target agent cannot be picked automatically; leave only the target conversation working and retry.",

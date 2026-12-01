@@ -209,7 +209,7 @@ test("S5 owner priority: the borrower's write finishes, the lease hands over, th
   // The borrower holds the lease and is mid-write (the write body parks).
   assert.notEqual(scope.acquireLease("c1", "borrower-1", { maxHoldMs: 600000 }), null);
   let releaseBorrower = null;
-  service.writeToConnection = (connectionId, input) => {
+  service.writeToConnection = (_connectionId, _input) => {
     if (releaseBorrower === null) {
       return new Promise((resolve) => { releaseBorrower = () => resolve({ ok: true, value: { written: 1 } }); });
     }

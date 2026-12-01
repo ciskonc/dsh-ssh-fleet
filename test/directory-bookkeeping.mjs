@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import SshOpsService from "../src/index.js";
-import { EXEC_CWD_MARKER, buildAgentCwdCommand, extractExecCwd, normalizePosixPath } from "../src/exec-cwd.js";
+import { EXEC_CWD_MARKER, normalizePosixPath } from "../src/exec-cwd.js";
 import { createAgentScope } from "../src/agent-scope.js";
 
 const b64 = (text) => Buffer.from(text).toString("base64");

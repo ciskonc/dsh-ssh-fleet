@@ -9,7 +9,7 @@ import { extractCliPrompt, promptReturned, cliPageRequested, stripCliOutput, san
 import { createHash, randomUUID } from "node:crypto";
 import { findReusableProfileConnection } from "./profile-connection.js";
 import { resolveProfileRef, noConnectionGuidance, AUTO_CONNECT_DISABLED_MESSAGE, formatSavedResources } from "./agent-connect.js";
-import { agentKeyOf, createAgentScope, isAgentKey } from "./agent-scope.js";
+import { agentKeyOf, agentMetaOf, ancestorsFromHeader, createAgentScope, isAgentKey } from "./agent-scope.js";
 import { migrateLegacyStorageDomains } from "./legacy-migration.js";
 import net from "node:net";
 import ssh2 from "ssh2";
@@ -315,6 +315,13 @@ const settingsRecordSchema = z.object({
   // the core-five/advanced-family split is the default posture of 0.5.0+.
   disclosureEnabled: z.boolean().optional(),
   disclosureAutoRelease: z.boolean().optional(),
+  // Borrowing (step two). allowBorrow defaults OFF (decision 32: 关). When it
+  // flips off, every live borrow permission is gently revoked. The request
+  // timeout bounds how long a borrower's call stays suspended on the panel's
+  // borrow-request card; 60s..1h, default 5 minutes (decision in the design
+  // doc: 借用申请超时默认 5 分钟).
+  allowBorrow: z.boolean().optional(),
+  borrowRequestTimeoutMs: z.number().optional(),
   updatedAt: z.string().optional()
 });
 
@@ -359,8 +366,20 @@ export function loadSettingsRecord(record = {}) {
     execPolicyExact: normalizeExactRules(record.execPolicyExact),
     defaultUsername: normalizeDefaultUsername(record.defaultUsername),
     disclosureEnabled: record.disclosureEnabled !== false,
-    disclosureAutoRelease: record.disclosureAutoRelease !== false
+    disclosureAutoRelease: record.disclosureAutoRelease !== false,
+    allowBorrow: record.allowBorrow === true,
+    borrowRequestTimeoutMs: normalizeDuration(record.borrowRequestTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 300_000 })
   };
+}
+
+/**
+ * Clamp one operator-configured duration into [min, max]; anything that is
+ * not a finite positive number lands on the fallback. Bounds keep a typo from
+ * suspending borrowers forever (or instantly failing every borrow).
+ */
+export function normalizeDuration(value, { min, max, fallback }) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fallback;
+  return Math.min(max, Math.max(min, Math.round(value)));
 }
 
 function profileCredentialRefs(profileId) {
@@ -518,6 +537,22 @@ export default class SshOpsService extends TypertRemoteService {
    */
   defaultUsername = null;
   /**
+   * Borrowing (step two). OFF by default (decision 32). When on, a borrower
+   * is granted directly (source "auto"); when off, the same-conversation
+   * idle-root branch still grants directly, and everything else files a
+   * borrow-request card on the panel and suspends the call until the
+   * operator answers or the request times out.
+   */
+  allowBorrow = false;
+  /** How long a borrow request may stay unanswered on the panel. */
+  borrowRequestTimeoutMs = 300_000;
+  /**
+   * `${agentKey}\u0000${connectionId}` -> { resolve, timer } for a call
+   * suspended on a pending borrow request. The panel's approve/reject RPC
+   * resolves the wait; the timeout and the caller's abort signal remove it.
+   */
+  borrowWaits = new Map();
+  /**
    * Interface language last resolved from DSH's own Settings → Language by
    * the browser half ("zh" | "en"), or null before the first write-back.
    * There is no manual language switch: the plugin always follows the host,
@@ -582,6 +617,13 @@ export default class SshOpsService extends TypertRemoteService {
         if (voucher.timer !== undefined) clearTimeout(voucher.timer);
       }
       this.operatorApprovals.clear();
+      // Waiting borrowers get a clean refusal: the plugin is going away, so
+      // nobody will ever answer the card.
+      for (const wait of this.borrowWaits.values()) {
+        if (wait.timer !== undefined) clearTimeout(wait.timer);
+        try { wait.resolve({ granted: false, reason: "unloaded" }); } catch {}
+      }
+      this.borrowWaits.clear();
       this.activeConnectionId = null;
       this.pinnedConnections?.clear();
       this.agentScopeStore?.clear();
@@ -668,6 +710,10 @@ export default class SshOpsService extends TypertRemoteService {
       // Progressive disclosure switches (goal ⑤): default enabled.
       this.disclosureEnabled = loaded.disclosureEnabled;
       this.disclosureAutoRelease = loaded.disclosureAutoRelease;
+      // Borrowing switches (step two): OFF by default; the request timeout
+      // bounds a borrower's suspension on the panel card.
+      this.allowBorrow = loaded.allowBorrow;
+      this.borrowRequestTimeoutMs = loaded.borrowRequestTimeoutMs;
       // Materialize the default: the flag is an operator-editable field of
       // ssh_fleet_settings.json, so a record that predates it must gain the
       // explicit "true" on first load after the upgrade — otherwise the
@@ -2447,6 +2493,13 @@ export default class SshOpsService extends TypertRemoteService {
         // Progressive disclosure switches (goal ⑤); the panel mirrors them.
         disclosureEnabled: this.disclosureEnabled !== false,
         disclosureAutoRelease: this.disclosureAutoRelease !== false,
+        // Borrowing switches (step two); the panel mirrors them.
+        allowBorrow: this.allowBorrow === true,
+        borrowRequestTimeoutMs: this.borrowRequestTimeoutMs,
+        // Live borrow permissions the panel can revoke individually, and
+        // pending requests it can answer. Both read from the scope module.
+        borrowPermissions: this.borrowPermissionSummaries(),
+        borrowRequests: this.borrowPendingSummaries(),
         // The category checklist the custom tier releases from, with its
         // display labels (i18n identifiers; the panel translates them).
         categories: ALL_CATEGORY_KEYS.map((key) => ({ key, label: CATEGORY_LABELS[key] }))
@@ -2470,6 +2523,11 @@ export default class SshOpsService extends TypertRemoteService {
     if (request.execPolicyExact?.some((rule) => !exact.includes(rule.trim()))) {
       return { ok: false, error: fail("invalid-exact-rule", t("精确放行规则只接受单条字面命令，不能包含引号、管道、重定向或变量。")) };
     }
+    const allowBorrow = request.allowBorrow ?? (this.allowBorrow === true);
+    const borrowRequestTimeoutMs = normalizeDuration(
+      request.borrowRequestTimeoutMs ?? this.borrowRequestTimeoutMs,
+      { min: 60_000, max: 3_600_000, fallback: 300_000 }
+    );
     // Optional like the policy fields: absent keeps whatever is stored. The
     // panel normally never sends this — profileSave is what moves it — but the
     // explicit path stays honest (null clears back to the root fallback).
@@ -2488,6 +2546,8 @@ export default class SshOpsService extends TypertRemoteService {
         defaultUsername: request.defaultUsername === undefined ? (previous.defaultUsername ?? defaultUsername ?? undefined) : (defaultUsername ?? undefined),
         disclosureEnabled: request.disclosureEnabled === undefined ? (previous.disclosureEnabled ?? true) : request.disclosureEnabled === true,
         disclosureAutoRelease: request.disclosureAutoRelease === undefined ? (previous.disclosureAutoRelease ?? true) : request.disclosureAutoRelease === true,
+        allowBorrow,
+        borrowRequestTimeoutMs,
         updatedAt: new Date().toISOString()
       }));
     } catch (error) {
@@ -2502,6 +2562,12 @@ export default class SshOpsService extends TypertRemoteService {
     this.defaultUsername = loaded.defaultUsername;
     this.disclosureEnabled = loaded.disclosureEnabled;
     this.disclosureAutoRelease = loaded.disclosureAutoRelease;
+    this.allowBorrow = loaded.allowBorrow;
+    this.borrowRequestTimeoutMs = loaded.borrowRequestTimeoutMs;
+    // Decision 55: flipping the switch off gently revokes every live borrow
+    // permission, exactly like revoking them one by one. In-flight calls
+    // finish; new borrows are refused from now on (see acquireBorrow).
+    if (!loaded.allowBorrow) this.revokeAllBorrowPermissions("switch-off");
     return this.agentSettingsGet();
   }
 
@@ -4225,6 +4291,12 @@ export default class SshOpsService extends TypertRemoteService {
     return typeof connectionId === "string" && connectionId.length > 8 ? `#${connectionId.slice(-8)}` : `#${String(connectionId)}`;
   }
 
+  /** Short, stable label for an agent in panel-facing lists (same tail-8
+   * pattern as the owner field of list(); the panel formats nothing). */
+  shortAgentLabel(agentKey) {
+    return this.shortConnectionLabel(agentKey).replace("#", "agent-");
+  }
+
   /** Whether an agent's owner is currently working. Step one has no status feed yet. */
   agentWorkingState(_agentKey) {
     return null;
@@ -4291,7 +4363,7 @@ export default class SshOpsService extends TypertRemoteService {
       t("插件已自动重试过这次连接，请不要再重试：连续登录失败可能导致账号被服务器锁定。"),
       t("该主机可能只允许一个登录会话（或暂时不可达）。"),
       existing,
-      t("改用时带上 connection_id；借用功能将在后续版本开放。")
+      t("改用时带上 connection_id；指名他人建立的连接会触发借用流程（操作者在 SSH 面板批准后生效）。")
     ].join("\n");
   }
 
@@ -4352,7 +4424,14 @@ export default class SshOpsService extends TypertRemoteService {
       const connection = this.connections.get(connectionId);
       if (connection === undefined) return { ok: false, error: fail("no-connection", noConnectionGuidance(connectionId, resourceNames, this.agentAutoConnect)) };
       if (!scope.isOwn(connectionId, agentKey)) {
-        return { ok: false, error: fail("borrow-required", t(`连接 ${this.shortConnectionLabel(connectionId)} 属于对话 ${this.shortConnectionLabel(scope.ownerOf(connectionId))}，不是你建立的。借用功能将在后续版本开放；请改用自己的连接（省略 connection_id，或新建一条）。`)) };
+        const error = fail("borrow-required", t(`连接 ${this.shortConnectionLabel(connectionId)} 属于对话 ${this.shortConnectionLabel(scope.ownerOf(connectionId))}，不是你建立的。可以申请借用：重试本次调用并保持参数不变，操作者会在 SSH 面板看到你的申请（同意后本次调用继续）；也可以改用自己的连接（省略 connection_id，或新建一条）。`));
+        // Step-two routing metadata for the borrow flow: the tool layer
+        // catches this code and runs acquireBorrow against the target. The
+        // owner key rides along for the same-conversation check; the
+        // user-facing message still names only short labels.
+        error.connectionId = connectionId;
+        error.ownerKey = scope.ownerOf(connectionId);
+        return { ok: false, error };
       }
       scope.touch(connectionId);
       return { ok: true, connectionId, connection };
@@ -4413,7 +4492,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** List one remote directory: entries with type, size, mtime, and mode. */
   async sftpList(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -4460,7 +4539,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Stat one remote path. */
   async sftpStat(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -4488,7 +4567,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Read a remote file as base64 (bounded; large files spill a hint). */
   async sftpReadFile(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -4519,7 +4598,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Write base64 content to a remote file. */
   async sftpWriteFile(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -4538,7 +4617,7 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   async sftpEditorSave(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -5165,7 +5244,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Download one file through SCP when the SSH server has no SFTP subsystem. */
   async scpReadFile(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const maxBytes = request.maxBytes ?? MAX_FILE_READ_BYTES;
     let stream;
@@ -5183,7 +5262,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Upload one file through SCP when the SSH server has no SFTP subsystem. */
   async scpWriteFile(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     let stream;
     try {
@@ -5203,7 +5282,7 @@ export default class SshOpsService extends TypertRemoteService {
    * executeCommand, so a foreign connection answers with borrow-required.
    */
   async scpUploadTool(request) {
-    const selected = this.resolveCallConnection(request, request?.agentKey ?? null);
+    const selected = await this.resolveCallConnection(request, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     let stream;
     try {
@@ -5222,7 +5301,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Agent-tool SCP download: one remote file streamed straight to local disk. */
   async scpDownloadTool(request) {
-    const selected = this.resolveCallConnection(request, request?.agentKey ?? null);
+    const selected = await this.resolveCallConnection(request, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     let stream;
     try {
@@ -5247,7 +5326,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Create a remote directory (mkdir -p semantics via mkdir + stat). */
   async sftpMkdir(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -5266,7 +5345,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Delete a remote file (or empty directory). */
   async sftpDelete(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -5335,7 +5414,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Rename a remote file or directory. */
   async sftpRename(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -5475,7 +5554,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Agent upload: a unique remote partial and a verified in-memory checkpoint. */
   async sftpUploadLocalFile(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const conn = selected.connection;
     const tasks = this.transferTasks;
@@ -5589,7 +5668,7 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   async sftpTransferDiscard(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     let claimedTask;
     let candidate;
@@ -5665,7 +5744,7 @@ export default class SshOpsService extends TypertRemoteService {
    * in the result instead of aborting the batch.
    */
   async sftpUploadDir(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -5766,7 +5845,7 @@ export default class SshOpsService extends TypertRemoteService {
    * policy as sftpUploadDir.
    */
   async sftpDownloadDir(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const sftp = await this.requireSftp(selected.connection);
     if (!sftp.ok) return sftp;
@@ -5809,7 +5888,7 @@ export default class SshOpsService extends TypertRemoteService {
    * (ssh2 Client.forwardOut semantics). Returns the assigned local endpoint.
    */
   async tunnelStartLocal(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const conn = selected.connection;
     if (!(await this.ensureAlive(conn))) {
@@ -5896,7 +5975,7 @@ export default class SshOpsService extends TypertRemoteService {
    * GatewayPorts-capable sshd.
    */
   async tunnelStartRemote(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const conn = selected.connection;
     if (!(await this.ensureAlive(conn))) {
@@ -5961,7 +6040,7 @@ export default class SshOpsService extends TypertRemoteService {
    * whatever that server can reach.
    */
   async tunnelStartDynamic(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const conn = selected.connection;
     if (!(await this.ensureAlive(conn))) {
@@ -6006,7 +6085,7 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   async tunnelStop(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const conn = selected.connection;
     const tunnel = conn.tunnels.get(request.tunnelId);
@@ -6029,7 +6108,7 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** List tunnels on a connection. */
   async tunnelList(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const tunnels = [...selected.connection.tunnels.values()].map((t) => {
       const entry = {
@@ -6109,6 +6188,294 @@ export default class SshOpsService extends TypertRemoteService {
     return { ok: true, value: { deleted, remaining: (await store.list()).length } };
   }
 
+  // ── borrowing (step two) ────────────────────────────────────────────────────
+  //
+  // The flow behind `borrow-required`: granted directly when the switch is on
+  // or (switch off) the caller is a descendant of the owner's conversation
+  // with the conversation root idle (source "auto", always traced); otherwise
+  // a borrow-request card is filed on the panel and the tool call suspends
+  // until the operator answers, the request times out, or the call is
+  // aborted. Gentle revocation (decision 3/55) marks permissions `revoking`:
+  // in-flight calls finish, nothing new gets through.
+
+  /**
+   * One agent's conversation shape, read from the host registry by session
+   * id (agents register under their session id). Tool calls only carry the
+   * flat agentKey, so the borrow flow looks the rest up itself — the tool
+   * layer stays untouched. Without the host registry the ancestors list is
+   * empty, which degrades to "not the same conversation".
+   */
+  resolveAgentMeta(agentKey) {
+    if (!isAgentKey(agentKey)) return { key: null, isSubagent: false, ancestors: [] };
+    try {
+      const agent = this.ctx?.agents?.get?.(agentKey);
+      const header = agent?.session?.header;
+      return { key: agentKey, isSubagent: header?.origin === "subagent", ancestors: ancestorsFromHeader(header, this.ctx?.agents) };
+    } catch {
+      return { key: agentKey, isSubagent: false, ancestors: [] };
+    }
+  }
+
+  /** The digest a borrow-request card shows: redacted, whitespace-collapsed,
+   * capped at the first 80 characters (decision: 申请条=命令前 80 字符摘要). */
+  borrowCommandDigest(command) {
+    const { text } = redactForModel(String(command ?? ""));
+    const oneLine = text.replace(/\s+/g, " ").trim();
+    return oneLine.length > 80 ? `${oneLine.slice(0, 80)}` : oneLine;
+  }
+
+  /** Every not-yet-revoked permission, for the panel's borrow ledger. */
+  borrowPermissionSummaries() {
+    const summaries = [];
+    for (const record of this.agentScope().allPermissions()) {
+      summaries.push({
+        agentKey: record.agentKey,
+        agentLabel: this.shortAgentLabel(record.agentKey),
+        connectionId: record.connectionId,
+        status: record.status,
+        source: record.source,
+        commandDigest: record.commandDigest,
+        grantedAt: record.grantedAt,
+        revokingAt: record.revokingAt,
+        requestedAt: record.requestedAt
+      });
+    }
+    return summaries;
+  }
+
+  /** Pending borrow requests, for the panel's request cards. */
+  borrowPendingSummaries() {
+    const summaries = [];
+    for (const record of this.agentScope().allPermissions()) {
+      if (record.status === "pending") {
+        summaries.push({
+          agentKey: record.agentKey,
+          agentLabel: this.shortAgentLabel(record.agentKey),
+          connectionId: record.connectionId,
+          commandDigest: record.commandDigest,
+          requestedAt: record.requestedAt
+        });
+      }
+    }
+    return summaries;
+  }
+
+  /** The panel's borrow account book: pending cards + live permissions in
+   * one RPC so one poll refreshes the whole ledger. */
+  borrowList() {
+    return { ok: true, value: { pending: this.borrowPendingSummaries(), permissions: this.borrowPermissionSummaries() } };
+  }
+
+  /**
+   * Whether a conversation's root agent is idle. The host registry is the
+   * source of truth; an agent the registry no longer knows is offline, which
+   * counts as idle (it cannot be mid-command). Anything that fails to answer
+   * is treated as NOT idle so a host without the service falls back to the
+   * panel-card path instead of auto-granting.
+   */
+  isConversationRootIdle(rootId) {
+    try {
+      const agent = this.ctx?.agents?.get?.(rootId);
+      if (agent === undefined || agent === null) return true;
+      return agent.status !== "running";
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Run the borrow flow for one foreign connection. Callers arrive here with
+   * resolveConnection's `borrow-required` verdict; the connection is live and
+   * somebody else owns it. Returns `{ ok: true }` when a permission now
+   * allows the call through (re-resolve), or the honest refusal.
+   *
+   * @param {string} connectionId - the borrowed target
+   * @param {string|null} agentKey - the borrowing agent
+   * @param {{ meta?: {key:string|null,isSubagent:boolean,ancestors:string[]}|null, command?: string, signal?: AbortSignal|null }} context
+   */
+  async acquireBorrow(connectionId, agentKey, { meta = null, command = "", signal = null } = {}) {
+    if (!isAgentKey(agentKey)) {
+      return { ok: false, error: fail("borrow-required", t("该连接属于其他对话，请先建立自己的连接。")) };
+    }
+    const scope = this.agentScope();
+    const now = Date.now();
+    const effectiveMeta = meta ?? this.resolveAgentMeta(agentKey);
+    const existing = scope.permissionOf(agentKey, connectionId, now);
+    if (existing?.status === "active") return { ok: true, borrowed: true };
+    if (existing?.status === "revoking") {
+      return { ok: false, error: fail("borrow-revoked", t("你对该连接的借用已被收回，正在等待在途操作结束；请改用自己的连接。")) };
+    }
+    const digest = this.borrowCommandDigest(command);
+    // Switch on: grant directly (source "auto"), still leaving a trace.
+    if (this.allowBorrow === true) {
+      const granted = scope.grantPermission(agentKey, connectionId, { source: "auto", direct: true, at: now, commandDigest: digest });
+      if (granted !== null) return { ok: true, borrowed: true };
+    } else if (effectiveMeta !== null && Array.isArray(effectiveMeta.ancestors)) {
+      // Switch off: same conversation (the caller descends from the owner's
+      // conversation) AND the conversation root idle → grant directly.
+      const ownerKey = scope.ownerOf(connectionId);
+      if (ownerKey !== null && effectiveMeta.ancestors.includes(ownerKey)) {
+        const rootId = effectiveMeta.ancestors[effectiveMeta.ancestors.length - 1] ?? ownerKey;
+        if (this.isConversationRootIdle(rootId)) {
+          const granted = scope.grantPermission(agentKey, connectionId, { source: "auto", direct: true, at: now, commandDigest: digest });
+          if (granted !== null) return { ok: true, borrowed: true };
+        }
+      }
+    }
+    // Everything else: file the request card (or reuse this agent's own
+    // pending one) and suspend the call until the panel answers.
+    const cap = scope.pendingReasonOf(agentKey, connectionId);
+    if (cap === "agent-cap") {
+      return { ok: false, error: fail("borrow-request-capped", t("你已有一条待批的借用申请（同一时刻最多一条），请等它处理完毕后再试，或改用自己的连接。")) };
+    }
+    if (cap === "connection-cap") {
+      return { ok: false, error: fail("borrow-request-capped", t("该连接的待批借用申请已达上限（3 条），请稍后再试，或改用自己的连接。")) };
+    }
+    if (cap === null) scope.requestPermission(agentKey, connectionId, { at: now, commandDigest: digest });
+    const waitKey = `${agentKey}\u0000${connectionId}`;
+    const outcome = await this.waitBorrowDecision(waitKey, { timeoutMs: this.borrowRequestTimeoutMs, signal });
+    if (!outcome.granted) {
+      // A timeout or an aborted caller withdraws the request: nobody is
+      // waiting on it anymore (design: 申请人消失时自动撤销).
+      scope.revokePermission(agentKey, connectionId, Date.now());
+      const message = outcome.reason === "timeout"
+        ? t("借用申请超时未获同意，本次调用已取消。可请操作者在 SSH 面板处理申请后重试，或改用自己的连接。")
+        : t("本次借用调用已取消，借用申请一并撤回。");
+      return { ok: false, error: fail("borrow-denied", message) };
+    }
+    return { ok: true, borrowed: true };
+  }
+
+  /** Park one suspended call on a pending borrow request. Resolves exactly
+   * once: the panel's decision, the timeout, or the caller's abort signal. */
+  waitBorrowDecision(waitKey, { timeoutMs = 300_000, signal = null } = {}) {
+    return new Promise((resolve) => {
+      if (signal?.aborted) {
+        resolve({ granted: false, reason: "aborted" });
+        return;
+      }
+      const wait = { resolve, timer: undefined, onAbort: undefined, signal: null };
+      wait.timer = setTimeout(() => {
+        if (this.borrowWaits.get(waitKey) === wait) this.borrowWaits.delete(waitKey);
+        resolve({ granted: false, reason: "timeout" });
+      }, timeoutMs);
+      if (signal !== null && signal !== undefined && typeof signal.addEventListener === "function") {
+        wait.signal = signal;
+        wait.onAbort = () => {
+          if (this.borrowWaits.get(waitKey) === wait) this.borrowWaits.delete(waitKey);
+          resolve({ granted: false, reason: "aborted" });
+        };
+        signal.addEventListener("abort", wait.onAbort, { once: true });
+      }
+      this.borrowWaits.set(waitKey, wait);
+    });
+  }
+
+  /** Settle a suspended call: exactly-once, clears the timer and the abort
+   * listener. Returns false when nobody is waiting (stale panel click). */
+  settleBorrowWait(waitKey, outcome) {
+    const wait = this.borrowWaits.get(waitKey);
+    if (wait === undefined) return false;
+    this.borrowWaits.delete(waitKey);
+    if (wait.timer !== undefined) clearTimeout(wait.timer);
+    if (wait.onAbort !== undefined && wait.signal !== null && wait.signal !== undefined) {
+      wait.signal.removeEventListener("abort", wait.onAbort);
+    }
+    wait.resolve(outcome);
+    return true;
+  }
+
+  /** Operator answered a borrow-request card with 同意 (decision 2: 面板同
+   * 意=授权). The grant carries a fresh fingerprint binding this consent. */
+  async borrowApprove(request) {
+    const agentKey = isAgentKey(request?.agentKey) ? request.agentKey : null;
+    const connectionId = request?.connectionId;
+    const scope = this.agentScope();
+    const now = Date.now();
+    const record = scope.rawPermissionOf(agentKey, connectionId);
+    if (record?.status !== "pending") {
+      return { ok: false, error: fail("no-borrow-request", t("没有对应的待批借用申请（可能已超时或被撤回）。")) };
+    }
+    const granted = scope.grantPermission(agentKey, connectionId, { source: "operator", fingerprint: randomUUID(), at: now });
+    if (granted === null) {
+      return { ok: false, error: fail("borrow-grant-failed", t("借用授予失败，请重试。")) };
+    }
+    this.settleBorrowWait(`${agentKey}\u0000${connectionId}`, { granted: true, reason: "operator" });
+    return { ok: true, value: {} };
+  }
+
+  /** Operator answered a borrow-request card with 拒绝. The caller wakes up
+   * to an honest refusal that names no other agent's business. */
+  async borrowReject(request) {
+    const agentKey = isAgentKey(request?.agentKey) ? request.agentKey : null;
+    const connectionId = request?.connectionId;
+    const scope = this.agentScope();
+    const record = scope.rawPermissionOf(agentKey, connectionId);
+    if (record?.status !== "pending") {
+      return { ok: false, error: fail("no-borrow-request", t("没有对应的待批借用申请（可能已超时或被撤回）。")) };
+    }
+    scope.revokePermission(agentKey, connectionId, Date.now());
+    this.settleBorrowWait(`${agentKey}\u0000${connectionId}`, { granted: false, reason: "rejected" });
+    return { ok: true, value: {} };
+  }
+
+  /** Operator revokes one live permission from the panel ledger (gentle:
+   * in-flight work finishes, new borrows are refused from now on). */
+  async borrowRevoke(request) {
+    const agentKey = isAgentKey(request?.agentKey) ? request.agentKey : null;
+    const connectionId = request?.connectionId;
+    const scope = this.agentScope();
+    const record = scope.permissionOf(agentKey, connectionId, Date.now());
+    if (record === undefined || (record.status !== "active" && record.status !== "revoking")) {
+      return { ok: false, error: fail("no-borrow-permission", t("该借用许可不存在或已撤销。")) };
+    }
+    scope.beginPermissionRevocation(agentKey, connectionId, Date.now());
+    return { ok: true, value: {} };
+  }
+
+  /** Gentle revocation of every live borrow permission (decision 55: flipping
+   * the switch off is exactly revoking them one by one). Pending requests
+   * wake up refused; revoking permissions keep draining in-flight work. */
+  revokeAllBorrowPermissions() {
+    const scope = this.agentScope();
+    const now = Date.now();
+    for (const record of this.borrowPermissionSummaries()) {
+      if (record.status === "active") scope.beginPermissionRevocation(record.agentKey, record.connectionId, now);
+      else if (record.status === "pending") {
+        scope.revokePermission(record.agentKey, record.connectionId, now);
+        this.settleBorrowWait(`${record.agentKey}\u0000${record.connectionId}`, { granted: false, reason: "rejected" });
+      }
+    }
+  }
+
+  /**
+   * The tool-call wrapper around borrow-required: run the flow, and when a
+   * permission now exists re-resolve so the body sees the same connection
+   * the caller asked for. A pin is re-checked against the caller the same
+   * way — the borrow grant widens WHO may use the connection, never WHICH
+   * connection the call was pinned to.
+   */
+  async maybeBorrowConnection(resolved, agentKey, context = {}) {
+    if (resolved.ok || resolved.error?.code !== "borrow-required" || !isAgentKey(agentKey)) return resolved;
+    const outcome = await this.acquireBorrow(resolved.error.connectionId, agentKey, context);
+    if (!outcome.ok) return outcome;
+    return this.resolveConnection(resolved.error.connectionId, agentKey);
+  }
+
+  /**
+   * Resolve a tool call's target connection, running the borrow flow when
+   * the call names a foreign connection. The request rides along so the
+   * request card can show a digest of what the caller is about to do.
+   */
+  async resolveCallTarget(connectionId, agentKey, request = {}) {
+    const resolved = this.resolveConnection(connectionId, agentKey);
+    if (!resolved.ok) {
+      const command = request?.command ?? request?.remotePath ?? request?.path ?? request?.localPath ?? request?.resource ?? "";
+      return this.maybeBorrowConnection(resolved, agentKey, { command });
+    }
+    return resolved;
+  }
+
   /**
    * The connection one tool call acts on, resolved ONCE per call: a pinned
    * connection (recorded by the approval pre-execute hook for this call and
@@ -6118,23 +6485,28 @@ export default class SshOpsService extends TypertRemoteService {
    * it. When the pinned connection exists but the caller may not use it, the
    * call FAILS with that reason: silently falling back to another connection
    * would retarget a command the operator may already have approved elsewhere.
+   *
+   * A `borrow-required` verdict on an agent call runs the borrow flow and
+   * may suspend the call on the panel's request card.
    */
-  resolveCallConnection(request, agentKey = null) {
+  async resolveCallConnection(request, agentKey = null) {
     const pinned = request?.pinnedConnectionId ?? (request?.callId !== undefined ? this.takePinnedConnection(request.callId, agentKey) : null);
     if (pinned !== null && pinned !== undefined) {
       const connection = this.connections.get(pinned);
       if (connection !== undefined) {
         const resolved = this.resolveConnection(pinned, agentKey);
-        if (!resolved.ok) return resolved;
+        if (!resolved.ok) return this.maybeBorrowConnection(resolved, agentKey, { command: request?.command ?? "" });
         return resolved;
       }
     }
-    return this.resolveConnection(request?.connectionId, agentKey);
+    const resolved = this.resolveConnection(request?.connectionId, agentKey);
+    if (!resolved.ok) return this.maybeBorrowConnection(resolved, agentKey, { command: request?.command ?? "" });
+    return resolved;
   }
 
   /** Execute a command on the caller's (explicit, pinned or default) SSH connection. */
   async executeCommand(request) {
-    const selected = this.resolveCallConnection(request, request?.agentKey ?? null);
+    const selected = await this.resolveCallConnection(request, request?.agentKey ?? null);
     if (!selected.ok) return selected;
     const result = await this.execOnConnection(selected.connectionId, request.command, request.timeoutMs, false, request.approvalToken);
     if (result.blocked) {
@@ -6172,9 +6544,11 @@ export default class SshOpsService extends TypertRemoteService {
     };
   }
 
-  /** Read terminal output; the read position is the CALLING agent's own. */
-  readCurrentConnection(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+  /** Read terminal output; the read position is the CALLING agent's own.
+   * Reading needs no lease, but naming a foreign connection still goes
+   * through the borrow flow. */
+  async readCurrentConnection(request) {
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     const result = this.readConnectionOutput(selected.connectionId, request.mode, request?.agentKey ?? null);
     if (!result.ok) return result;
@@ -6209,15 +6583,29 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /** Send tool input to the explicit or caller's default SSH connection. */
-  writeCurrentConnection(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+  async writeCurrentConnection(request) {
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     return this.writeToConnection(selected.connectionId, request.input);
   }
 
   /** Disconnect the explicit or caller's default SSH connection. */
   async disconnectCurrentConnection(request) {
-    const selected = this.resolveConnection(request.connectionId, request?.agentKey ?? null);
+    // Capability boundary (design: 借用者能力全开，唯一限制是不能断物理连
+    // 接): a borrower must never tear down a connection it does not own —
+    // the owner's terminal, tunnels and DB sessions ride on it. The panel
+    // and the owner keep full power.
+    const agentKey = request?.agentKey ?? null;
+    if (isAgentKey(agentKey)) {
+      const scope = this.agentScope();
+      const selectedPeek = this.resolveConnection(request.connectionId, agentKey);
+      const targetId = selectedPeek.ok ? selectedPeek.connectionId : selectedPeek.error?.connectionId;
+      const ownerKey = targetId !== undefined ? scope.ownerOf(targetId) : null;
+      if (ownerKey !== null && ownerKey !== agentKey) {
+        return { ok: false, error: fail("borrow-no-disconnect", t(`连接 ${this.shortConnectionLabel(targetId)} 不是你建立的；借用者不能断开连接。请结束自己的借用操作，断开请由拥有者或操作者在面板执行。`)) };
+      }
+    }
+    const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
     return this.disconnect({ connectionId: selected.connectionId });
   }

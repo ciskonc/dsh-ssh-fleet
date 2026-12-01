@@ -32,6 +32,11 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   service.exitedSessions = new Map();
   service.activeConnectionId = null;
   service.agentAutoConnect = agentAutoConnect;
+  // Borrow flow fields (step two): borrowing stays off and a parked request
+  // times out fast — these tests have no panel to approve anything.
+  service.allowBorrow = false;
+  service.borrowWaits = new Map();
+  service.borrowRequestTimeoutMs = 20;
   service.profileTable = {
     get: (id) => profiles.find((profile) => profile.profileId === id),
     entries: () => profiles.map((profile) => [profile.profileId, profile])[Symbol.iterator](),
@@ -166,12 +171,13 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   // explicit id, unowned → ok for anyone
   scope.setOwner("c2", null);
   assert.equal(service.resolveConnection("c2", "A").ok, true);
-  // explicit id, another agent's → borrow-required (step one placeholder)
+  // explicit id, another agent's → borrow-required (step two: the panel
+  // request flow with a retry hint)
   scope.setOwner("c2", "B");
   const borrow = service.resolveConnection("c2", "A");
   assert.equal(borrow.ok, false);
   assert.equal(borrow.error.code, "borrow-required");
-  assert.match(borrow.error.message, /后续版本开放|later version/);
+  assert.match(borrow.error.message, /可以申请借用|SSH 面板|request a borrow/);
   // explicit id, another agent's, caller is the panel → ok
   assert.equal(service.resolveConnection("c2", null).ok, true, "the panel is not subject to ownership");
   // explicit id, unknown → no-connection
@@ -222,7 +228,7 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   const result = await service.executeCommand({ command: "uptime", agentKey: "B" });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, "no-default-connection", "B never lands on A's connection");
-  const read = service.readCurrentConnection({ agentKey: "B" });
+  const read = await service.readCurrentConnection({ agentKey: "B" });
   assert.equal(read.ok, false);
   assert.equal(read.error.code, "no-default-connection");
   // A still reaches its own connection.
@@ -253,21 +259,21 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   service.config = { maxCaptureBytes: 1 << 20 };
   // c1 is a PANEL-opened connection (unowned), so both agents may address it
   // by id without borrowing — the shared-terminal case of step two.
-  const read = (agentKey, mode) => service.readCurrentConnection({ connectionId: "c1", mode, agentKey });
-  const first = read("A");
+  const read = async (agentKey, mode) => service.readCurrentConnection({ connectionId: "c1", mode, agentKey });
+  const first = await read("A");
   assert.equal(first.value.data, "boot\n", "A's first read gets everything so far");
   session.captureBuffer += "echo one\n";
-  const a = read("A");
+  const a = await read("A");
   assert.equal(a.value.data, "echo one\n", "A reads only what is new since ITS last read");
-  const b = read("B");
+  const b = await read("B");
   assert.equal(b.value.data, "boot\necho one\n", "B has read nothing before: B gets the whole capture, not A's leftover");
   session.captureBuffer += "echo two\n";
-  const b2 = read("B");
+  const b2 = await read("B");
   assert.equal(b2.value.data, "echo two\n", "B now reads only the new part");
-  const a2 = read("A");
+  const a2 = await read("A");
   assert.equal(a2.value.data, "echo two\n", "A's cursor is independent of B's reads");
   // tail mode ignores cursors for everyone
-  assert.equal(read("A", "tail").value.data, "boot\necho one\necho two\n");
+  assert.equal((await read("A", "tail")).value.data, "boot\necho one\necho two\n");
   // the panel context keeps the session-level cursor (the untouched path)
   service.wakeWaiters = () => {};
   service.notifyStreamListeners = () => {};
@@ -514,7 +520,7 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   service.pinResolvedConnection("call-10", "c2", "A");
   const widened = await service.executeCommand({ command: "id", agentKey: "A", callId: "call-10" });
   assert.equal(widened.ok, false, "a pin never substitutes for the borrowing step");
-  assert.equal(widened.error.code, "borrow-required");
+  assert.equal(widened.error.code, "borrow-denied", "without a panel the borrow request times out");
   // A pin recorded without a caller only serves a caller-less (panel) context.
   service.pinResolvedConnection("call-11", "c1");
   assert.equal(service.takePinnedConnection("call-11", "A"), null, "an unowned pin is not A's");

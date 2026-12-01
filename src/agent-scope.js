@@ -19,6 +19,42 @@ export function agentKeyOf(exec) {
   return typeof id === "string" && id !== "" ? id : null;
 }
 
+/**
+ * The live parentSession chain, nearest first, read off session headers. The
+ * registry (the host's agent registry, when reachable) continues the chain
+ * through offline parents; anything it cannot answer simply ends the walk.
+ * Used for the same-conversation auto-grant branch of the borrow rules —
+ * the caller is a descendant of the owner when the owner appears in this
+ * chain. Cycles are cut by id.
+ */
+export function ancestorsFromHeader(header, registry) {
+  const ancestors = [];
+  const visited = new Set();
+  let parent = header?.parentSession;
+  while (typeof parent === "string" && parent !== "" && !visited.has(parent)) {
+    visited.add(parent);
+    ancestors.push(parent);
+    const next = registry?.get?.(parent)?.session?.header;
+    parent = next?.parentSession;
+  }
+  return ancestors;
+}
+
+/**
+ * The caller's conversation shape, read from the host session headers:
+ * `isSubagent` (header.origin === "subagent") drives the danger-command
+ * matrix for borrowers (裁决 2). Every host access is optional-chained: any
+ * shape the host does not expose degrades to "not the same conversation",
+ * never to a wider grant.
+ */
+export function agentMetaOf(exec) {
+  const agent = exec?.agent;
+  const key = agentKeyOf(exec);
+  if (key === null) return { key: null, isSubagent: false, ancestors: [] };
+  const header = agent?.session?.header;
+  return { key, isSubagent: header?.origin === "subagent", ancestors: ancestorsFromHeader(header, agent?.ctx?.agents) };
+}
+
 /** A key that takes part in ownership. null (panel/system) never does. */
 export function isAgentKey(agentKey) {
   return typeof agentKey === "string" && agentKey !== "";
@@ -227,12 +263,35 @@ export function createAgentScope() {
     },
 
     /**
+     * Why a fresh borrow request would be refused right now: `null` when one
+     * would go through, `self-pending` when this agent already has a request
+     * on THIS connection (reuse it), `agent-cap` when the agent's one-pending
+     * slot is taken elsewhere, `connection-cap` when the connection's three
+     * slots are full. Extracted so the flow can phrase each refusal honestly.
+     */
+    pendingReasonOf(agentKey, connectionId) {
+      if (!isAgentKey(agentKey)) return null;
+      const own = permissions.get(permissionKey(agentKey, connectionId));
+      if (own?.status === "pending") return "self-pending";
+      let pendingForAgent = 0;
+      let pendingForConnection = 0;
+      for (const record of permissions.values()) {
+        if (record.status !== "pending") continue;
+        if (record.agentKey === agentKey) pendingForAgent += 1;
+        if (record.connectionId === connectionId) pendingForConnection += 1;
+      }
+      if (pendingForAgent >= 1) return "agent-cap";
+      if (pendingForConnection >= 3) return "connection-cap";
+      return null;
+    },
+
+    /**
      * Activate a pending permission, or file-and-activate directly with
      * `direct: true` (unreviewed auto grants still leave a trace). `operator`
      * grants MUST carry a non-empty `fingerprint` — the panel consent and the
      * authorized scope stay bound together.
      */
-    grantPermission(agentKey, connectionId, { source, fingerprint = null, at = Date.now(), expiresAt = null, direct = false } = {}) {
+    grantPermission(agentKey, connectionId, { source, fingerprint = null, at = Date.now(), expiresAt = null, direct = false, commandDigest = undefined } = {}) {
       if (!isAgentKey(agentKey) || connectionId === undefined || connectionId === null) return null;
       if (source !== "operator" && source !== "auto") return null;
       if (source === "operator" && (typeof fingerprint !== "string" || fingerprint === "")) return null;
@@ -240,10 +299,11 @@ export function createAgentScope() {
       const key = permissionKey(agentKey, connectionId);
       let record = permissions.get(key);
       if (record === undefined && direct) {
-        record = scope.requestPermission(agentKey, connectionId, { at });
+        record = scope.requestPermission(agentKey, connectionId, { at, commandDigest });
         if (record === null) return null;
       }
       if (record === undefined || record.status !== "pending") return null;
+      if (commandDigest !== undefined && commandDigest !== null) record.commandDigest = commandDigest;
       record.status = "active";
       record.source = source;
       record.fingerprint = fingerprint;
@@ -297,6 +357,12 @@ export function createAgentScope() {
         if (record.connectionId === connectionId) found.push(record);
       }
       return found;
+    },
+
+    /** Every permission record, for service-level ledgers and revocation
+     * sweeps. Read-only copies of the live records. */
+    allPermissions() {
+      return [...permissions.values()];
     },
 
     // ── write lease (step two) ───────────────────────────────────────────────

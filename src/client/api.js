@@ -476,6 +476,25 @@ export class SshApi {
     return this.call("dbProfileConnect", { dbProfileId });
   }
 
+  // ── Borrow flow (step two): panel-side decision RPCs + account book ────────
+
+  borrowApprove(agentKey, connectionId) {
+    return this.call("borrowApprove", { agentKey, connectionId });
+  }
+
+  borrowReject(agentKey, connectionId) {
+    return this.call("borrowReject", { agentKey, connectionId });
+  }
+
+  borrowRevoke(agentKey, connectionId) {
+    return this.call("borrowRevoke", { agentKey, connectionId });
+  }
+
+  /** The borrow account book: pending requests + active permissions. */
+  borrowList() {
+    return this.call("borrowList", {});
+  }
+
   // ── Known-hosts management (operator only) ────────────────────────────────
 
   listKnownHosts() {

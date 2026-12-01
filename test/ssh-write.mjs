@@ -11,6 +11,11 @@ function makeService() {
   service.connections = new Map();
   service.sessions = new Map();
   service.activeConnectionId = null;
+  // Borrow flow fields (step two): borrowing stays off and a parked request
+  // times out fast — these tests have no panel to approve anything.
+  service.allowBorrow = false;
+  service.borrowWaits = new Map();
+  service.borrowRequestTimeoutMs = 20;
   return service;
 }
 
@@ -82,23 +87,23 @@ function joined(writes) {
   const b = attachSession(service, "conn-b", "sb");
   service.activeConnectionId = "conn-a";
 
-  const explicit = service.writeCurrentConnection({ connectionId: "conn-b", input: "hostname\r" });
+  const explicit = await service.writeCurrentConnection({ connectionId: "conn-b", input: "hostname\r" });
   assert.equal(explicit.ok, true);
   assert.equal(joined(b.writes), "hostname\r", "explicit connection_id targets that server");
   assert.equal(joined(a.writes), "", "other connection is untouched");
 
-  const active = service.writeCurrentConnection({ input: "whoami\r" });
+  const active = await service.writeCurrentConnection({ input: "whoami\r" });
   assert.equal(active.ok, true);
   assert.equal(joined(a.writes), "whoami\r", "no connection_id falls back to the active connection");
   assert.equal(joined(b.writes), "hostname\r");
 
-  const missing = service.writeCurrentConnection({ connectionId: "nope", input: "x" });
+  const missing = await service.writeCurrentConnection({ connectionId: "nope", input: "x" });
   assert.equal(missing.ok, false);
   assert.equal(missing.error.code, "no-connection");
 
   // Multiple open connections and no active id → the tool must not guess.
   service.activeConnectionId = null;
-  const ambiguous = service.writeCurrentConnection({ input: "id\r" });
+  const ambiguous = await service.writeCurrentConnection({ input: "id\r" });
   assert.equal(ambiguous.ok, false);
   assert.equal(ambiguous.error.code, "connection-selection-required");
 }
@@ -116,20 +121,22 @@ function joined(writes) {
   scope.setDefaultConnection("agent-1", "conn-a");
   scope.setDefaultConnection("agent-2", "conn-b");
 
-  const own = service.writeCurrentConnection({ input: "whoami\r", agentKey: "agent-1" });
+  const own = await service.writeCurrentConnection({ input: "whoami\r", agentKey: "agent-1" });
   assert.equal(own.ok, true);
   assert.equal(joined(a.writes), "whoami\r", "no connection_id: the agent writes to its own default");
   assert.equal(joined(b.writes), "", "the other agent's terminal is untouched");
   assert.equal(service.activeConnectionId, null, "and the panel's viewing pointer is not involved");
 
-  // Explicitly naming another agent's connection is not a shortcut around ownership.
-  const foreign = service.writeCurrentConnection({ connectionId: "conn-b", input: "reboot\r", agentKey: "agent-1" });
+  // Explicitly naming another agent's connection is not a shortcut around ownership:
+  // the call parks on a borrow request, and with no panel to approve it the
+  // request times out and the command never runs.
+  const foreign = await service.writeCurrentConnection({ connectionId: "conn-b", input: "reboot\r", agentKey: "agent-1" });
   assert.equal(foreign.ok, false);
-  assert.equal(foreign.error.code, "borrow-required");
+  assert.equal(foreign.error.code, "borrow-denied");
   assert.equal(joined(b.writes), "", "nothing reached the borrowed-for terminal");
 
   // An agent with no default of its own gets guidance, never someone else's terminal.
-  const none = service.writeCurrentConnection({ input: "ls\r", agentKey: "agent-3" });
+  const none = await service.writeCurrentConnection({ input: "ls\r", agentKey: "agent-3" });
   assert.equal(none.ok, false);
   assert.equal(none.error.code, "no-default-connection");
   assert.equal(joined(a.writes), "whoami\r");

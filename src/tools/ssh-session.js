@@ -6,7 +6,7 @@
 import { defineTool } from "@deepseek-ai/dsh-tools";
 import { assessShellCommand, CATEGORY_DELETE_FILES } from "../safety.js";
 import { parseSimpleDeleteCommand } from "../trash.js";
-import { agentKeyOf } from "../agent-scope.js";
+import { agentKeyOf, isAgentKey } from "../agent-scope.js";
 import { t } from "../i18n/core.js";
 
 /** Human name for an execution-policy tier, for agent-facing notices. */
@@ -58,14 +58,46 @@ export function registerSshSessionTools(ctx, service) {
     if (execution?.name !== "ssh_exec") return typeof next === "function" ? next() : undefined;
     return (async () => {
       const command = typeof execution.arguments?.command === "string" ? execution.arguments.command : "";
+      const agentKey = agentKeyOf(execution);
       // Resolve ONCE for this call: the result is pinned under the call id so
       // the tool body uses the very same connection (decision 56).
-      const selected = service.resolveConnection(execution.arguments?.connection_id, agentKeyOf(execution));
+      let selected = service.resolveConnection(execution.arguments?.connection_id, agentKey);
+      if (!selected.ok && selected.error?.code === "borrow-required" && isAgentKey(agentKey)) {
+        // The call names a foreign connection: run the borrow flow right
+        // here, so the danger matrix below sees the caller's permission —
+        // letting the body re-resolve on its own would bypass this gate
+        // entirely (decision 2: 面板同意=授权, auto-source subagents are
+        // refused outright). Rejected/timeout/aborted waits deny honestly.
+        const borrow = await service.acquireBorrow(selected.error.connectionId, agentKey, { command, signal: execution.signal });
+        if (!borrow.ok) return { kind: "deny", reason: borrow.error?.message ?? t("借用申请未能获得授权，命令未执行。") };
+        selected = service.resolveConnection(execution.arguments?.connection_id, agentKey);
+      }
       if (!selected.ok) return typeof next === "function" ? next() : undefined; // no target: let the tool report the honest error
-      if (execution.callId !== undefined) service.pinResolvedConnection(execution.callId, selected.connectionId, agentKeyOf(execution));
+      if (execution.callId !== undefined) service.pinResolvedConnection(execution.callId, selected.connectionId, agentKey);
       const policy = service.resolveExecPolicy(selected.connectionId);
       const decision = assessShellCommand(command, policy);
       if (decision.ok) return typeof next === "function" ? next() : undefined;
+      // The command is deny-listed under the connection's policy. Borrowers
+      // do NOT get the ordinary approval dialog for free — their grant
+      // source decides (裁决 2):
+      //   operator (the panel approved the borrow itself) → the panel's
+    //     consent IS the authorization: voucher the command for the inner
+    //     gate, no second dialog;
+      //   auto (switch on / same-conversation idle) → refuse outright and
+      //     route the danger back to the owning conversation;
+      //   the owner agent keeps the ordinary dialog, as always.
+      const scope = service.agentScope();
+      const permission = scope.permissionOf(agentKey, selected.connectionId);
+      if (permission !== undefined && permission.status === "active") {
+        const meta = service.resolveAgentMeta(agentKey);
+        if (meta.isSubagent) {
+          if (permission.source === "operator") {
+            service.recordOperatorApproval(execution.callId, selected.connectionId, command);
+            return typeof next === "function" ? next() : undefined;
+          }
+          return { kind: "deny", reason: t(`你在借用连接 ${service.shortConnectionLabel(selected.connectionId)}，且该借用是自动授予的（开关开启或同对话空闲直授）。危险命令必须由操作者确认：请把这个命令交回拥有者对话执行，或让操作者在面板改以「同意」方式重新授予借用后再试。命令未执行：${command}`) };
+        }
+      }
       let trashNote = "";
       if (decision.category === CATEGORY_DELETE_FILES && parseSimpleDeleteCommand(command)) {
         trashNote = t("（批准后实际执行的是移入回收站的可逆操作，不会真删）");
@@ -488,7 +520,7 @@ export function registerSshSessionTools(ctx, service) {
       const agentKey = agentKeyOf(exec);
       const ensure = await service.ensureSessionForWrite(args.connection_id, agentKey);
       if (!ensure.ok) throw new Error(`ssh_write failed: ${ensure.error.message}`);
-      const result = service.writeCurrentConnection({ connectionId: ensure.connectionId, input, agentKey });
+      const result = await service.writeCurrentConnection({ connectionId: ensure.connectionId, input, agentKey });
       if (!result.ok) throw new Error(`ssh_write failed: ${result.error.message}`);
       return result.value;
     }

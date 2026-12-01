@@ -21,7 +21,7 @@ import { getDisplaySettings, subscribeDisplaySettings } from "./terminal-display
 import { terminalTheme, subscribeHostTheme, getHostTheme } from "./terminal-display/theme.js";
 import { isMacPlatform, runFind, searchResultLabel, searchShortcutLabel, searchShortcutMatches } from "./terminal-search.js";
 import { XTERM_CSS } from "./xterm-css.js";
-import { getSshUiSnapshot, useSshUi, sshUiSetActiveConnection, sshUiSetBusy, sshUiSetConnections, sshUiSetError, sshUiSetFeatures, sshUiAnnounceAgentConnections } from "./store.js";
+import { getSshUiSnapshot, useSshUi, sshUiSetActiveConnection, sshUiSetBusy, sshUiSetConnections, sshUiSetError, sshUiSetFeatures, sshUiAnnounceAgentConnections, sshUiSetBorrowBook } from "./store.js";
 import { IconRobot16 } from "./IconRobot16.jsx";
 import { SshFiles } from "./SshFiles.jsx";
 import { SshTunnels } from "./SshTunnels.jsx";
@@ -941,6 +941,80 @@ async function refreshConnections(api) {
   }
 }
 
+/**
+ * The borrow flow's operator surface (step two): pending request cards need a
+ * decision (decision 2: 同意=授权，授予绑定本次同意的指纹；拒绝唤醒调用方并给
+ * 出诚实的拒绝), and live permissions stay visible with a gentle-revocation
+ * button (在途操作执行完才收，新操作立即被拒). An empty book renders nothing.
+ */
+function BorrowCard({ api }) {
+  const ui = useSshUi();
+  const [busyKey, setBusyKey] = useState(null);
+  const pending = ui.borrowPending ?? [];
+  const permissions = (ui.borrowPermissions ?? []).filter((entry) => entry.status === "active" || entry.status === "revoking");
+  const refresh = async () => {
+    try {
+      const book = await api.borrowList();
+      sshUiSetBorrowBook(book.pending ?? [], book.permissions ?? []);
+    } catch { /* the poll effect refreshes on its next tick anyway */ }
+  };
+  const decide = async (kind, entry) => {
+    const key = `${kind}:${entry.agentKey}:${entry.connectionId}`;
+    setBusyKey(key);
+    try {
+      if (kind === "approve") await api.borrowApprove(entry.agentKey, entry.connectionId);
+      else if (kind === "reject") await api.borrowReject(entry.agentKey, entry.connectionId);
+      else await api.borrowRevoke(entry.agentKey, entry.connectionId);
+    } catch { /* stale request: the refreshed book is the honest state */ }
+    await refresh();
+    setBusyKey(null);
+  };
+  if (pending.length === 0 && permissions.length === 0) return null;
+  const shortConn = (id) => `#${String(id ?? "").slice(-8)}`;
+  return (
+    <div style={panelStyles.borrowCard}>
+      {pending.map((entry) => {
+        const key = `pending:${entry.agentKey}:${entry.connectionId}`;
+        return (
+          <div key={key} style={panelStyles.borrowRow}>
+            <span style={panelStyles.borrowDigest} title={entry.commandDigest ?? ""}>
+              {t("Agent")} {entry.agentLabel ?? entry.agentKey} {t("请求借用连接")} {shortConn(entry.connectionId)}{entry.commandDigest ? `: ${entry.commandDigest}` : ""}
+            </span>
+            <button type="button" style={panelStyles.btnPrimary} disabled={busyKey === key} onClick={() => decide("approve", entry)}>
+              {busyKey === key ? t("处理中…") : t("同意")}
+            </button>
+            <button type="button" style={panelStyles.btnSecondary} disabled={busyKey === key} onClick={() => decide("reject", entry)}>
+              {t("拒绝")}
+            </button>
+          </div>
+        );
+      })}
+      {permissions.map((entry) => {
+        const key = `revoke:${entry.agentKey}:${entry.connectionId}`;
+        const revoking = entry.status === "revoking";
+        return (
+          <div key={key} style={{ ...panelStyles.borrowRow, ...(revoking ? panelStyles.borrowRowRevoking : {}) }}>
+            <span style={panelStyles.borrowDigest}>
+              {t("Agent")} {entry.agentLabel ?? entry.agentKey} {revoking ? t("借用收回中：") : t("正在借用")} {shortConn(entry.connectionId)}
+            </span>
+            <button
+              type="button"
+              style={panelStyles.btnSecondary}
+              disabled={busyKey === key || revoking}
+              title={revoking
+                ? t("收回中：在途操作结束后该借用自动失效")
+                : t("收回借用（温和收回：在途操作执行完，新操作立即被拒）")}
+              onClick={() => decide("revoke", entry)}
+            >
+              {revoking ? t("收回中…") : t("收回")}
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function BatchDialog({ api, task, onDone }) {
   const [profiles, setProfiles] = useState([]);
   const [selected, setSelected] = useState({});
@@ -1123,6 +1197,22 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
     refreshBatchTasks();
     const timer = setInterval(refreshBatchTasks, 1000);
     return () => clearInterval(timer);
+  }, [api]);
+
+  // The borrow account book (step two): pending request cards and live
+  // permissions. Cheap dedicated poll — a suspended agent call waits on the
+  // operator seeing this card, so a few seconds of latency is the budget.
+  useEffect(() => {
+    let alive = true;
+    const pull = async () => {
+      try {
+        const book = await api.borrowList();
+        if (alive) sshUiSetBorrowBook(book.pending ?? [], book.permissions ?? []);
+      } catch { /* a temporarily unavailable host must not stop later polls */ }
+    };
+    pull();
+    const timer = setInterval(pull, 3000);
+    return () => { alive = false; clearInterval(timer); };
   }, [api]);
 
   // Split panes are sibling trees over one connection list, and the dock kit
@@ -1373,6 +1463,8 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
       </div>
 
       {ui.error && <div style={panelStyles.error}>{ui.error}</div>}
+
+      <BorrowCard api={api} />
 
       <div style={panelStyles.tabs}>
         {[
@@ -1979,6 +2071,10 @@ const panelStyles = {
   batchSection: { display: "flex", flexDirection: "column", gap: 6, padding: "8px 0", borderTop: "1px solid #262b33" },
   batchTitle: { fontSize: 12, color: "#9aa3af" },
   batchNotice: { padding: "6px 10px", fontSize: 12, color: "#ffb86b", background: "rgba(255,184,107,.1)", borderBottom: "1px solid #3a3420", cursor: "pointer", userSelect: "none" },
+  borrowCard: { display: "flex", flexDirection: "column", borderBottom: "1px solid #262b33" },
+  borrowRow: { display: "flex", alignItems: "center", gap: 8, padding: "6px 10px", fontSize: 12, color: "#ffd9a0", background: "rgba(255,184,107,.08)" },
+  borrowRowRevoking: { color: "#9aa3af", background: "transparent" },
+  borrowDigest: { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", userSelect: "none" },
   batchList: { display: "flex", flexDirection: "column", gap: 4, maxHeight: 120, overflowY: "auto" },
   batchItem: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#d7dbe2", cursor: "pointer" },
   pendingModalBackdrop: {

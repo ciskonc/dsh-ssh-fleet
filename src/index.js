@@ -325,6 +325,7 @@ const settingsRecordSchema = z.object({
   // Step two C: how long one exec may sit in a connection's FIFO before it
   // is dropped with queue-timeout (separate from the command's own timeout).
   queueTimeoutMs: z.number().optional(),
+  leaseTimeoutMs: z.number().optional(),
   updatedAt: z.string().optional()
 });
 
@@ -372,7 +373,8 @@ export function loadSettingsRecord(record = {}) {
     disclosureAutoRelease: record.disclosureAutoRelease !== false,
     allowBorrow: record.allowBorrow === true,
     borrowRequestTimeoutMs: normalizeDuration(record.borrowRequestTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 300_000 }),
-    queueTimeoutMs: normalizeDuration(record.queueTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 600_000 })
+    queueTimeoutMs: normalizeDuration(record.queueTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 600_000 }),
+    leaseTimeoutMs: normalizeDuration(record.leaseTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 600_000 })
   };
 }
 
@@ -650,6 +652,13 @@ export default class SshOpsService extends TypertRemoteService {
         }
       }
       this.execKicks.clear();
+      // Parked lease waiters wake with a clean refusal too.
+      for (const sleepers of (this.leaseKicks?.values() ?? [])) {
+        for (const resolve of sleepers) {
+          try { resolve(false); } catch {}
+        }
+      }
+      this.leaseKicks?.clear();
       this.activeConnectionId = null;
       this.pinnedConnections?.clear();
       this.agentScopeStore?.clear();
@@ -741,6 +750,7 @@ export default class SshOpsService extends TypertRemoteService {
       this.allowBorrow = loaded.allowBorrow;
       this.borrowRequestTimeoutMs = loaded.borrowRequestTimeoutMs;
       this.queueTimeoutMs = loaded.queueTimeoutMs;
+      this.leaseTimeoutMs = loaded.leaseTimeoutMs;
       // Materialize the default: the flag is an operator-editable field of
       // ssh_fleet_settings.json, so a record that predates it must gain the
       // explicit "true" on first load after the upgrade — otherwise the
@@ -2524,6 +2534,7 @@ export default class SshOpsService extends TypertRemoteService {
         allowBorrow: this.allowBorrow === true,
         borrowRequestTimeoutMs: this.borrowRequestTimeoutMs,
         queueTimeoutMs: this.queueTimeoutMs,
+        leaseTimeoutMs: this.leaseTimeoutMs,
         // Live borrow permissions the panel can revoke individually, and
         // pending requests it can answer. Both read from the scope module.
         borrowPermissions: this.borrowPermissionSummaries(),
@@ -2560,6 +2571,10 @@ export default class SshOpsService extends TypertRemoteService {
       request.queueTimeoutMs ?? this.queueTimeoutMs,
       { min: 60_000, max: 3_600_000, fallback: 600_000 }
     );
+    const leaseTimeoutMs = normalizeDuration(
+      request.leaseTimeoutMs ?? this.leaseTimeoutMs,
+      { min: 60_000, max: 3_600_000, fallback: 600_000 }
+    );
     // Optional like the policy fields: absent keeps whatever is stored. The
     // panel normally never sends this — profileSave is what moves it — but the
     // explicit path stays honest (null clears back to the root fallback).
@@ -2581,6 +2596,7 @@ export default class SshOpsService extends TypertRemoteService {
         allowBorrow,
         borrowRequestTimeoutMs,
         queueTimeoutMs,
+        leaseTimeoutMs,
         updatedAt: new Date().toISOString()
       }));
     } catch (error) {
@@ -2598,6 +2614,7 @@ export default class SshOpsService extends TypertRemoteService {
     this.allowBorrow = loaded.allowBorrow;
     this.borrowRequestTimeoutMs = loaded.borrowRequestTimeoutMs;
     this.queueTimeoutMs = loaded.queueTimeoutMs;
+    this.leaseTimeoutMs = loaded.leaseTimeoutMs;
     // Decision 55: flipping the switch off gently revokes every live borrow
     // permission, exactly like revoking them one by one. In-flight calls
     // finish; new borrows are refused from now on (see acquireBorrow).
@@ -3532,6 +3549,7 @@ export default class SshOpsService extends TypertRemoteService {
     // Drop the ownership record and every agent default that pointed here,
     // and wake every queued exec with "connection lost" (step two C/F).
     this.cancelExecQueue(request.connectionId);
+    this.kickLeaseWaiters(request.connectionId);
     this.agentScope().forgetConnection(request.connectionId);
     try { conn.client.end(); } catch {}
     for (const hop of conn.hops ?? []) { try { hop.end(); } catch {} }
@@ -4460,14 +4478,20 @@ export default class SshOpsService extends TypertRemoteService {
       const connection = this.connections.get(connectionId);
       if (connection === undefined) return { ok: false, error: fail("no-connection", noConnectionGuidance(connectionId, resourceNames, this.agentAutoConnect)) };
       if (!scope.isOwn(connectionId, agentKey)) {
-        const error = fail("borrow-required", t(`连接 ${this.shortConnectionLabel(connectionId)} 属于对话 ${this.shortConnectionLabel(scope.ownerOf(connectionId))}，不是你建立的。可以申请借用：重试本次调用并保持参数不变，操作者会在 SSH 面板看到你的申请（同意后本次调用继续）；也可以改用自己的连接（省略 connection_id，或新建一条）。`));
-        // Step-two routing metadata for the borrow flow: the tool layer
-        // catches this code and runs acquireBorrow against the target. The
-        // owner key rides along for the same-conversation check; the
-        // user-facing message still names only short labels.
-        error.connectionId = connectionId;
-        error.ownerKey = scope.ownerOf(connectionId);
-        return { ok: false, error };
+        // A granted borrow permission (operator or auto) opens the door:
+        // resolveConnection is the single gate every tool body passes, so a
+        // usable permission must count as "own" here — otherwise the borrow
+        // flow grants and the gate still refuses (deadlock).
+        if (!scope.usablePermissionOf(agentKey, connectionId)) {
+          const error = fail("borrow-required", t(`连接 ${this.shortConnectionLabel(connectionId)} 属于对话 ${this.shortConnectionLabel(scope.ownerOf(connectionId))}，不是你建立的。可以申请借用：重试本次调用并保持参数不变，操作者会在 SSH 面板看到你的申请（同意后本次调用继续）；也可以改用自己的连接（省略 connection_id，或新建一条）。`));
+          // Step-two routing metadata for the borrow flow: the tool layer
+          // catches this code and runs acquireBorrow against the target. The
+          // owner key rides along for the same-conversation check; the
+          // user-facing message still names only short labels.
+          error.connectionId = connectionId;
+          error.ownerKey = scope.ownerOf(connectionId);
+          return { ok: false, error };
+        }
       }
       scope.touch(connectionId);
       return { ok: true, connectionId, connection };
@@ -6754,11 +6778,151 @@ export default class SshOpsService extends TypertRemoteService {
     return { ok: true, connectionId: selected.connectionId };
   }
 
-  /** Send tool input to the explicit or caller's default SSH connection. */
+  /** Send tool input to the explicit or caller's default SSH connection.
+   * Step two D: an agent writing to a BORROWED connection first holds the
+   * connection's write lease — without one the call parks until the lease is
+   * free, the park timeout (the queue timeout clock) or the caller aborts.
+   * The owner's park marks the lease revoking (owner priority, decision S5);
+   * after the third lost run the holder gets a protected window. `releaseLease`
+   * is the give-up path: return the lease without sending anything. */
   async writeCurrentConnection(request) {
     const selected = await this.resolveCallTarget(request.connectionId, request?.agentKey ?? null, request);
     if (!selected.ok) return selected;
-    return this.writeToConnection(selected.connectionId, request.input);
+    const agentKey = request?.agentKey ?? null;
+    if (request.releaseLease === true) {
+      const returned = this.returnWriteLease(selected.connectionId, agentKey);
+      if (!returned) {
+        return { ok: false, error: fail("lease-not-held", t("你当前没有持有该连接的写租约，无需交还。")) };
+      }
+      return { ok: true, value: { written: 0, leaseReleased: true } };
+    }
+    if (isAgentKey(agentKey)) {
+      const scope = this.agentScope();
+      const ownerKey = scope.ownerOf(selected.connectionId);
+      const holder = scope.leaseHolder(selected.connectionId);
+      // Two paths park here (step two D): writing a BORROWED connection
+      // always takes the lease first; the OWNER arriving while a borrower
+      // holds the lease parks too — with owner priority (gentle preemption,
+      // S5) instead of barging in mid-write.
+      const borrowedConnection = ownerKey !== null && ownerKey !== agentKey;
+      const leaseHeldByOther = holder !== null && holder !== agentKey;
+      if (borrowedConnection || leaseHeldByOther) {
+        const gate = await this.acquireWriteLease(selected.connectionId, agentKey, ownerKey, { signal: request?.signal ?? null });
+        if (!gate.ok) return gate;
+      }
+    }
+    // NOTE: `return promise` inside try/finally runs the finally BEFORE the
+    // promise settles (classic JS trap) — the give-back must happen AFTER the
+    // write completes, so await explicitly.
+    let result;
+    try {
+      result = await this.writeToConnection(selected.connectionId, request.input);
+    } finally {
+      this.maybeReturnWriteLease(selected.connectionId, agentKey);
+    }
+    return result;
+  }
+
+  /**
+   * Park until THIS agent holds the borrowed connection's write lease
+   * (step two D). Check-and-grant is one step on every wake. The owner
+   * waiting marks the lease revoking so the borrower hands it back at its
+   * next return point; the third lost run starts the holder's protected
+   * window, inside which the owner just queues like everyone else.
+   */
+  async acquireWriteLease(connectionId, agentKey, ownerKey, { signal = null } = {}) {
+    const scope = this.agentScope();
+    const deadline = Date.now() + (this.queueTimeoutMs ?? 600_000);
+    this.leaseKicks = this.leaseKicks ?? new Map();
+    while (true) {
+      if (signal?.aborted) {
+        return { ok: false, error: fail("lease-wait-cancelled", t("本次写入已取消，不再等待写租约。")) };
+      }
+      const lease = scope.leaseOf(connectionId);
+      // Already mine: nothing to wait for.
+      if (lease !== undefined && lease.holder === agentKey && !scope.leaseExceeded(connectionId)) {
+        return { ok: true };
+      }
+      if (lease === undefined || lease.holder === null || scope.leaseExceeded(connectionId)) {
+        if (lease !== undefined && lease.holder !== null && scope.leaseExceeded(connectionId)) {
+          // The maximum-hold clock ran out: force the handover.
+          scope.releaseLease(connectionId, null);
+          this.kickLeaseWaiters(connectionId);
+        }
+        const acquired = scope.acquireLease(connectionId, agentKey, { maxHoldMs: this.leaseTimeoutMs ?? 600_000 });
+        if (acquired !== null) return { ok: true };
+      } else if (agentKey === ownerKey) {
+        // Owner priority: mark the gentle collection ONCE per wait (each
+        // mark counts one lost run for the holder), unless the holder is
+        // inside its protected window.
+        const holder = scope.leaseOf(connectionId);
+        if (!scope.isLeaseRevoking(connectionId) && !scope.preemptionBlocked(connectionId)) {
+          scope.markLeaseRevoking(connectionId);
+          scope.recordHolderPreempted(connectionId);
+          this.kickLeaseWaiters(connectionId);
+        }
+        if (holder?.holder === agentKey) return { ok: true };
+      }
+      const waitMs = Math.max(deadline - Date.now(), 0);
+      if (waitMs <= 0) {
+        return { ok: false, error: fail("lease-wait-timeout", t(`等待写租约超过 ${Math.round((this.queueTimeoutMs ?? 600_000) / 1000)} 秒，本次写入已取消。可稍后重试，或请拥有者结束其操作。`)) };
+      }
+      scope.leaseWaiterEntered(connectionId);
+      try {
+        const slept = new Promise((resolve) => {
+          const timer = setTimeout(() => resolve(false), waitMs);
+          const list = this.leaseKicks.get(connectionId) ?? [];
+          list.push(() => { clearTimeout(timer); resolve(true); });
+          this.leaseKicks.set(connectionId, list);
+        });
+        const abort = new Promise((resolve) => {
+          if (signal === null || signal === undefined) return;
+          signal.addEventListener("abort", () => resolve(false), { once: true });
+        });
+        const kicked = await Promise.race([slept, abort]);
+        if (signal?.aborted) continue;
+        if (!kicked) {
+          return { ok: false, error: fail("lease-wait-timeout", t(`等待写租约超过 ${Math.round((this.queueTimeoutMs ?? 600_000) / 1000)} 秒，本次写入已取消。可稍后重试，或请拥有者结束其操作。`)) };
+        }
+      } finally {
+        scope.leaseWaiterLeft(connectionId);
+      }
+    }
+  }
+
+  /** Return-point check (decision: 交还点=回提示符+空闲/主动放弃/超时):
+   * hand the lease back when it is being collected, has run past its
+   * maximum, or somebody is parked waiting for it. */
+  maybeReturnWriteLease(connectionId, agentKey) {
+    if (!isAgentKey(agentKey)) return false;
+    const scope = this.agentScope();
+    if (scope.leaseHolder(connectionId) !== agentKey) return false;
+    const owed = scope.isLeaseRevoking(connectionId)
+      || scope.leaseExceeded(connectionId)
+      || scope.leaseWaitingCount(connectionId) > 0;
+    if (!owed) return false;
+    return this.returnWriteLease(connectionId, agentKey);
+  }
+
+  /** Give the write lease back (holder or takeover) and wake the parked
+   * writers. A handover clears the minimum-guarantee protection window. */
+  returnWriteLease(connectionId, agentKey) {
+    const scope = this.agentScope();
+    const released = scope.releaseLease(connectionId, agentKey);
+    if (!released) return false;
+    scope.clearLeaseGuard(connectionId);
+    this.kickLeaseWaiters(connectionId);
+    return true;
+  }
+
+  kickLeaseWaiters(connectionId) {
+    const sleepers = this.leaseKicks?.get(connectionId);
+    if (sleepers === undefined) return;
+    const kicks = sleepers.splice(0, sleepers.length);
+    this.leaseKicks.delete(connectionId);
+    for (const kick of kicks) {
+      try { kick(); } catch {}
+    }
   }
 
   /** Disconnect the explicit or caller's default SSH connection. */

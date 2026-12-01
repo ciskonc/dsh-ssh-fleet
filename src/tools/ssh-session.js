@@ -495,22 +495,36 @@ export function registerSshSessionTools(ctx, service) {
     description: "Send input to your default or the specified SSH terminal, opening it if needed. Use Ctrl-C to interrupt. DSH permissions apply and agent-issued destructive or irreversible commands are blocked.",
     parameters: {
       connection_id: { type: "string", description: "SSH ID from ssh_connect or ssh_list. Default: your own default connection (each agent has its own)." },
-      input: { type: "string", required: true, description: "The input to send, e.g. 'y' to answer a prompt, or 'ls -la' to run a command." },
-      press_enter: { type: "boolean", description: "Default true: append Enter unless input ends with a newline. False: send raw input." }
+      input: { type: "string", description: "The input to send, e.g. 'y' to answer a prompt, or 'ls -la' to run a command. Omit it when release_lease is true." },
+      press_enter: { type: "boolean", description: "Default true: append Enter unless input ends with a newline. False: send raw input." },
+      release_lease: { type: "boolean", description: "Give up the write lease on a borrowed connection instead of sending input. Use this when you are done with a borrowed terminal so its owner gets it back immediately." }
     },
     output: {
       schema: {
         type: "object",
         additionalProperties: false,
         properties: {
-          written: { type: "integer", required: true }
+          written: { type: "integer", required: true },
+          leaseReleased: { type: "boolean" }
         }
       },
       render(args, value) {
+        if (value.leaseReleased === true) return [{ type: "text", text: "Released the write lease; the connection's owner regains it." }];
         return [{ type: "text", text: `Sent ${value.written} bytes to the terminal session.` }];
       }
     },
     async execute(args, exec) {
+      const agentKey = agentKeyOf(exec);
+      // The give-up path (step two D): release the lease, send nothing.
+      if (args.release_lease === true) {
+        const release = await service.writeCurrentConnection({
+          connectionId: args.connection_id,
+          releaseLease: true,
+          agentKey
+        });
+        if (!release.ok) throw new Error(`ssh_write failed: ${release.error.message}`);
+        return release.value;
+      }
       let input = typeof args.input === "string" ? args.input : String(args.input ?? "");
       // The physical Enter key emits a carriage return (\\r). Send that —
       // not a bare \\n — so the input also submits to programs that put the
@@ -519,10 +533,9 @@ export function registerSshSessionTools(ctx, service) {
       // The input must land in a live terminal session. If the target
       // connection has none open, open one first so "write + enter" actually
       // executes instead of silently writing 0 bytes.
-      const agentKey = agentKeyOf(exec);
       const ensure = await service.ensureSessionForWrite(args.connection_id, agentKey);
       if (!ensure.ok) throw new Error(`ssh_write failed: ${ensure.error.message}`);
-      const result = await service.writeCurrentConnection({ connectionId: ensure.connectionId, input, agentKey });
+      const result = await service.writeCurrentConnection({ connectionId: ensure.connectionId, input, agentKey, signal: exec?.signal ?? null });
       if (!result.ok) throw new Error(`ssh_write failed: ${result.error.message}`);
       return result.value;
     }

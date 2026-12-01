@@ -76,6 +76,11 @@ export function createAgentScope() {
   /** connectionId -> [queued entry, …] FIFO (step two; sync-wait metadata only) */
   const queues = new Map();
   let queueSeqCounter = 0;
+  /** connectionId -> parked write-lease waiters (step two D; owner priority) */
+  const leaseWaiters = new Map();
+  /** connectionId -> { runs, guardUntil } — minimum-guarantee bookkeeping
+   * that survives lease handovers (step two D) */
+  const preemptions = new Map();
   /** agentKey -> { working: boolean, at: number } (step two) */
   const workingStates = new Map();
 
@@ -424,16 +429,52 @@ export function createAgentScope() {
     },
 
     /** Minimum-guarantee bookkeeping: count full runs the holder lost to the
-     * owner's preemption. */
-    recordHolderPreempted(connectionId) {
-      const lease = leases.get(connectionId);
-      if (lease === undefined) return false;
-      lease.preemptedRuns += 1;
+     * owner's preemption. Kept PER CONNECTION (not per lease object): the
+     * count must survive handovers — "three consecutive lost RUNS" spans
+     * several lease generations (设计: 连抢 3 次后给不被抢占时段). The third
+     * loss starts a protected window during which the owner's next
+     * preemption requests are declined — the holder finishes in peace. */
+    recordHolderPreempted(connectionId, { at = Date.now(), guardMs = 60_000 } = {}) {
+      const entry = preemptions.get(connectionId) ?? { runs: 0, guardUntil: null };
+      entry.runs += 1;
+      if (entry.runs >= 3) entry.guardUntil = at + guardMs;
+      preemptions.set(connectionId, entry);
       return true;
     },
 
     holderPreemptedRuns(connectionId) {
-      return leases.get(connectionId)?.preemptedRuns ?? 0;
+      return preemptions.get(connectionId)?.runs ?? 0;
+    },
+
+    /** True inside the protected window after the third lost run. */
+    preemptionBlocked(connectionId, now = Date.now()) {
+      const guardUntil = preemptions.get(connectionId)?.guardUntil;
+      return guardUntil !== undefined && guardUntil !== null && guardUntil > now;
+    },
+
+    /** Owner-priority waiting: how many writers are parked on this lease. */
+    leaseWaiterEntered(connectionId) {
+      leaseWaiters.set(connectionId, (leaseWaiters.get(connectionId) ?? 0) + 1);
+    },
+
+    leaseWaiterLeft(connectionId) {
+      const next = (leaseWaiters.get(connectionId) ?? 1) - 1;
+      if (next <= 0) leaseWaiters.delete(connectionId);
+      else leaseWaiters.set(connectionId, next);
+    },
+
+    leaseWaitingCount(connectionId) {
+      return leaseWaiters.get(connectionId) ?? 0;
+    },
+
+    /** Lazy GC at handover points: an EXPIRED window is dropped here; a live
+     * one survives — clearing it at handover would also clear the protection
+     * the third lost run just earned (the handover IS that lost run). */
+    clearLeaseGuard(connectionId, now = Date.now()) {
+      const entry = preemptions.get(connectionId);
+      if (entry !== undefined && entry.guardUntil !== null && entry.guardUntil <= now) {
+        preemptions.delete(connectionId);
+      }
     },
 
     // ── wait queue (step two: sync-wait metadata, never holds a call) ────────
@@ -541,6 +582,8 @@ export function createAgentScope() {
         }
       }
       const droppedLease = leases.delete(connectionId);
+      leaseWaiters.delete(connectionId);
+      preemptions.delete(connectionId);
       const clearedQueue = scope.clearQueue(connectionId);
       return { removed, clearedDefaults, clearedDirectories, clearedPermissions, droppedLease, clearedQueue };
     },
@@ -589,6 +632,8 @@ export function createAgentScope() {
       permissions.clear();
       leases.clear();
       queues.clear();
+      leaseWaiters.clear();
+      preemptions.clear();
       workingStates.clear();
     }
   };

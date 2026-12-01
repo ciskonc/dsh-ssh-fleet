@@ -192,3 +192,141 @@ test("concurrent slots keep the working flag until the LAST one ends", async () 
   await slow;
   assert.equal(service.agentScope().isWorking("agent-1"), false, "only the last slot ending clears it");
 });
+
+// ── step two D: the write lease on a borrowed connection ────────────────────
+
+function makeLeaseService() {
+  const service = makeService({ connections: [["c1", connection("c1")]] });
+  service.agentScope().setOwner("c1", "owner-1");
+  service.execOnConnection = async () => { throw new Error("execs are not leased"); };
+  return service;
+}
+
+test("S5 owner priority: the borrower's write finishes, the lease hands over, the owner writes", async () => {
+  const service = makeLeaseService();
+  const scope = service.agentScope();
+
+  // The borrower holds the lease and is mid-write (the write body parks).
+  assert.notEqual(scope.acquireLease("c1", "borrower-1", { maxHoldMs: 600000 }), null);
+  let releaseBorrower = null;
+  service.writeToConnection = (connectionId, input) => {
+    if (releaseBorrower === null) {
+      return new Promise((resolve) => { releaseBorrower = () => resolve({ ok: true, value: { written: 1 } }); });
+    }
+    return { ok: true, value: { written: 1 } };
+  };
+  const borrowerWrite = service.writeCurrentConnection({ connectionId: "c1", input: "tail -f app.log\r", agentKey: "borrower-1" });
+  await sleep(5);
+
+  // The owner arrives: its park marks the lease revoking (gentle preemption).
+  const ownerWrite = service.writeCurrentConnection({ connectionId: "c1", input: "systemctl status app\r", agentKey: "owner-1" });
+  await sleep(10);
+  assert.equal(scope.isLeaseRevoking("c1"), true, "the owner's wait flags gentle collection");
+  assert.equal(scope.holderPreemptedRuns("c1"), 1, "the lost run is booked for the minimum guarantee");
+  assert.equal(scope.leaseHolder("c1"), "borrower-1", "in-flight work is NOT interrupted");
+
+  // The borrower's write finishes: its return point hands the lease over and
+  // the parked owner wakes, acquires, and completes.
+  releaseBorrower();
+  const borrowerResult = await borrowerWrite;
+  assert.equal(borrowerResult.value.written, 1);
+  const ownerResult = await ownerWrite;
+  assert.equal(ownerResult.value.written, 1, "the owner's write went through after the handover");
+  assert.equal(scope.leaseHolder("c1"), "owner-1", "the owner holds it when nobody else waits");
+});
+
+test("minimum guarantee: after the third lost run the holder's window is protected", async () => {
+  const service = makeLeaseService();
+  const scope = service.agentScope();
+  assert.notEqual(scope.acquireLease("c1", "borrower-1", { maxHoldMs: 600000 }), null);
+
+  // Three full preemption cycles.
+  for (let round = 1; round <= 3; round++) {
+    const owner = service.writeCurrentConnection({ connectionId: "c1", input: `owner-${round}\r`, agentKey: "owner-1" });
+    await sleep(5);
+    service.returnWriteLease("c1", "borrower-1");
+    await owner;
+    // The owner's own return point releases (nobody waits, but a fresh owner
+    // write in the next round parks again — hand it back to keep the cycles clean).
+    service.returnWriteLease("c1", "owner-1");
+    assert.notEqual(scope.acquireLease("c1", "borrower-1", { maxHoldMs: 600000 }), null, `round ${round}: the borrower re-acquires`);
+  }
+  assert.equal(scope.holderPreemptedRuns("c1"), 3, "three lost runs booked");
+  assert.equal(scope.preemptionBlocked("c1"), true, "the protected window is live");
+
+  // The fourth owner arrival cannot preempt: it just waits out the queue
+  // timeout (short here) and returns honestly.
+  service.queueTimeoutMs = 40;
+  const fourth = service.writeCurrentConnection({ connectionId: "c1", input: "owner-4\r", agentKey: "owner-1" });
+  const result = await fourth;
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, "lease-wait-timeout", "inside the protected window the owner waits like anyone");
+  assert.equal(scope.isLeaseRevoking("c1"), false, "no preemption was marked inside the window");
+});
+
+test("maximum hold: an expired lease is taken over at the next write", async () => {
+  const service = makeLeaseService();
+  const scope = service.agentScope();
+  assert.notEqual(scope.acquireLease("c1", "borrower-1", { at: Date.now() - 700000, maxHoldMs: 600000 }), null);
+  assert.equal(scope.leaseExceeded("c1"), true, "the hold clock has run out");
+
+  service.writeToConnection = () => ({ ok: true, value: { written: 2 } });
+  const result = await service.writeCurrentConnection({ connectionId: "c1", input: "whoami\r", agentKey: "borrower-2" });
+  assert.equal(result.ok, true, "the expired lease does not block the next writer");
+  assert.equal(scope.leaseHolder("c1"), "borrower-2", "force handover, then the fresh writer holds");
+});
+
+test("release_lease: the borrower gives the lease back without sending input", async () => {
+  const service = makeLeaseService();
+  const scope = service.agentScope();
+  service.writeToConnection = () => { throw new Error("nothing must be written"); };
+  assert.notEqual(scope.acquireLease("c1", "borrower-1"), null);
+  const result = await service.writeCurrentConnection({ connectionId: "c1", releaseLease: true, agentKey: "borrower-1" });
+  assert.equal(result.ok, true);
+  assert.equal(result.value.leaseReleased, true);
+  assert.equal(result.value.written, 0);
+  assert.equal(scope.leaseHolder("c1"), null, "the owner regains an unheld lease");
+  const again = await service.writeCurrentConnection({ connectionId: "c1", releaseLease: true, agentKey: "borrower-1" });
+  assert.equal(again.ok, false);
+  assert.equal(again.error.code, "lease-not-held", "giving up twice is an honest error");
+});
+
+test("own and panel writes never touch the lease", async () => {
+  const service = makeService({ connections: [["c1", connection("c1")]] });
+  const scope = service.agentScope();
+  scope.setOwner("c1", "owner-1");
+  service.writeToConnection = () => ({ ok: true, value: { written: 3 } });
+  const own = await service.writeCurrentConnection({ connectionId: "c1", input: "own\r", agentKey: "owner-1" });
+  assert.equal(own.ok, true, "the owner writes without a lease");
+  assert.equal(scope.leaseHolder("c1"), null, "no lease was taken for an own connection");
+  const panel = await service.writeCurrentConnection({ connectionId: "c1", input: "panel\r", agentKey: null });
+  assert.equal(panel.ok, true, "the panel writes without a lease");
+  assert.equal(scope.leaseHolder("c1"), null);
+});
+
+test("a parked lease waiter wakes when the holder gives the lease back", async () => {
+  const service = makeLeaseService();
+  const scope = service.agentScope();
+  assert.notEqual(scope.acquireLease("c1", "borrower-1"), null);
+  const waiter = service.writeCurrentConnection({ connectionId: "c1", input: "late\r", agentKey: "borrower-2" });
+  await sleep(10);
+  assert.equal(scope.leaseWaitingCount("c1"), 1, "one writer is parked");
+  service.returnWriteLease("c1", "borrower-1");
+  const result = await waiter;
+  assert.equal(result.ok, true, "the parked writer woke, acquired, and wrote");
+  assert.equal(scope.leaseHolder("c1"), "borrower-2");
+});
+
+test("aborting a parked lease waiter cancels the write", async () => {
+  const service = makeLeaseService();
+  const scope = service.agentScope();
+  assert.notEqual(scope.acquireLease("c1", "borrower-1"), null);
+  const controller = new AbortController();
+  const waiter = service.writeCurrentConnection({ connectionId: "c1", input: "late\r", agentKey: "borrower-2", signal: controller.signal });
+  await sleep(10);
+  controller.abort();
+  const result = await waiter;
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, "lease-wait-cancelled");
+  assert.equal(scope.leaseHolder("c1"), "borrower-1", "the holder is untouched");
+});

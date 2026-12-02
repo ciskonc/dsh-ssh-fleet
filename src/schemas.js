@@ -199,7 +199,15 @@ export const agentSettingsSaveRequestSchema = z.object({
   defaultUsername: z.string().max(128).nullable().optional(),
   // Optional: absent keeps the stored switch.
   disclosureEnabled: z.boolean().optional(),
-  disclosureAutoRelease: z.boolean().optional()
+  disclosureAutoRelease: z.boolean().optional(),
+  // Borrow settings block (step two H). These MUST be listed here: the wire
+  // boundary zod-parses the request and SILENTLY STRIPS keys absent from this
+  // schema, so a missing field means the panel saves old values forever with
+  // no error (0.6.0 regression: the allow-borrow switch was a no-op).
+  allowBorrow: z.boolean().optional(),
+  borrowRequestTimeoutMs: z.number().optional(),
+  queueTimeoutMs: z.number().optional(),
+  leaseTimeoutMs: z.number().optional()
 });
 
 // ── progressive tool disclosure (goal ⑤; operator-only RPC) ─────────────────

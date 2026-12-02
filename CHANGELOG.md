@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 - 2026-12-02
+
+- 修复设置页「允许借用」开关保存无效（0.6.0 回归）：`agentSettingsSave` 的 wire 请求 schema（`agentSettingsSaveRequestSchema`）漏登记 `allowBorrow` / `borrowRequestTimeoutMs` / `queueTimeoutMs` / `leaseTimeoutMs` 四个字段，宿主 strict codec 的 zod 边界解析把未知键**静默剥除**——请求校验"通过"、handler 恒用旧值保存、面板开关弹回原状态，全程零报错。现四个字段补进 schema，超时分钟数可正常保存；开关关闭时的许可收回行为不受本缺陷影响（决策路径原本就读旧值）。回归用例固化在 `test/agent-connect.mjs`（模拟 wire 边界的键存活断言 + 开/关往返；已在缺陷版本上证红、修复版本上证绿）。
+
 ## 0.6.0 - 2026-12-01
 
 - 多 Agent 连接归属第二步：「借用」机制完整落地。Agent 可以申请借用其他对话建立的 SSH 连接：「允许借用」开关开启时自动授予并留痕提醒；开关关闭且调用方来自连接拥有者同一对话、主 Agent 空闲时直接授予；其余情况在 SSH 面板挂出申请条（命令前 80 字符脱敏摘要），操作者同意（带授权指纹）或拒绝后调用继续或取消；等待默认 5 分钟超时自动撤申请。同一 Agent 只允许 1 个待批申请、同一连接最多 3 个待批。

@@ -202,6 +202,45 @@ function connection(id, overrides = {}) {
   assert.equal(agentSettingsResultSchema.safeParse({ ok: true, value: wire }).success, true);
 }
 
+// ── allow-borrow settings survive the WIRE boundary (0.6.0 regression) ──────
+{
+  // Regression: agentSettingsSaveRequestSchema lacked the four borrow fields,
+  // so the host's strict codec zod-parsed the request and SILENTLY STRIPPED
+  // them — the panel saved old values forever with no error. These cases call
+  // the service through a simulated wire boundary (safeParse first, then only
+  // the parsed data), the same path the real gateway takes.
+  const borrowRequest = {
+    allowBorrow: true,
+    borrowRequestTimeoutMs: 300_000,
+    queueTimeoutMs: 600_000,
+    leaseTimeoutMs: 600_000
+  };
+  const parsed = agentSettingsSaveRequestSchema.safeParse(borrowRequest);
+  assert.equal(parsed.success, true);
+  for (const key of Object.keys(borrowRequest)) {
+    assert.equal(key in parsed.data, true, `wire schema must keep "${key}" — a stripped key is a silent no-op`);
+  }
+
+  const service = makeService();
+  assert.equal((await service.agentSettingsGet()).value.allowBorrow, false, "default off");
+
+  // Through the wire boundary: flip on, verify the effective value and storage.
+  const on = await service.agentSettingsSave(parsed.data);
+  assert.equal(on.ok, true);
+  assert.equal(on.value.allowBorrow, true);
+  assert.equal((await service.agentSettingsGet()).value.allowBorrow, true);
+  assert.equal(service.settingsTable.stored.allowBorrow, true, "the switch survives a host restart via storage");
+
+  // Flip back off through the same boundary.
+  const off = await service.agentSettingsSave(agentSettingsSaveRequestSchema.parse({ allowBorrow: false }));
+  assert.equal(off.value.allowBorrow, false);
+  assert.equal(service.settingsTable.stored.allowBorrow, false);
+
+  // An absent field keeps the stored value (documented semantics).
+  const kept = await service.agentSettingsSave(agentSettingsSaveRequestSchema.parse({ agentAutoConnect: true }));
+  assert.equal(kept.value.allowBorrow, false);
+}
+
 // ── profileSave auto-remembers the last-used username (issue #36 feedback) ──
 {
   const profiles = [];

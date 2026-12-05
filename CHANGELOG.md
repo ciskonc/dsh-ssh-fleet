@@ -1,7 +1,8 @@
 # Changelog
 
-## 0.6.1 - 2026-12-02
+## 0.6.1 - 2026-12-06
 
+- 修复 SCP 对 Windows 远端盘符/UNC 路径的引号缺陷：Windows OpenSSH 未设 `DefaultShell` 时 sshd 用 cmd.exe 执行服务端 `scp` 命令，而 cmd 与 MSVC CRT 都不把单引号当 quoting——`scpCommand` 的 POSIX 单引号包裹让 `scp.exe` 收到带引号的路径字面量，对实际存在的文件报 `No such file or directory`，代理侧表现为 `unsupported SCP file header`。现按路径形态分流：盘符（`C:\`、`C:/`）与 UNC（`\\srv\share`）——POSIX 路径不可能呈现的形态——改用双引号，其余保持 POSIX 单引号；Windows 形态下尾分隔符拒绝（CRT 反斜杠加收尾引号歧义）。cmd 双引号内 `%VAR%` 仍会展开，属已文档化局限。断言固化在 `test/scp.mjs`（7 组引号分流用例）。
 - 修复设置页「允许借用」开关保存无效（0.6.0 回归）：`agentSettingsSave` 的 wire 请求 schema（`agentSettingsSaveRequestSchema`）漏登记 `allowBorrow` / `borrowRequestTimeoutMs` / `queueTimeoutMs` / `leaseTimeoutMs` 四个字段，宿主 strict codec 的 zod 边界解析把未知键**静默剥除**——请求校验"通过"、handler 恒用旧值保存、面板开关弹回原状态，全程零报错。现四个字段补进 schema，超时分钟数可正常保存；开关关闭时的许可收回行为不受本缺陷影响（决策路径原本就读旧值）。回归用例固化在 `test/agent-connect.mjs`（模拟 wire 边界的键存活断言 + 开/关往返；已在缺陷版本上证红、修复版本上证绿）。
 
 ## 0.6.0 - 2026-12-01

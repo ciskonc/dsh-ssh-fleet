@@ -20,6 +20,19 @@ assert.equal(scpCommand("f", "/tmp/a'b.txt"), "scp -f -- '/tmp/a'\\''b.txt'");
 assert.throws(() => scpCommand("f", "/tmp/a\nb"), /line breaks/);
 assert.throws(() => scpCommand("x", "/tmp/a"), /unsupported/);
 
+// Windows-shaped paths ride double quotes: cmd.exe (the Windows OpenSSH
+// DefaultShell) does not strip single quotes, so scp.exe would otherwise see
+// a quoted literal and miss files that exist.
+assert.equal(scpCommand("f", "C:/Users/Gamer/manifest.csv"), 'scp -f -- "C:/Users/Gamer/manifest.csv"');
+assert.equal(scpCommand("t", "C:\\Users\\Gamer\\out.bin"), 'scp -t -- "C:\\Users\\Gamer\\out.bin"');
+assert.equal(scpCommand("f", "\\\\srv\\share\\data.txt"), 'scp -f -- "\\\\srv\\share\\data.txt"');
+// POSIX paths keep single quotes; mixed-shape inputs stay untouched.
+assert.equal(scpCommand("f", "/tmp/x.txt"), "scp -f -- '/tmp/x.txt'");
+assert.equal(scpCommand("t", "srv/data.bin"), "scp -t -- 'srv/data.bin'");
+// A Windows path ending in a separator would collide with the closing quote under CRT rules.
+assert.throws(() => scpCommand("f", "C:/Users/Gamer/dir/"), /path separator/);
+assert.throws(() => scpCommand("f", "\\\\srv\\share\\dir\\"), /path separator/);
+
 // Upload: server ACKs channel open, file header, and final NUL marker.
 {
   let writes = 0;

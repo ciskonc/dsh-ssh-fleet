@@ -13,13 +13,37 @@ import { shellQuote } from "./safety.js";
 
 const CONTROL_CHAR_RE = /[\0\r\n]/;
 const DEFAULT_SCP_TIMEOUT_MS = 120000;
+// Windows-shaped remote paths: drive letter (`C:\x`, `C:/x`) or UNC (`\\srv\share`).
+const WINDOWS_REMOTE_PATH_RE = /^(?:[A-Za-z]:[\\/]|[\\/]{2})/;
+
+/**
+ * Quote a remote path for the scp server-side command line. POSIX remotes get
+ * the usual single quotes. Windows OpenSSH hands the command to cmd.exe (its
+ * default DefaultShell), which does not strip single quotes — scp.exe would
+ * receive a quoted literal and report "No such file or directory" for files
+ * that exist. Windows-shaped paths (drive letter / UNC, a shape POSIX paths
+ * cannot have) switch to double quotes, honored by both cmd.exe and the MSVC
+ * CRT that tokenizes scp.exe's argv. `%VAR%` still expands under cmd even
+ * inside quotes; that is a documented limitation, not a quoting bug.
+ */
+export function scpShellQuote(remotePath) {
+  if (WINDOWS_REMOTE_PATH_RE.test(remotePath)) {
+    // Windows filenames cannot contain '"', and a trailing separator would
+    // collide with the closing quote under CRT rules — reject both shapes.
+    if (remotePath.endsWith("\\") || remotePath.endsWith("/")) {
+      throw new Error("SCP remote path must not end with a path separator");
+    }
+    return `"${remotePath.replace(/"/g, '\\"')}"`;
+  }
+  return shellQuote(remotePath);
+}
 
 export function scpCommand(direction, remotePath) {
   if (typeof remotePath !== "string" || remotePath.length === 0 || CONTROL_CHAR_RE.test(remotePath)) {
     throw new Error("SCP remote path must be non-empty and contain no NUL or line breaks");
   }
   if (direction !== "f" && direction !== "t") throw new Error(`unsupported SCP direction: ${direction}`);
-  return `scp -${direction} -- ${shellQuote(remotePath)}`;
+  return `scp -${direction} -- ${scpShellQuote(remotePath)}`;
 }
 
 export function scpFileName(remotePath) {

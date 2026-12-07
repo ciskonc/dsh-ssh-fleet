@@ -21,7 +21,7 @@ import { getDisplaySettings, subscribeDisplaySettings } from "./terminal-display
 import { terminalTheme, subscribeHostTheme, getHostTheme } from "./terminal-display/theme.js";
 import { isMacPlatform, runFind, searchResultLabel, searchShortcutLabel, searchShortcutMatches } from "./terminal-search.js";
 import { XTERM_CSS } from "./xterm-css.js";
-import { getSshUiSnapshot, useSshUi, sshUiSetActiveConnection, sshUiSetBusy, sshUiSetConnections, sshUiSetError, sshUiSetFeatures, sshUiAnnounceAgentConnections, sshUiSetBorrowBook } from "./store.js";
+import { getSshUiSnapshot, useSshUi, sshUiSetActiveConnection, sshUiSetBusy, sshUiSetConnections, sshUiSetError, sshUiSetFeatures, sshUiAnnounceAgentConnections, sshUiSetBorrowBook, sshUiSetOwnershipPending } from "./store.js";
 import { IconRobot16 } from "./IconRobot16.jsx";
 import { SshFiles } from "./SshFiles.jsx";
 import { SshTunnels } from "./SshTunnels.jsx";
@@ -1015,6 +1015,54 @@ function BorrowCard({ api }) {
   );
 }
 
+/**
+ * The ownership confirm gate's operator surface (step two F decision 5; the
+ * panel UI itself arrived in 0.6.2 — until then the RPCs were dangling and an
+ * agent blocked by ownership-unconfirmed had no clickable way out). One row
+ * per profile that had an agent owner when the plugin last restarted; one
+ * click clears the stale record so the agent can re-bind. An empty list
+ * renders nothing.
+ */
+function OwnershipCard({ api }) {
+  const ui = useSshUi();
+  const [busy, setBusy] = useState(false);
+  const pending = ui.ownershipPending ?? [];
+  const refresh = async () => {
+    try {
+      const book = await api.ownershipPendingList();
+      sshUiSetOwnershipPending(book.pending ?? []);
+    } catch { /* the poll effect refreshes on its next tick anyway */ }
+  };
+  const confirm = async (payload) => {
+    setBusy(true);
+    try { await api.ownershipConfirm(payload); } catch { /* the refreshed list is the honest state */ }
+    await refresh();
+    setBusy(false);
+  };
+  if (pending.length === 0) return null;
+  const endpoint = (row) => `${row.username ? `${row.username}@` : ""}${row.host ?? "?"}${row.port ? `:${row.port}` : ""}`;
+  return (
+    <div style={panelStyles.borrowCard} data-dsh-ssh-fleet-ownership-pending={pending.map((row) => row.profileId).join(",")}>
+      {pending.map((row) => (
+        <div key={row.profileId} style={panelStyles.borrowRow}>
+          <span style={panelStyles.borrowDigest}>
+            {t("归属待确认")}：{row.profileName ?? endpoint(row)}（{endpoint(row)}）—— {t("重启前由")} {row.staleOwnerLabel ?? row.staleOwnerKey} {t("建立；确认后 Agent 才能重新绑定该服务器。")}
+          </span>
+          <button type="button" style={panelStyles.btnPrimary} disabled={busy} onClick={() => confirm({ profileId: row.profileId })}>
+            {busy ? t("处理中…") : t("确认归属")}
+          </button>
+        </div>
+      ))}
+      {pending.length > 1 && (
+        <div style={panelStyles.borrowRow}>
+          <span style={panelStyles.borrowDigest}>{t(`共 ${pending.length} 台服务器的归属待确认。`)}</span>
+          <button type="button" style={panelStyles.btnSecondary} disabled={busy} onClick={() => confirm({ all: true })}>{t("全部确认")}</button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function BatchDialog({ api, task, onDone }) {
   const [profiles, setProfiles] = useState([]);
   const [selected, setSelected] = useState({});
@@ -1209,6 +1257,12 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
         const book = await api.borrowList();
         if (alive) sshUiSetBorrowBook(book.pending ?? [], book.permissions ?? []);
       } catch { /* a temporarily unavailable host must not stop later polls */ }
+      try {
+        // Same 3s cadence as the borrow book: the ownership card rides along
+        // so a restart-stale profile shows up within one tick (0.6.2).
+        const ownership = await api.ownershipPendingList();
+        if (alive) sshUiSetOwnershipPending(ownership.pending ?? []);
+      } catch { /* the next tick retries */ }
     };
     pull();
     const timer = setInterval(pull, 3000);
@@ -1405,25 +1459,43 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
    * Panel action "设为我的默认连接" (step two H, design: 连接上的按钮). The
    * panel has no conversation context of its own, so the target agent comes
    * from the host: exactly one RUNNING root agent gets picked automatically —
-   * the operator is looking at that conversation. Any other shape (none
-   * running, several roots running) refuses with guidance instead of
-   * guessing. Pointing at a foreign connection is allowed: the borrow flow
-   * gates the agent's next call, pointing is not using.
+   * the operator is looking at that conversation. Any other shape opens the
+   * explicit picker (0.6.2): the old "refuse with guidance" path deadlocked
+   * real sessions, because an agent thinking, searching or waiting on a
+   * question is alive but not running a fleet exec tool, so the working
+   * probe never lit up and the refusal could never clear. Pointing at a
+   * foreign connection is allowed: the borrow flow gates the agent's next
+   * call, pointing is not using.
    */
+  const [defaultTargetPicker, setDefaultTargetPicker] = useState(null);
+  const confirmDefaultTarget = async (agent) => {
+    const connectionId = defaultTargetPicker?.connectionId;
+    setDefaultTargetPicker(null);
+    if (!connectionId) return;
+    try {
+      await api.setDefaultConnectionForAgent(agent.agentKey, connectionId);
+      sshUiSetError(null);
+      await refreshConnections(api);
+    } catch (error) {
+      sshUiSetError(t(`设为默认连接失败：${error?.message ?? String(error)}`));
+    }
+  };
   const setAsDefaultConnection = async (connectionId) => {
     try {
       const { agents } = await api.agentsList();
-      const runningRoots = (agents ?? []).filter((agent) => !agent.isSubagent && agent.running);
-      if (runningRoots.length !== 1) {
-        sshUiSetError(runningRoots.length === 0
-          ? t("无法确定目标 Agent：当前没有正在工作的对话。请先让目标对话开始工作，再点「设为默认连接」。")
-          : t("当前有多个正在工作的对话，无法自动确定目标 Agent；请只保留目标对话在工作状态后重试。"));
+      const roots = (agents ?? []).filter((agent) => !agent.isSubagent);
+      if (roots.length === 0) {
+        sshUiSetError(t("没有可指派的对话：当前没有任何活跃对话。"));
         return;
       }
-      const target = runningRoots[0];
-      await api.setDefaultConnectionForAgent(target.agentKey, connectionId);
-      sshUiSetError(null);
-      await refreshConnections(api);
+      const runningRoots = roots.filter((agent) => agent.running);
+      if (runningRoots.length === 1) {
+        await api.setDefaultConnectionForAgent(runningRoots[0].agentKey, connectionId);
+        sshUiSetError(null);
+        await refreshConnections(api);
+        return;
+      }
+      setDefaultTargetPicker({ connectionId, agents: roots });
     } catch (error) {
       sshUiSetError(t(`设为默认连接失败：${error?.message ?? String(error)}`));
     }
@@ -1535,7 +1607,33 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
 
       {ui.error && <div style={panelStyles.error}>{ui.error}</div>}
 
+      <OwnershipCard api={api} />
+
       <BorrowCard api={api} />
+
+      {defaultTargetPicker !== null && (
+        <div style={panelStyles.dialogBackdrop} role="dialog" aria-label={t("选择目标对话")} onClick={() => setDefaultTargetPicker(null)}>
+          <div style={panelStyles.dialog} onClick={(event) => event.stopPropagation()}>
+            <div style={panelStyles.dialogTitle}>{t("选择目标对话")}</div>
+            <span style={panelStyles.temporaryTitle}>{t("无法自动确定目标（没有或多个对话正在工作）；请点选要把该连接设为默认连接的对话。空闲对话同样可以选。")}</span>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: "50vh", overflowY: "auto" }}>
+              {defaultTargetPicker.agents.map((agent) => (
+                <button
+                  key={agent.agentKey}
+                  type="button"
+                  style={panelStyles.btnSecondary}
+                  onClick={() => { void confirmDefaultTarget(agent); }}
+                >
+                  {agent.label}{agent.running ? t("（工作中）") : t("（空闲）")}
+                </button>
+              ))}
+            </div>
+            <div style={panelStyles.dialogActions}>
+              <button type="button" style={panelStyles.btnSecondary} onClick={() => setDefaultTargetPicker(null)}>{t("取消")}</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <div style={panelStyles.tabs}>
         {[

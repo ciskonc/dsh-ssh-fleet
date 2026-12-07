@@ -972,8 +972,6 @@ export const en = {
   "排队超时分钟数": "Queue timeout in minutes",
   "租约最长持有分钟数": "Max lease hold in minutes",
   "数值在保存时自动收敛到插件允许的范围（各 1–60 分钟）。借用与排队不设数量上限；面板始终显示前 3 个等待者。": "Values are clamped to the plugin's allowed range on save (1–60 minutes each). Borrowing and queueing have no cap; the panel always shows the first three waiters.",
-  "无法确定目标 Agent：当前没有正在工作的对话。请先让目标对话开始工作，再点「设为默认连接」。": "Cannot pick the target agent: no conversation is currently working. Start the target conversation, then click “set as default connection”.",
-  "当前有多个正在工作的对话，无法自动确定目标 Agent；请只保留目标对话在工作状态后重试。": "Several conversations are working, so the target agent cannot be picked automatically; leave only the target conversation working and retry.",
   "设为默认连接失败：${message}": "Failed to set the default connection: ${message}",
   "设为当前工作对话主 Agent 的默认连接；指向别人的连接时，Agent 后续调用会走借用流程（操作者批准后生效）。": "Sets the default connection of the working conversation's root agent. Pointing at someone else's connection routes the agent's next calls through the borrow flow (effective once approved).",
   "把 ${name} 设为默认连接": "Set ${name} as the default connection",
@@ -1020,9 +1018,25 @@ export const en = {
   // ── Reminders, reconnect and restart semantics (step two F) ────────────────
   "你建立的连接 ${connection} 刚被同一宿主上的某个 Agent 借用。授权与许可可在 SSH 面板查看或收回；本条提醒不会唤醒你的会话。": "One of your connections (${connection}) has just been borrowed by an agent on this host. Grants and permissions can be reviewed or revoked in the SSH panel; this notice does not wake your session.",
   "该连接在等待借用确认期间断开，本次调用已取消；请稍后重试或改用自己的连接。": "The connection dropped while the borrow confirmation was pending and this call was cancelled; retry later or use your own connection.",
-  "服务器「${name}」在上次插件重启前由某个 Agent 建立连接；需要操作者在 SSH 面板确认归属后，Agent 才能再次使用该服务器。": "The server \"${name}\" had a connection opened by an agent before the last plugin restart; an operator must confirm its ownership in the SSH panel before agents may use it again.",
+  "服务器「${name}」在上次插件重启前由某个 Agent 建立连接，归属待操作者确认，暂时无法绑定为自己的默认连接。": "The server \"${name}\" had a connection opened by an agent before the last plugin restart; ownership is pending operator confirmation, so it cannot be bound as your default connection yet.",
+  "出路（任选其一）：": "Ways out (pick either):",
+  "1. 请操作者在 SSH 面板的「归属待确认」卡片点「确认归属」，然后重试 ssh_connect_profile \"${name}\"。": "1. Ask the operator to click \"Confirm ownership\" on the SSH panel's ownership-pending card, then retry ssh_connect_profile \"${name}\".",
+  "操作者已开着该服务器的连接：${label}（id: ${id}）。不必新建：在 ssh_exec / scp_upload 等调用里直接带 connection_id: \"${id}\" 即可借用（操作者批准后可用）。": "The operator already has a live connection to this server: ${label} (id: ${id}). No need to open a new one — pass connection_id: \"${id}\" in ssh_exec / scp_upload and other tool calls to borrow it (usable once the operator approves).",
+  "操作者当前没有开着该服务器的连接；请操作者在 SSH 面板确认归属（或手动连接一次），然后重试。": "The operator has no live connection to this server right now; ask them to confirm ownership in the SSH panel (or connect once manually), then retry.",
   "请指定要确认归属的服务器（profileId 或 connectionId），或 all: true 全部确认。": "Name the server whose ownership to confirm (profileId or connectionId), or pass all: true to confirm every pending one.",
   // ── Single-session hosts and the usage log (step two G) ────────────────────
   "该服务器已被操作者标记为「单会话主机」：同一资源同时只能保持一条登录会话。": "This server is ticked as a single-session host: one saved resource may keep only one login session at a time.",
-  "请不要再新建连接；让 Agent 在调用里带上现有连接的 connection_id 走借用流程（操作者在 SSH 面板批准后生效）。": "Do not open another connection; have the agent name the existing connection_id so the call goes through the borrow flow (effective once the operator approves it in the SSH panel)."
+  "请不要再新建连接；让 Agent 在调用里带上现有连接的 connection_id 走借用流程（操作者在 SSH 面板批准后生效）。": "Do not open another connection; have the agent name the existing connection_id so the call goes through the borrow flow (effective once the operator approves it in the SSH panel).",
+  // ── Ownership card and default-target picker (0.6.2) ───────────────────────
+  "归属待确认": "Ownership pending confirmation",
+  "重启前由": "was owned before the restart by",
+  "建立；确认后 Agent 才能重新绑定该服务器。": ". Confirm it to let the agent re-bind this server.",
+  "确认归属": "Confirm ownership",
+  "共 ${pending.length} 台服务器的归属待确认。": "${pending.length} servers are waiting for ownership confirmation.",
+  "全部确认": "Confirm all",
+  "没有可指派的对话：当前没有任何活跃对话。": "No conversation to point at: there are no active conversations.",
+  "选择目标对话": "Pick the target conversation",
+  "无法自动确定目标（没有或多个对话正在工作）；请点选要把该连接设为默认连接的对话。空闲对话同样可以选。": "Cannot auto-pick a target (zero or several conversations are working); click the conversation that should get this connection as its default. Idle conversations can be picked too.",
+  "（工作中）": " (working)",
+  "（空闲）": " (idle)"
 };

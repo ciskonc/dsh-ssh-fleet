@@ -370,6 +370,39 @@ function connection(id, overrides = {}) {
   assert.equal(failedPty.agentScope().defaultConnectionOf("agent-x"), undefined, "a failed connect leaves no default behind");
 }
 
+// ── ownership-unconfirmed: a way out, with the operator's connection id ─────
+{
+  // staleOwnership hit (decision 5): an agent may not re-bind a profile whose
+  // pre-restart ownership is unconfirmed. The error must carry the guidance
+  // (the 归属待确认 card) and — when the operator has a live connection to
+  // that server — its connection id, so the agent can borrow instead of
+  // deadlocking on a wall with no next move (0.6.2).
+  const profileId = "11111111-1111-1111-1111-111111111111";
+  const stale = new Map([[profileId, { ownerKey: "agent-old", at: "2026-12-01T00:00:00.000Z" }]]);
+
+  const withLive = makeService({
+    agentAutoConnect: true,
+    connections: [["conn-live1", connection("conn-live1", { profileId })]]
+  });
+  withLive.staleOwnership = new Map(stale);
+  const liveHit = await withLive.agentConnectProfile({ resource: "dev", agentKey: "agent-new" });
+  assert.equal(liveHit.ok, false);
+  assert.equal(liveHit.error.code, "ownership-unconfirmed");
+  assert.match(liveHit.error.message, /connection_id: "/, "the guidance names the borrowable connection_id");
+  assert.match(liveHit.error.message, /归属待确认/);
+  assert.match(liveHit.error.message, /conn-live1/, "with a live connection the message carries the id itself");
+  assert.equal(liveHit.staleOwnerKey, "agent-old");
+
+  const withoutLive = makeService({ agentAutoConnect: true });
+  withoutLive.staleOwnership = new Map(stale);
+  const noLiveHit = await withoutLive.agentConnectProfile({ resource: "dev", agentKey: "agent-new" });
+  assert.equal(noLiveHit.ok, false);
+  assert.equal(noLiveHit.error.code, "ownership-unconfirmed");
+  assert.match(noLiveHit.error.message, /归属待确认/);
+  assert.match(noLiveHit.error.message, /操作者当前没有开着该服务器的连接/, "no live connection: the message says so explicitly");
+  assert.doesNotMatch(noLiveHit.error.message, /connection_id: "/, "nothing to borrow: no connection id is named");
+}
+
 // ── agent tool contract: output schemas accept the real service literals ────
 // Same guard as #23: one undeclared field and DSH rejects the whole result.
 {

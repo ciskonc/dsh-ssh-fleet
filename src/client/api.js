@@ -514,6 +514,20 @@ export class SshApi {
     return this.call("setDefaultConnectionForAgent", { agentKey, connectionId });
   }
 
+  /**
+   * Ownership confirm gate (step two F): profiles an agent owned before the
+   * last plugin restart wait for the operator's confirmation; this lists
+   * them (0.6.2 — the RPC existed since F but no panel UI ever called it).
+   */
+  ownershipPendingList() {
+    return this.call("ownershipPendingList", {});
+  }
+
+  /** Confirm one pending profile (by profileId or a live connectionId) or all. */
+  ownershipConfirm(payload) {
+    return this.call("ownershipConfirm", payload ?? {});
+  }
+
   // ── Known-hosts management (operator only) ────────────────────────────────
 
   listKnownHosts() {

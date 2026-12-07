@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.2 - 2026-12-07
+
+- 归属确认 UI 全链补齐：SSH 面板新增「归属待确认」卡片（`OwnershipCard`），渲染插件重启前遗留的无主连接清单（服务器名/主机/前归属者），支持逐台「确认归属」与多条时的一键「全部确认」；借用 3s 轮询搭车拉取待确认清单，重启后无需手动刷新。客户端新增 `ownershipPendingList` / `ownershipConfirm` 两个 RPC 方法；服务端 `ownershipPendingList` 返回形态对齐 `resultSchema({ pending: [...] })`（与 `borrowList` 一致的结果信封，面板消费 `book.pending`），修复 0.6.0 起该 RPC 悬空、重启后归属确认无 UI 入口的断链。
+- 修复「设为默认连接」的 working 探针死锁：恰好 1 个工作中的对话时仍自动指派；零个或多个候选时不再依赖不可靠的 working 探针（探针等待曾造成面板死锁），改为弹出「选择目标对话」显式选择器（逐个标注工作中/空闲，空闲同样可选），没有任何活跃对话时明确报「没有可指派的对话」。0.6.0 引入的「指向他人连接走借用流程」语义不变。
+- `ownership-unconfirmed` 报错从单句拒绝改为多行出路指引：说明服务器「${name}」归属待操作者确认的状态，指引操作者在面板「归属待确认」卡片点「确认归属」；操作者开着该服务器的连接时直接带出连接标签与 id（`connection_id: "…"` 在 ssh_exec / scp_upload 等调用里直接借用，无需等确认），无活跃连接时明说并给出「面板确认或手动连一次」两条路——修掉报错无行动指引导致的 agent 停滞死锁。
+- 工具描述纪律：`ssh_connect` 工具描述与其 auth 参数补凭据红线（认证失败一次即停手，不要换密码重试——连续失败会触发主机侧锁定）；`ssh_connect_profile` 的 resource 参数补资源名查证指引（先 `ssh_list` detail:'full' 查名再调，保存名常为 IP 字面量，不要猜）。
+- i18n 同步：英文文案补齐归属卡片与目标选择器全部新增键（含全角标点逐字对齐）；`npm run i18n:extract` missing / unwrapped 清零，既存孤儿清单无新增。
+
 ## 0.6.1 - 2026-12-06
 
 - 修复 SCP 对 Windows 远端盘符/UNC 路径的引号缺陷：Windows OpenSSH 未设 `DefaultShell` 时 sshd 用 cmd.exe 执行服务端 `scp` 命令，而 cmd 与 MSVC CRT 都不把单引号当 quoting——`scpCommand` 的 POSIX 单引号包裹让 `scp.exe` 收到带引号的路径字面量，对实际存在的文件报 `No such file or directory`，代理侧表现为 `unsupported SCP file header`。现按路径形态分流：盘符（`C:\`、`C:/`）与 UNC（`\\srv\share`）——POSIX 路径不可能呈现的形态——改用双引号，其余保持 POSIX 单引号；Windows 形态下尾分隔符拒绝（CRT 反斜杠加收尾引号歧义）。cmd 双引号内 `%VAR%` 仍会展开，属已文档化局限。断言固化在 `test/scp.mjs`（7 组引号分流用例）。

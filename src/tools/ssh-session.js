@@ -281,7 +281,7 @@ export function registerSshSessionTools(ctx, service) {
 
   ctx.tools.register(defineTool({
     name: "ssh_connect",
-    description: "Open an SSH connection in the right-side terminal and make it YOUR default connection. Each agent has its own default connection; this one belongs to you and no other agent routes through it.",
+    description: "Open an SSH connection in the right-side terminal and make it YOUR default connection. Each agent has its own default connection; this one belongs to you and no other agent routes through it. Credentials come from the operator or the host credential store — never guess them. If authentication fails ONCE, stop: do not retry with other passwords or usernames; ask the operator, or use ssh_connect_profile with a saved resource instead.",
     parameters: {
       host: { type: "string", required: true, description: "Remote hostname or IP address." },
       port: { type: "integer", description: "SSH port, defaults to 22." },
@@ -290,7 +290,7 @@ export function registerSshSessionTools(ctx, service) {
         type: "object",
         required: true,
         additionalProperties: false,
-        description: "Authentication. Either {kind: 'password', password} or {kind: 'key', privateKey, passphrase?}.",
+        description: "Authentication. Either {kind: 'password', password} or {kind: 'key', privateKey, passphrase?}. Only credentials the operator gave you; one failed attempt means stop and ask, never cycle passwords.",
         properties: {
           kind: { type: "string", enum: ["password", "key"], required: true },
           password: { type: "string" },
@@ -344,7 +344,7 @@ export function registerSshSessionTools(ctx, service) {
     name: "ssh_connect_profile",
     description: "Open a saved server by name as a NEW connection of your own and make it YOUR default connection; it appears in the right-side terminal. Each agent opens its own connection — an already-open connection for the same server is never reused (reused is always false). Requires AI auto-connect. If disabled, ask the operator to connect. Never fall back to ssh_connect with credentials from chat.",
     parameters: {
-      resource: { type: "string", required: true, description: "The saved resource's name as shown by ssh_list (e.g. 'dev', 'prod'), or its profile id. A unique partial name is accepted; unknown or ambiguous names fail with the list of available resources." }
+      resource: { type: "string", required: true, description: "The saved resource's name as shown by ssh_list (e.g. 'dev', 'prod'), or its profile id. A unique partial name is accepted; unknown or ambiguous names fail with the list of available resources. Saved names are often the raw host/IP literal — check ssh_list detail:'full' first instead of guessing a name." }
     },
     output: {
       schema: {

@@ -211,6 +211,23 @@ function makeRegistry(entries) {
   assert.equal(scope.defaultConnectionOf(STRANGER), CONN2);
 }
 
+// ── 0.6.2: ownership card and default-target picker contract ─────────────────
+{
+  const api = await readFile(new URL("../src/client/api.js", import.meta.url), "utf8");
+  assert.match(api, /ownershipPendingList\s*\(/, "client/api.js exposes ownershipPendingList");
+  assert.match(api, /ownershipConfirm\s*\(/, "client/api.js exposes ownershipConfirm");
+
+  const panel = await readFile(new URL("../src/client/SshPanel.jsx", import.meta.url), "utf8");
+  assert.match(panel, /function OwnershipCard/, "the panel defines the OwnershipCard component");
+  assert.match(panel, /data-dsh-ssh-fleet-ownership-pending/, "the ownership card carries its data marker");
+  assert.match(panel, /defaultTargetPicker/, "the default-target picker state exists");
+  assert.equal(
+    panel.includes("无法确定目标 Agent：当前没有正在工作的对话"),
+    false,
+    "the old working-probe copy is retired (zero/multiple candidates now open the picker)"
+  );
+}
+
 // ── the placeholder copy is retired (占位文案退役) ─────────────────────────────
 {
   const sources = [

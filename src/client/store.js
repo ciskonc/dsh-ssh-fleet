@@ -20,7 +20,10 @@ let snapshot = {
   // decision (approve/reject); active permissions can be revoked
   // (温和收回). Panes render the request card from this.
   borrowPending: [],
-  borrowPermissions: []
+  borrowPermissions: [],
+  // Ownership confirm gate (step two F, panel UI added in 0.6.2): profiles
+  // whose agent owner survived a plugin restart wait for one click here.
+  ownershipPending: []
 };
 
 const listeners = new Set();
@@ -124,4 +127,9 @@ export function sshUiSetError(error) {
 /** Replace the borrow account book (pending requests + active grants). */
 export function sshUiSetBorrowBook(pending, permissions) {
   set({ borrowPending: Array.isArray(pending) ? pending : [], borrowPermissions: Array.isArray(permissions) ? permissions : [] });
+}
+
+/** Replace the ownership-pending rows (profiles awaiting confirm after restart). */
+export function sshUiSetOwnershipPending(rows) {
+  set({ ownershipPending: Array.isArray(rows) ? rows : [] });
 }

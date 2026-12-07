@@ -3031,7 +3031,20 @@ export default class SshOpsService extends TypertRemoteService {
     // session the previous instance left behind.
     if (isAgentKey(agentKey) && this.staleOwnership?.has(resolved.profileId)) {
       const stale = this.staleOwnership?.get(resolved.profileId);
-      return { ok: false, error: fail("ownership-unconfirmed", t(`服务器「${resolved.name}」在上次插件重启前由某个 Agent 建立连接；需要操作者在 SSH 面板确认归属后，Agent 才能再次使用该服务器。`)), staleOwnerKey: stale?.ownerKey ?? null };
+      // Guidance, not just a wall (0.6.2: the qwen-strata deadlock showed an
+      // agent stops here forever when the message names no next move). The
+      // operator's live connection for this profile is the immediate way
+      // forward: borrowing needs no confirmation gate at all.
+      const live = [...this.connections.values()].find((connection) => connection.profileId === resolved.profileId);
+      const liveLine = live
+        ? t(`操作者已开着该服务器的连接：${this.shortConnectionLabel(live.id)}（id: ${live.id}）。不必新建：在 ssh_exec / scp_upload 等调用里直接带 connection_id: "${live.id}" 即可借用（操作者批准后可用）。`)
+        : t("操作者当前没有开着该服务器的连接；请操作者在 SSH 面板确认归属（或手动连接一次），然后重试。");
+      return { ok: false, error: fail("ownership-unconfirmed", [
+        t(`服务器「${resolved.name}」在上次插件重启前由某个 Agent 建立连接，归属待操作者确认，暂时无法绑定为自己的默认连接。`),
+        t("出路（任选其一）："),
+        t(`1. 请操作者在 SSH 面板的「归属待确认」卡片点「确认归属」，然后重试 ssh_connect_profile "${resolved.name}"。`),
+        `2. ${liveLine}`
+      ].join("\n")), staleOwnerKey: stale?.ownerKey ?? null };
     }
     // Always a fresh physical connection: never reuse another agent's (or
     // even one's own) live connection for the same profile.
@@ -6991,7 +7004,9 @@ export default class SshOpsService extends TypertRemoteService {
         liveConnectionId: live?.id ?? null
       });
     }
-    return rows;
+    // Result-envelope shape, matching borrowList: the descriptor schema is
+    // resultSchema({ pending: [...] }), and the panel consumes book.pending.
+    return { ok: true, value: { pending: rows } };
   }
 
   /** Gentle revocation of every live borrow permission (decision 55: flipping

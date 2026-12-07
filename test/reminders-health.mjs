@@ -281,7 +281,9 @@ function makeRemindersService({ registry = null, stale = [], timeoutMs = 60_000 
 {
   const service = makeRemindersService({ stale: [[PROFILE, { ownerKey: OWNER, at: "2026-12-01T00:00:00.000Z" }]] });
   service.connections.set(CONN, connection(CONN, { profileId: PROFILE }));
-  const rows = service.ownershipPendingList();
+  const listed = service.ownershipPendingList();
+  assert.equal(listed.ok, true, "the pending list answers in the result envelope (0.6.2, matching borrowList)");
+  const rows = listed.value.pending;
   assert.equal(rows.length, 1);
   assert.equal(rows[0].profileId, PROFILE);
   assert.equal(rows[0].profileName, "manjaro-test");

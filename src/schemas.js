@@ -127,8 +127,11 @@ export const connectionInfoSchema = z.object({
   agentSession: z.boolean().optional(),
   agentRevealId: z.string().optional(),
   // Ownership/status (multi-agent scoping). All optional; absent for an
-  // unowned connection. `owner` is a short agent label, never a title.
+  // unowned connection. `owner` is a short agent label, never a title;
+  // `ownerTitle` is the owning conversation's title when the host's
+  // session-title service has one (operator panel only).
   owner: z.string().optional(),
+  ownerTitle: z.string().optional(),
   ownerWorking: z.boolean().nullable().optional(),
   restrictedHost: z.boolean().optional(),
   lastUsedAt: z.string().optional(),
@@ -313,6 +316,9 @@ export const agentsListResultSchema = resultSchema(z.object({
   agents: z.array(z.object({
     agentKey: z.string(),
     label: z.string(),
+    // Conversation title when the host session-title service has one;
+    // the target picker prefers it over the bare agent-xxxx label.
+    title: z.string().optional(),
     isSubagent: z.boolean(),
     running: z.boolean()
   }))

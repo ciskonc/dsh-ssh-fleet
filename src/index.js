@@ -4534,6 +4534,24 @@ export default class SshOpsService extends TypertRemoteService {
     return this.shortConnectionLabel(agentKey).replace("#", "agent-");
   }
 
+  /**
+   * The conversation title behind an agent key, or null when unknown. The
+   * host's log-backed session-title service (`ctx.sessionTitle`) is the
+   * source and `agent.session` is already in hand wherever this is used.
+   * Panel-facing only: decision 51 keeps conversation titles out of
+   * agent-facing views (`ssh_list`); the operator's panel is not an agent
+   * surface, and "agent-25c48cd1" alone told the operator nothing.
+   */
+  agentTitle(agentKey) {
+    try {
+      const agent = this.ctx?.agents?.get?.(agentKey);
+      const title = this.ctx?.sessionTitle?.get?.(agent?.session)?.title;
+      return typeof title === "string" && title.length > 0 ? title : null;
+    } catch {
+      return null;
+    }
+  }
+
   /** Whether an agent's owner is currently working. Step two wires the
    * working counter (exec-queue enter/leave) into this feed. */
   agentWorkingState(agentKey) {
@@ -4552,6 +4570,8 @@ export default class SshOpsService extends TypertRemoteService {
     const fields = { restrictedHost: false };
     if (owner !== null) {
       fields.owner = this.shortConnectionLabel(owner).replace("#", "agent-");
+      const ownerTitle = this.agentTitle(owner);
+      if (ownerTitle !== null) fields.ownerTitle = ownerTitle;
       fields.ownerWorking = this.agentWorkingState(owner);
     }
     if (lastUsedAt !== null) {
@@ -7039,9 +7059,14 @@ export default class SshOpsService extends TypertRemoteService {
     if (agents !== undefined && agents !== null && typeof agents.entries === "function") {
       for (const [agentKey, agent] of agents.entries()) {
         const header = agent?.session?.header ?? {};
+        const title = this.agentTitle(agentKey);
         rows.push({
           agentKey,
           label: this.shortAgentLabel(agentKey),
+          // Operator-facing conversation title (see agentTitle): the picker
+          // and borrow cards show the real conversation name when the host
+          // service has one, instead of a bare agent-xxxx key tail.
+          ...(title !== null ? { title } : {}),
           isSubagent: header.origin === "subagent",
           running: (agent?.status ?? "idle") === "running"
         });

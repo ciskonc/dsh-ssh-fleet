@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.3 - 2026-12-07
+
+- 浏览器渲染 E2E（收口"没有测试经过 UI 渲染"盲区）：新增 `test/panel-render.mjs`——以 jsdom 实际 mount 从 `src/client/SshPanel.jsx` 整图 esbuild bundle 出的组件，覆盖 `OwnershipCard`（挂载自动拉取待确认清单 → 渲染卡片带服务器名与端点 → 确认发送 `{ profileId }` → 刷新后卡片消失）与 `DefaultTargetPickerDialog`（有对话标题时优先显示标题并隐藏裸 agent 键、无标题回退标签、点选交付完整 agent 对象、取消按钮与遮罩点击均可退出）。`@xterm/*` 以 ESM stub 替身（jsdom 无 canvas；stub 必须是 ESM——CJS stub 的 `module.exports` 会在 bundle 出口之后执行并把它整体覆盖，这正是首版报 "Element type is invalid: got undefined" 的原因）。测试已进 `npm test` 清单（CI build 三平台自动执行）。
+- 目标选择决策抽纯函数：`setAsDefaultConnection` 的三态判定提取为 `src/client/default-target.js` 的 `pickDefaultTarget(agents)`（auto / picker / empty），配套 `test/default-target.mjs` 十个用例锁死 0.6.2 契约——恰好 1 个工作中的对话自动指派；单空闲对话、零运行或多运行时一律弹显式选择器且名单只含根对话（空闲可点选）；子 Agent 永不成为目标持有者。0.6.2 的 working 探针死锁从此在纯函数层有回归闸。
+- 归属徽标 tooltip 显示归属对话：服务端新增 `agentTitle(agentKey)`（宿主 log-backed 会话标题服务 `ctx.sessionTitle.get(agent.session).title`），`connectionScopeFields` 携带 `ownerTitle`、`agentsList` 每行携带 `title`（宿主有标题时才有值；面板是操作者面，不受"对话标题不进 Agent 视图"约束）；面板蓝色机器人徽标悬浮从"由 Agent（agent-xxxx）建立"升级为"由对话「实际对话名」（agent-xxxx）建立"，aria-label 同步。
+- 「设为默认连接」按钮可读性：图标字符 ⌖ 改为文字按钮「设默认」（en "Set default"），tooltip 语义随 0.6.2 的"指向当前对话的默认连接"更新。
+- `DefaultTargetPickerDialog` 抽为具名导出组件（弹层 JSX 与 `setAsDefaultConnection` 解耦），选择列表同样优先显示对话标题。
+- `OwnershipCard` 挂载即拉取一次待确认清单：插件重启后无需等其他动作触发，卡片自动出现。
+
 ## 0.6.2 - 2026-12-07
 
 - 归属确认 UI 全链补齐：SSH 面板新增「归属待确认」卡片（`OwnershipCard`），渲染插件重启前遗留的无主连接清单（服务器名/主机/前归属者），支持逐台「确认归属」与多条时的一键「全部确认」；借用 3s 轮询搭车拉取待确认清单，重启后无需手动刷新。客户端新增 `ownershipPendingList` / `ownershipConfirm` 两个 RPC 方法；服务端 `ownershipPendingList` 返回形态对齐 `resultSchema({ pending: [...] })`（与 `borrowList` 一致的结果信封，面板消费 `book.pending`），修复 0.6.0 起该 RPC 悬空、重启后归属确认无 UI 入口的断链。

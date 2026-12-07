@@ -32,6 +32,7 @@ import { availableCommandSnippets, expandSnippet, loadCommandSnippets, matchingC
 import { createTerminalPool } from "./terminal-pool.js";
 import { createTerminalThemeWatcher } from "./terminal-theme.js";
 import { clampFontSize, createWheelZoom, loadTerminalFontSize, saveTerminalFontSize } from "./terminal-zoom.js";
+import { pickDefaultTarget } from "./default-target.js";
 import { TIER_ORDER, execPolicyLabel, execPolicyLooseningDetail } from "./exec-policy-ui.js";
 import {
   DEFAULT_VIEW_ID,
@@ -1023,7 +1024,7 @@ function BorrowCard({ api }) {
  * click clears the stale record so the agent can re-bind. An empty list
  * renders nothing.
  */
-function OwnershipCard({ api }) {
+export function OwnershipCard({ api }) {
   const ui = useSshUi();
   const [busy, setBusy] = useState(false);
   const pending = ui.ownershipPending ?? [];
@@ -1033,6 +1034,11 @@ function OwnershipCard({ api }) {
       sshUiSetOwnershipPending(book.pending ?? []);
     } catch { /* the poll effect refreshes on its next tick anyway */ }
   };
+  // Pull the pending book on mount: after a plugin restart nothing else
+  // seeds the store, so without this the card (and its only path back to a
+  // bindable connection) stays hidden until some other action refills it.
+  // Deliberately mount-only ([]); refresh re-runs after every confirm.
+  useEffect(() => { void refresh(); }, []);
   const confirm = async (payload) => {
     setBusy(true);
     try { await api.ownershipConfirm(payload); } catch { /* the refreshed list is the honest state */ }
@@ -1059,6 +1065,37 @@ function OwnershipCard({ api }) {
           <button type="button" style={panelStyles.btnSecondary} disabled={busy} onClick={() => confirm({ all: true })}>{t("全部确认")}</button>
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * The explicit target picker for "set as default connection" (0.6.2 deadlock
+ * fix). Rendered whenever the auto-pick is ambiguous: zero or several running
+ * root conversations. Exported for the render tests (test/panel-render.mjs).
+ */
+export function DefaultTargetPickerDialog({ agents, onPick, onCancel }) {
+  return (
+    <div style={panelStyles.dialogBackdrop} role="dialog" aria-label={t("选择目标对话")} onClick={onCancel}>
+      <div style={panelStyles.dialog} onClick={(event) => event.stopPropagation()}>
+        <div style={panelStyles.dialogTitle}>{t("选择目标对话")}</div>
+        <span style={panelStyles.temporaryTitle}>{t("无法自动确定目标（没有或多个对话正在工作）；请点选要把该连接设为默认连接的对话。空闲对话同样可以选。")}</span>
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: "50vh", overflowY: "auto" }}>
+          {(agents ?? []).map((agent) => (
+            <button
+              key={agent.agentKey}
+              type="button"
+              style={panelStyles.btnSecondary}
+              onClick={() => onPick(agent)}
+            >
+              {agent.title || agent.label}{agent.running ? t("（工作中）") : t("（空闲）")}
+            </button>
+          ))}
+        </div>
+        <div style={panelStyles.dialogActions}>
+          <button type="button" style={panelStyles.btnSecondary} onClick={onCancel}>{t("取消")}</button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -1483,19 +1520,18 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   const setAsDefaultConnection = async (connectionId) => {
     try {
       const { agents } = await api.agentsList();
-      const roots = (agents ?? []).filter((agent) => !agent.isSubagent);
-      if (roots.length === 0) {
+      const decision = pickDefaultTarget(agents);
+      if (decision.mode === "empty") {
         sshUiSetError(t("没有可指派的对话：当前没有任何活跃对话。"));
         return;
       }
-      const runningRoots = roots.filter((agent) => agent.running);
-      if (runningRoots.length === 1) {
-        await api.setDefaultConnectionForAgent(runningRoots[0].agentKey, connectionId);
+      if (decision.mode === "auto") {
+        await api.setDefaultConnectionForAgent(decision.agent.agentKey, connectionId);
         sshUiSetError(null);
         await refreshConnections(api);
         return;
       }
-      setDefaultTargetPicker({ connectionId, agents: roots });
+      setDefaultTargetPicker({ connectionId, agents: decision.agents });
     } catch (error) {
       sshUiSetError(t(`设为默认连接失败：${error?.message ?? String(error)}`));
     }
@@ -1541,8 +1577,12 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
                   style={panelStyles.agentBadge}
                   data-dsh-ssh-fleet-agent-owner={conn.owner}
                   role="img"
-                  title={t("此连接由 Agent 建立，是该 Agent 的默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。")}
-                  aria-label={t("由 Agent 建立")}
+                  title={conn.ownerTitle
+                    ? t(`由对话「${conn.ownerTitle}」（${conn.owner}）建立，是该对话 Agent 的默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。`)
+                    : t(`由 Agent（${conn.owner}）建立，是其默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。`)}
+                  aria-label={conn.ownerTitle
+                    ? t(`由对话「${conn.ownerTitle}」建立`)
+                    : t(`由 Agent ${conn.owner} 建立`)}
                 >
                   <IconRobot16 size={15} />
                 </span>
@@ -1573,10 +1613,10 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
                 type="button"
                 style={panelStyles.setDefaultBtn}
                 onClick={() => { void setAsDefaultConnection(conn.connectionId); }}
-                title={t("设为当前工作对话主 Agent 的默认连接；指向别人的连接时，Agent 后续调用会走借用流程（操作者批准后生效）。")}
+                title={t("把当前对话的默认连接指向此服务器；指向别人建立的连接时，Agent 后续调用会走借用流程（操作者批准后生效）。")}
                 aria-label={t(`把 ${conn.name || conn.host} 设为默认连接`)}
               >
-                ⌖
+                {t("设默认")}
               </button>
               <button
                 type="button"
@@ -1612,27 +1652,11 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
       <BorrowCard api={api} />
 
       {defaultTargetPicker !== null && (
-        <div style={panelStyles.dialogBackdrop} role="dialog" aria-label={t("选择目标对话")} onClick={() => setDefaultTargetPicker(null)}>
-          <div style={panelStyles.dialog} onClick={(event) => event.stopPropagation()}>
-            <div style={panelStyles.dialogTitle}>{t("选择目标对话")}</div>
-            <span style={panelStyles.temporaryTitle}>{t("无法自动确定目标（没有或多个对话正在工作）；请点选要把该连接设为默认连接的对话。空闲对话同样可以选。")}</span>
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: "50vh", overflowY: "auto" }}>
-              {defaultTargetPicker.agents.map((agent) => (
-                <button
-                  key={agent.agentKey}
-                  type="button"
-                  style={panelStyles.btnSecondary}
-                  onClick={() => { void confirmDefaultTarget(agent); }}
-                >
-                  {agent.label}{agent.running ? t("（工作中）") : t("（空闲）")}
-                </button>
-              ))}
-            </div>
-            <div style={panelStyles.dialogActions}>
-              <button type="button" style={panelStyles.btnSecondary} onClick={() => setDefaultTargetPicker(null)}>{t("取消")}</button>
-            </div>
-          </div>
-        </div>
+        <DefaultTargetPickerDialog
+          agents={defaultTargetPicker.agents}
+          onPick={(agent) => { void confirmDefaultTarget(agent); }}
+          onCancel={() => setDefaultTargetPicker(null)}
+        />
       )}
 
       <div style={panelStyles.tabs}>
@@ -2109,17 +2133,17 @@ const panelStyles = {
     alignItems: "center",
     justifyContent: "center",
     flex: "none",
-    width: 18,
     height: 18,
     marginRight: 2,
-    padding: 0,
+    padding: "0 6px",
     borderRadius: 4,
     border: "1px solid transparent",
     background: "transparent",
     color: "var(--dsh-ssh-fleet-muted, #8b93a1)",
     cursor: "pointer",
-    fontSize: 12,
-    lineHeight: "16px"
+    fontSize: 11,
+    lineHeight: "16px",
+    whiteSpace: "nowrap"
   },
   serverTabLabel: {
     background: "transparent",

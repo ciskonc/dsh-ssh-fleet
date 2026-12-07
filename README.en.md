@@ -6,7 +6,7 @@
 
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![DSH](https://img.shields.io/badge/DeepSeek%20Harness-plugin-blue)
-![version](https://img.shields.io/badge/version-0.6.0-blue)
+![version](https://img.shields.io/badge/version-0.6.1-blue)
 [![dsh.so risk](https://www.dsh.so/badge/dsh-ssh-fleet.svg)](https://www.dsh.so/artifact/dsh-ssh-fleet/)
 [![dsh.so install · dsh 0.2.2-rc.1](https://cdn.dsh.so/badge/install/dsh-ssh-fleet@0.2.2-rc.1.svg)](https://www.dsh.so/artifact/dsh-ssh-fleet/?ref=badge-install)
 [![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/ciskonc/dsh-ssh-fleet)
@@ -125,7 +125,7 @@ Local `link:`, Git, and archive installations do not display the host's registry
 ### From GitHub
 
 ```bash
-dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.5.0
+dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.6.1
 ```
 
 The git channel installs source; the `prepare` hook runs `npm run build` during install to produce the `lib/` entry files, so no manual build is needed. **Note: pnpm ≥ 10 blocks dependency build scripts by default** — if the SSH tab does not appear after restart, check `node_modules/dsh-ssh-fleet/lib/` as described in [INSTALL.md](INSTALL.md) step 3: if it is missing, the build was blocked; run `npm install && npm run build` inside that package directory (or allowlist `dsh-ssh-fleet` in the profile's pnpm `onlyBuiltDependencies`) and restart.
@@ -140,14 +140,14 @@ Open any session, click the top **SSH** tab, and use the right-side panel to con
 
 ### From a release archive
 
-Download `dsh-ssh-fleet-0.5.0.tgz` from [GitHub Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases/tag/v0.5.0), then:
+Download `dsh-ssh-fleet-0.6.1.tgz` from [GitHub Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases/tag/v0.6.1), then:
 
 ```bash
-dsh plugin --profile web add /path/to/dsh-ssh-fleet-0.5.0.tgz
+dsh plugin --profile web add /path/to/dsh-ssh-fleet-0.6.1.tgz
 dsh web
 ```
 
-`dsh-ssh-fleet-0.5.0.zip` is for offline review or further development; extract it and run `npm install` in the directory (the build runs automatically).
+`dsh-ssh-fleet-0.6.1.zip` is for offline review or further development; extract it and run `npm install` in the directory (the build runs automatically).
 
 ## Usage
 
@@ -270,8 +270,8 @@ Pushing a `vX.Y.Z` tag that matches `package.json.version` runs tests, builds th
 
 Artifacts are written to `release/`:
 
-- `dsh-ssh-fleet-0.5.0.tgz`: installable directly by DSH.
-- `dsh-ssh-fleet-0.5.0.zip`: full offline source archive.
+- `dsh-ssh-fleet-0.6.1.tgz`: installable directly by DSH.
+- `dsh-ssh-fleet-0.6.1.zip`: full offline source archive.
 
 ## License
 

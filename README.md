@@ -6,7 +6,7 @@
 
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![DSH](https://img.shields.io/badge/DeepSeek%20Harness-plugin-blue)
-![version](https://img.shields.io/badge/version-0.6.0-blue)
+![version](https://img.shields.io/badge/version-0.6.1-blue)
 [![dsh.so risk](https://www.dsh.so/badge/dsh-ssh-fleet.svg)](https://www.dsh.so/artifact/dsh-ssh-fleet/)
 [![dsh.so install · dsh 0.2.2-rc.1](https://cdn.dsh.so/badge/install/dsh-ssh-fleet@0.2.2-rc.1.svg)](https://www.dsh.so/artifact/dsh-ssh-fleet/?ref=badge-install)
 [![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/ciskonc/dsh-ssh-fleet)
@@ -130,7 +130,7 @@ dsh plugin --profile web add dsh-ssh-fleet
 ### 从 GitHub 安装
 
 ```bash
-dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.5.0
+dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.6.1
 ```
 
 git 渠道装的是源码，安装期由 `prepare` 钩子自动执行 `npm run build` 生成入口 `lib/`，无需手动构建。**注意：pnpm ≥ 10 默认拦截依赖包的构建脚本**——若重启后 SSH 标签未出现，按 [INSTALL.md](INSTALL.md) 第 3 步检查 `node_modules/dsh-ssh-fleet/lib/`：缺失说明构建被拦，进入该包目录执行 `npm install && npm run build`（或在该 profile 的 pnpm 配置 `onlyBuiltDependencies` 中放行 `dsh-ssh-fleet`）后重启即可。
@@ -145,14 +145,14 @@ dsh web
 
 ### 从发布压缩包安装
 
-从 [GitHub Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases/tag/v0.5.0) 下载 `dsh-ssh-fleet-0.5.0.tgz` 后：
+从 [GitHub Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases/tag/v0.6.1) 下载 `dsh-ssh-fleet-0.6.1.tgz` 后：
 
 ```bash
-dsh plugin --profile web add /path/to/dsh-ssh-fleet-0.5.0.tgz
+dsh plugin --profile web add /path/to/dsh-ssh-fleet-0.6.1.tgz
 dsh web
 ```
 
-`dsh-ssh-fleet-0.5.0.zip` 适用于离线审阅或二次开发；解压后在目录中执行 `npm install`（构建自动完成）。
+`dsh-ssh-fleet-0.6.1.zip` 适用于离线审阅或二次开发；解压后在目录中执行 `npm install`（构建自动完成）。
 
 ## 使用方式
 
@@ -275,8 +275,8 @@ npm run pack:release
 
 生成物位于 `release/`：
 
-- `dsh-ssh-fleet-0.5.0.tgz`：可直接被 DSH 安装。
-- `dsh-ssh-fleet-0.5.0.zip`：完整离线源码包。
+- `dsh-ssh-fleet-0.6.1.tgz`：可直接被 DSH 安装。
+- `dsh-ssh-fleet-0.6.1.zip`：完整离线源码包。
 
 ## 许可
 

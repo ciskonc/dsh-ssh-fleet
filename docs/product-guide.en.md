@@ -6,7 +6,7 @@
 
 > Drive your servers from the DSH main conversation while keeping a real interactive terminal on the right — plus file management, port forwarding, database access, and multi-server batch execution, all in one plugin.
 
-**Version 0.5.0** · MIT License · [GitHub repository](https://github.com/ciskonc/dsh-ssh-fleet) · [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases)
+**Version 0.6.1** · MIT License · [GitHub repository](https://github.com/ciskonc/dsh-ssh-fleet) · [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases)
 
 ---
 
@@ -75,7 +75,7 @@ dsh plugin --profile web add dsh-ssh-fleet
 **GitHub channel**:
 
 ```bash
-dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.5.0
+dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.6.1
 ```
 
 The GitHub channel installs source and builds automatically during install. Note that pnpm ≥ 10 blocks build scripts of dependencies by default — if the SSH tab does not appear after a restart, go into `node_modules/dsh-ssh-fleet/`, run `npm install && npm run build`, and restart (see [INSTALL.md](../INSTALL.md) for details).
@@ -297,4 +297,4 @@ Omitting `connection_id` / `db_connection_id` targets the currently active conne
 
 ---
 
-*This document matches v0.5.0; for the fine detail consult the [README](../README.en.md) and the [CHANGELOG](../CHANGELOG.md).*
+*This document matches v0.6.1; for the fine detail consult the [README](../README.en.md) and the [CHANGELOG](../CHANGELOG.md).*

@@ -135,6 +135,8 @@ const expectedPackedFiles = [
   "scripts/build-host.mjs",
   "scripts/bump-readme.mjs",
   "scripts/gen-xterm-css.mjs",
+  // 0.6.4: release-time smoke that checks injected messages against the real host's admission.
+  "scripts/host-admission-smoke.mjs",
   "scripts/i18n-codemod.mjs",
   "scripts/i18n-extract.mjs",
   "scripts/i18n-pr26-zh.dict.mjs",

@@ -6,7 +6,7 @@
 
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![DSH](https://img.shields.io/badge/DeepSeek%20Harness-plugin-blue)
-![version](https://img.shields.io/badge/version-0.6.3-blue)
+![version](https://img.shields.io/badge/version-0.6.4-blue)
 [![dsh.so risk](https://www.dsh.so/badge/dsh-ssh-fleet.svg)](https://www.dsh.so/artifact/dsh-ssh-fleet/)
 [![dsh.so install · dsh 0.2.2-rc.1](https://cdn.dsh.so/badge/install/dsh-ssh-fleet@0.2.2-rc.1.svg)](https://www.dsh.so/artifact/dsh-ssh-fleet/?ref=badge-install)
 [![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/ciskonc/dsh-ssh-fleet)
@@ -125,7 +125,7 @@ Local `link:`, Git, and archive installations do not display the host's registry
 ### From GitHub
 
 ```bash
-dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.6.3
+dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.6.4
 ```
 
 The git channel installs source; the `prepare` hook runs `npm run build` during install to produce the `lib/` entry files, so no manual build is needed. **Note: pnpm ≥ 10 blocks dependency build scripts by default** — if the SSH tab does not appear after restart, check `node_modules/dsh-ssh-fleet/lib/` as described in [INSTALL.md](INSTALL.md) step 3: if it is missing, the build was blocked; run `npm install && npm run build` inside that package directory (or allowlist `dsh-ssh-fleet` in the profile's pnpm `onlyBuiltDependencies`) and restart.
@@ -140,14 +140,14 @@ Open any session, click the top **SSH** tab, and use the right-side panel to con
 
 ### From a release archive
 
-Download `dsh-ssh-fleet-0.6.3.tgz` from [GitHub Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases/tag/v0.6.3), then:
+Download `dsh-ssh-fleet-0.6.4.tgz` from [GitHub Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases/tag/v0.6.4), then:
 
 ```bash
-dsh plugin --profile web add /path/to/dsh-ssh-fleet-0.6.3.tgz
+dsh plugin --profile web add /path/to/dsh-ssh-fleet-0.6.4.tgz
 dsh web
 ```
 
-`dsh-ssh-fleet-0.6.3.zip` is for offline review or further development; extract it and run `npm install` in the directory (the build runs automatically).
+`dsh-ssh-fleet-0.6.4.zip` is for offline review or further development; extract it and run `npm install` in the directory (the build runs automatically).
 
 ## Usage
 
@@ -182,14 +182,15 @@ dsh web
 
 The plugin registers 41 agent tools by default. You can disable the database, port forwarding, and session log tool groups separately under **Settings → SSH Resources → Features**. Restart DSH to apply changes. Omit `connection_id` to use the active SSH terminal. DSH hosts that support on-demand loading offer database operations after a successful `db_connect` or `db_list_connections` call. Use the returned `db_connection_id` to query the database.
 
-#### SSH (7)
+#### SSH (8)
 
 | Tool | Purpose |
 | --- | --- |
 | `ssh_list` | List open SSH connections and identify the active server; with AI auto-connect enabled, also lists saved servers (no credentials) |
+| `ssh_inspect` | Ownership diagnosis (read-only): who owns a connection, which connections are yours, what using it would do right now (granted automatically / waits for the operator, with the bound / being revoked), and the advised next step; runs nothing and files no borrow request. Check any `connection_id` taken from conversation history with it first — ownership is recorded per session and is not inherited by rewound or forked sessions |
 | `ssh_connect` | Connect over SSH (password or private key) and make it the current server |
 | `ssh_connect_profile` | Connect a **saved** SSH resource by name and make it the current server (opens its terminal in the right-side panel); only available after the operator enables AI auto-connect, otherwise it fails with a clear "ask the operator" error |
-| `ssh_exec` | Run a command on the current server (inherits the interactive shell's cwd); returns exit code/output/cwd/duration/timeout/truncation/redacted state |
+| `ssh_exec` | Run a command on the current server (inherits the interactive shell's cwd); returns exit code/output/cwd/duration/timeout/truncation/redacted state, and may carry two notes: the remote shell (non-bash syntax such as zsh) and a warning that another session just used this host |
 | `ssh_read` | Read right-side terminal output on demand — by default only what arrived since the previous read (history already in context is not repeated); `mode: "tail"` returns the full capture. Never silently injected |
 | `ssh_write` | Send interactive input to a terminal; `press_enter` (default true) appends Enter so prompts are submitted like a real keypress (use `connection_id` to target a specific server's terminal) |
 | `ssh_disconnect` | Close the current connection and its shell sessions |
@@ -270,8 +271,8 @@ Pushing a `vX.Y.Z` tag that matches `package.json.version` runs tests, builds th
 
 Artifacts are written to `release/`:
 
-- `dsh-ssh-fleet-0.6.3.tgz`: installable directly by DSH.
-- `dsh-ssh-fleet-0.6.3.zip`: full offline source archive.
+- `dsh-ssh-fleet-0.6.4.tgz`: installable directly by DSH.
+- `dsh-ssh-fleet-0.6.4.zip`: full offline source archive.
 
 ## License
 

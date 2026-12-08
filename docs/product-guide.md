@@ -6,7 +6,7 @@
 
 > 在 DSH 主对话里指挥服务器干活，右侧始终留着一台真实交互终端——外加文件管理、端口转发、数据库操作与多机批量执行，全部在一个插件里。
 
-**版本 0.6.3** · MIT 协议 · [GitHub 仓库](https://github.com/ciskonc/dsh-ssh-fleet) · [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases)
+**版本 0.6.4** · MIT 协议 · [GitHub 仓库](https://github.com/ciskonc/dsh-ssh-fleet) · [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases)
 
 ---
 
@@ -75,7 +75,7 @@ dsh plugin --profile web add dsh-ssh-fleet
 **GitHub 渠道**：
 
 ```bash
-dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.6.3
+dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.6.4
 ```
 
 GitHub 渠道装的是源码，安装期自动构建。注意 pnpm ≥ 10 默认拦截依赖构建脚本——若重启后 SSH 标签没出现，进 `node_modules/dsh-ssh-fleet/` 手动执行 `npm install && npm run build` 后再重启（详见 [INSTALL.md](../INSTALL.md)）。
@@ -281,7 +281,7 @@ AI 会把命令下发到当前连接的服务器，**命令和回显实时出现
 
 省略 `connection_id` / `db_connection_id` 时默认作用于当前活动连接，无需先列连接。
 
-**SSH 会话（7）**：`ssh_list` 列出连接元数据与（开关开启时）已保存资源 · `ssh_connect` 建立连接 · `ssh_connect_profile` 按名称连接已保存资源（需 AI 自动连接开关）· `ssh_exec` 执行命令 · `ssh_read` 增量读终端输出（默认只回上次读取之后的新增，`mode: "tail"` 读全量）· `ssh_write` 向终端写入交互输入 · `ssh_disconnect` 断开
+**SSH 会话（8）**：`ssh_list` 列出连接元数据与（开关开启时）已保存资源 · `ssh_inspect` 归属诊断（只读：查连接归谁与现在使用的借用后果）· `ssh_connect` 建立连接 · `ssh_connect_profile` 按名称连接已保存资源（需 AI 自动连接开关）· `ssh_exec` 执行命令（可带远端 shell 与同主机并发提醒）· `ssh_read` 增量读终端输出（默认只回上次读取之后的新增，`mode: "tail"` 读全量）· `ssh_write` 向终端写入交互输入 · `ssh_disconnect` 断开
 
 **手动终端上下文（3）**：`ssh_terminal_sessions` 列出终端游标元数据 · `ssh_terminal_context` 经每次确认读取脱敏历史 · `ssh_shell_integration` 在 bash/zsh 里启用 OSC 133 集成（此后能读到 cwd/退出码/提示符状态）
 
@@ -297,4 +297,4 @@ AI 会把命令下发到当前连接的服务器，**命令和回显实时出现
 
 ---
 
-*文档对应版本 v0.6.3，功能细节以 [README](../README.md) 与 [CHANGELOG](../CHANGELOG.md) 为准。*
+*文档对应版本 v0.6.4，功能细节以 [README](../README.md) 与 [CHANGELOG](../CHANGELOG.md) 为准。*

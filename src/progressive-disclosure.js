@@ -1,6 +1,7 @@
 /**
- * Progressive tool disclosure (goal ⑤): keep the five core SSH tools always
- * visible and gate the two advanced families ("remote ops", "database")
+ * Progressive tool disclosure (goal ⑤): keep the core SSH tools (the set in
+ * CORE_TOOLS — six since 0.6.4 added ssh_inspect) always
+ * visible and gate the advanced families ("remote ops", "database", "FTP")
  * behind explicit release paths, so a session's first prompt stays lean
  * without hiding the tools an operator actually needs (skillmcp-gate
  * progressive-disclosure design v0.2, adapted to fleet-internal enforcement).
@@ -36,7 +37,8 @@ export const CORE_TOOLS = Object.freeze([
   "ssh_connect",
   "ssh_connect_profile",
   "ssh_read",
-  "ssh_list"
+  "ssh_list",
+  "ssh_inspect"
 ]);
 
 /**
@@ -255,13 +257,13 @@ const SKILL_CONTENT = [
   "- **FTP 文件传输**：ftp_connect / ftp_list / ftp_upload / ftp_download /", // i18n-ignore
   "  ftp_delete / ftp_mkdir / ftp_disconnect（独立 FTP/FTPS 服务器用，非 SSH）", // i18n-ignore
   "",
-  "核心 SSH 五件套（ssh_exec / ssh_connect / ssh_connect_profile / ssh_read /", // i18n-ignore
-  "ssh_list）不受本技能影响，始终可用。", // i18n-ignore
+  "核心 SSH 工具（ssh_exec / ssh_connect / ssh_connect_profile / ssh_read /", // i18n-ignore
+  "ssh_list / ssh_inspect）不受本技能影响，始终可用。", // i18n-ignore
   "",
   "## 何时加载", // i18n-ignore
   "",
   "任务需要执行远端命令之外的写操作、文件传输（SFTP/SCP/FTP）、隧道、终端", // i18n-ignore
-  "观察、审计日志或数据库访问时加载本技能；纯只读探测用核心五件套即可，", // i18n-ignore
+  "观察、审计日志或数据库访问时加载本技能；纯只读探测用核心工具集即可，", // i18n-ignore
   "不必加载。" // i18n-ignore
 ].join("\n");
 
@@ -414,7 +416,7 @@ export function initDisclosure({ ctx, service, table }) {
         const text = [
           "### On-demand Fleet tool families",
           "",
-          "This session may keep dsh-ssh-fleet's advanced tool families (sftp/transfer/tunnel/audit \"remote ops\"; \"database\" db_*) hidden to keep the prompt lean. Core SSH tools (ssh_exec, ssh_connect, ssh_connect_profile, ssh_read, ssh_list) are always available. If a needed tool seems missing, load the `fleet-ops` skill to unlock both families, or tell the operator to enable them in the Fleet panel."
+          "This session may keep dsh-ssh-fleet's advanced tool families (sftp/transfer/tunnel/audit \"remote ops\"; \"database\" db_*) hidden to keep the prompt lean. Core SSH tools (ssh_exec, ssh_connect, ssh_connect_profile, ssh_read, ssh_list, ssh_inspect) are always available. If a needed tool seems missing, load the `fleet-ops` skill to unlock both families, or tell the operator to enable them in the Fleet panel."
         ].join("\n");
         try { sp.section({ name: "FLEET_ON_DEMAND", order, interpolate: false, text }); } catch { /* hint is best-effort */ }
       });

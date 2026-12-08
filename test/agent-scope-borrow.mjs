@@ -182,6 +182,13 @@ function makeRegistry(entries) {
   const refused = await service.acquireBorrow(CONN, SUB, { command: "echo again" });
   assert.equal(refused.ok, false);
   assert.equal(refused.error.code, "borrow-revoked", "the caller is told the borrow is being wound down");
+  // The refusal is ONE string of exactly two lines. `fail()` stores the message
+  // as given: an array here reached the host's deny reason as an array and was
+  // rendered "line one,line two" (found by the 0.6.4 E2E, handbook T6-5).
+  assert.equal(typeof refused.error.message, "string", "the refusal message is a string, never an array");
+  assert.equal(refused.error.message.split("\n").length, 2, "the refusal is two lines");
+  assert.match(refused.error.message, /^你对该连接的借用已被收回[^\n]*\n这条连接归属 agent-/, "line two names the owner");
+  assert.match(refused.error.message, /\n[^\n]*ssh_inspect 带 connection_id/, "line two points at the diagnosis tool");
 
   // In-flight work drains: completing the revocation ends the permission.
   // A fresh borrow then follows the grant matrix again — this caller is the

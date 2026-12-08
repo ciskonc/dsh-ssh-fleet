@@ -18,8 +18,11 @@
  *   record, and ownershipConfirm clears single/all pending confirmations.
  */
 import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import SshOpsService from "../src/index.js";
-import { ownershipDomainSpec } from "../src/index.js";
+import { BORROW_REMINDER_SOURCE_KIND, ownershipDomainSpec } from "../src/index.js";
 
 const OWNER = "owner-session-0001";
 const SUB = "sub-owner-0001";
@@ -28,6 +31,22 @@ const CONN = "conn-aaaaaaaa";
 const PROFILE = "profile-manjaro";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Mirror of the host's session-format v4 source admission (DSH package
+ * dsh-session-format-v3-to-v4, src/message-sources.ts): a message source must
+ * be an object whose `kind` is a non-empty string other than the retired
+ * catch-all `plugin`. The dev dependency here is the OLDER dsh-llm 0.1.2-rc.1,
+ * whose createUserMessage still accepts that wrapper — which is how the
+ * 2026-12-09 owner-session poisoning slipped past 432 green tests.
+ */
+function assertV4MessageSource(message, note) {
+  const value = message?.source;
+  assert.equal(typeof value, "object", `${note}: the message carries a source object`);
+  assert.equal(typeof value?.kind, "string", `${note}: source.kind is a string`);
+  assert.ok(value.kind.length > 0, `${note}: source.kind is not empty`);
+  assert.notEqual(value.kind, "plugin", `${note}: source.kind is not the retired catch-all plugin wrapper`);
+}
 
 function connection(id, overrides = {}) {
   return { id, profileId: null, host: "10.0.0.5", port: 22, username: "root", dead: false, closing: false, connecting: false, sessions: new Set(), ...overrides };
@@ -89,6 +108,11 @@ function makeRemindersService({ registry = null, stale = [], timeoutMs = 60_000 
   assert.ok(text.includes("aaaa"), "the reminder names the connection by its short tail label");
   assert.ok(!text.includes(STRANGER), "the reminder never names the borrower's key");
   assert.ok(!text.includes("uptime"), "the reminder carries no command text");
+  // Regression (2026-12-09): the reminder is admitted by session format v4.
+  assertV4MessageSource(delivered, "the auto-granted reminder");
+  assert.equal(delivered.source.kind, BORROW_REMINDER_SOURCE_KIND, "the reminder carries the producer's own source kind");
+  assert.equal(delivered.source.form, "notice", "the reminder is declared as a one-off notice");
+  assert.ok(delivered.source.summary.length <= 120, "the notice summary stays within the host bound");
 
   // A second acquire on the now-live permission must not re-announce.
   await service.acquireBorrow(CONN, STRANGER, { command: "uptime" });
@@ -106,6 +130,7 @@ function makeRemindersService({ registry = null, stale = [], timeoutMs = 60_000 
   const decided = await service.borrowApprove({ agentKey: STRANGER, connectionId: CONN });
   assert.equal(decided.ok, true, "the panel approves the request");
   assert.equal(ownerAgent.injected.length, 1, "the operator-approved borrow reminds the owner too");
+  assertV4MessageSource(ownerAgent.injected[0], "the operator-approved reminder");
 }
 
 // ── a missing owner degrades to silence ──────────────────────────────────────
@@ -297,6 +322,36 @@ function makeRemindersService({ registry = null, stale = [], timeoutMs = 60_000 
 {
   assert.equal(ownershipDomainSpec.name, "ssh_fleet_borrow_ownership");
   assert.ok(ownershipDomainSpec.tables.ownership, "the ownership table exists");
+}
+
+// ── source admission sentinel: the retired `plugin` wrapper may not return ────
+// A repo-wide text scan, because the object-level checks above only cover the
+// delivery paths this file exercises and the dev dsh-llm is too old to refuse
+// the wrapper on its own.
+{
+  // Self-check first: the admission rule and the scanner must both catch the
+  // retired wrapper, otherwise a green run below proves nothing.
+  assert.throws(() => assertV4MessageSource({ source: { kind: "plugin", plugin: "dsh-ssh-fleet" } }, "self-check"), /retired catch-all/);
+  // `kind` may be quoted or surrounded by spaces. Comment lines are skipped
+  // because prose may cite the retired form (its author tripped over that
+  // once). Scope: the shipped code plus the shipped scripts.
+  const retiredPattern = /(?<!\w)kind["']?\s*:\s*["']plugin["']/;
+  const codeLines = (text) => text.split(/\r?\n/).filter((line) => !/^\s*(\/\/|\*|\/\*)/.test(line)).join("\n");
+  for (const sample of ['source: { kind: "plugin", plugin: "dsh-ssh-fleet" }', 'source: {kind:"plugin"}', '"kind": "plugin"', "kind : 'plugin'"]) {
+    assert.ok(retiredPattern.test(codeLines(sample)), `the scanner pattern matches ${sample}`);
+  }
+  assert.equal(retiredPattern.test(codeLines('// wrapper { kind: "plugin", plugin: "dsh-ssh-fleet" } passes inject()\nconst fine = { kind: "user" };')), false, "a comment citing the retired form is not an offender");
+
+  const offenders = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else if (/\.(?:js|jsx|mjs|ts|tsx)$/.test(entry.name) && retiredPattern.test(codeLines(readFileSync(path, "utf8")))) offenders.push(path);
+    }
+  };
+  for (const root of ["../src/", "../scripts/"]) walk(fileURLToPath(new URL(root, import.meta.url)));
+  assert.deepEqual(offenders, [], "no source file declares the retired catch-all `plugin` message source");
 }
 
 console.log("reminders, reconnect and restart semantics: all scenarios passed");

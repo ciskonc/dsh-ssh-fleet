@@ -28,6 +28,7 @@ import { buildTrashCommand, parseSimpleDeleteCommand, parseTrashOutput } from ".
 import { scpCommand, scpDownload, scpDownloadToFile, scpUpload, scpUploadFromFile } from "./scp.js";
 import { redactForModel } from "./redact.js";
 import { createUsageLog, digestCommand } from "./usage-log.js";
+import { PEER_ACTIVITY_WINDOW_MS, REMOTE_PROBE_COMMAND, REMOTE_PROBE_RETRY_MS, hostKeyOf, maskPeerDigest, parseRemoteProbe, shellSyntaxNoteKey } from "./exec-hints.js";
 import { isTransientConnectError } from "./net-errors.js";
 import { isIdentMismatchError, withRepairedBanner } from "./ssh-banner.js";
 import { createAuthTracker, makeAuthHandler, classifyConnectFailure, formatConnectFailure, wasAuthCut } from "./ssh-auth.js";
@@ -533,6 +534,20 @@ export function normalizeTerminalEol(text) {
  * SshOpsService: one cordis service (and Typert Remote) that owns all SSH
  * connections and their PTY shell sessions for the web profile.
  */
+/**
+ * Producer-owned message source kind for the borrow-start reminder. Session
+ * format v4 admission requires "an object source with a nonempty, non-`plugin`
+ * kind" and refuses the retired catch-all `plugin` wrapper outright (DSH
+ * 0.2.2-rc.5: "format v4 message requires a producer-owned source kind"). For
+ * a producer outside the host's same-name list the host's own V3→V4
+ * conversion derives `plugin:` + the complete original name, so this kind is
+ * also what the host writes when it lifts historical fleet reminders.
+ * Source: dsh-session-format-v3-to-v4 README, "Message-source conversion" and
+ * "Producer attribution". Exported for the admission sentinel in
+ * test/reminders-health.mjs.
+ */
+export const BORROW_REMINDER_SOURCE_KIND = "plugin:dsh-ssh-fleet";
+
 export default class SshOpsService extends TypertRemoteService {
   /**
    * Host-owned profiles and secrets never cross the agent tool boundary.
@@ -1367,6 +1382,299 @@ export default class SshOpsService extends TypertRemoteService {
       });
     }
     return { ok: true, value: { agentKey, defaultConnections: rows, activeConnectionId: base.value.activeConnectionId } };
+  }
+
+  /**
+   * What WOULD happen if `agentKey` used `connectionId` right now — the
+   * acquireBorrow decision order with every side effect removed: no grant, no
+   * request card, no owner reminder. Returns null when no borrow is involved
+   * (the caller owns the connection, or it is unowned). `ownerNotified`
+   * states that a grant drops one non-waking reminder into the owner's
+   * session.
+   */
+  borrowOutlook(agentKey, connectionId) {
+    if (!isAgentKey(agentKey)) return null;
+    const scope = this.agentScope();
+    const owner = scope.ownerOf(connectionId);
+    if (owner === null || owner === agentKey) return null;
+    const outlook = { outcome: "needs-operator", waitsForOperator: true, maxWaitSeconds: null, ownerNotified: true, requestCap: null };
+    const existing = scope.permissionOf(agentKey, connectionId, Date.now());
+    if (existing?.status === "active") return { ...outlook, outcome: "already-active", waitsForOperator: false, ownerNotified: false };
+    if (existing?.status === "revoking") return { ...outlook, outcome: "revoking", waitsForOperator: false, ownerNotified: false };
+    if (this.borrowDeadConnections?.has(connectionId)) return { ...outlook, outcome: "unavailable", waitsForOperator: false, ownerNotified: false };
+    // Same source as acquireBorrow: a connection flagged dead or closing is
+    // refused at once there, so the outlook refuses it too instead of
+    // promising an operator wait that would never be answered.
+    const target = this.connections.get(connectionId);
+    if (target?.dead === true || target?.closing === true) return { ...outlook, outcome: "unavailable", waitsForOperator: false, ownerNotified: false };
+    const requestCap = scope.pendingReasonOf(agentKey, connectionId) ?? null;
+    if (requestCap !== null) return { ...outlook, outcome: "request-capped", waitsForOperator: false, ownerNotified: false, requestCap };
+    const meta = this.resolveAgentMeta(agentKey);
+    if (this.allowBorrow === true) return { ...outlook, outcome: "auto-allowed", waitsForOperator: false };
+    if (meta !== null && Array.isArray(meta.ancestors) && meta.ancestors.includes(owner)) {
+      const rootId = meta.ancestors[meta.ancestors.length - 1] ?? owner;
+      if (this.isConversationRootIdle(rootId)) return { ...outlook, outcome: "auto-same-conversation", waitsForOperator: false };
+    }
+    outlook.maxWaitSeconds = Math.max(1, Math.round((this.borrowRequestTimeoutMs ?? 300_000) / 1000));
+    return outlook;
+  }
+
+  /**
+   * Remember who last ran a command on a host: the session (null = the
+   * operator's panel), the time, and a digest that went through BOTH the
+   * shared redactor and the cross-session credential mask. Returns the
+   * previous record so the caller can report it before this run replaces it.
+   */
+  noteHostActivity(connection, agentKey, command, at = Date.now()) {
+    this.hostActivity ??= new Map();
+    const key = hostKeyOf(connection);
+    const previous = this.hostActivity.get(key) ?? null;
+    // A clock that went backwards must not overwrite the last real anchor.
+    if (previous !== null && at < previous.at) return previous;
+    this.hostActivity.set(key, { agentKey: isAgentKey(agentKey) ? agentKey : null, at, digest: maskPeerDigest(digestCommand(command ?? "")) });
+    // One entry per host; drop the ones nobody would be told about again.
+    for (const [staleKey, record] of this.hostActivity) {
+      if (at - record.at > PEER_ACTIVITY_WINDOW_MS) this.hostActivity.delete(staleKey);
+    }
+    return previous;
+  }
+
+  /** The syntax note for a remote shell, or null when none is needed. */
+  remoteShellNote(shell) {
+    switch (shellSyntaxNoteKey(shell)) {
+      case "zsh":
+        return t("zsh：通配符没有匹配到文件时会直接报错（no matches found），请给通配符加引号，或改用 find。");
+      case "fish":
+        return t("fish：语法与 POSIX sh 差异较大（变量用 set 赋值，命令替换用括号），请按 fish 规则书写。");
+      case "csh":
+        return t("csh/tcsh：语法与 POSIX sh 不同，请按 csh 规则书写。");
+      case "powershell":
+        return t("PowerShell：命令是 cmdlet 而不是 POSIX 工具，请用 PowerShell 语法。");
+      default:
+        return null;
+    }
+  }
+
+  /**
+   * Hints attached to one FINISHED ssh_exec (0.6.4): same-host peer activity
+   * and the remote shell identity. The earlier host record is read before
+   * this run replaces it, so a caller is never reported as its own peer.
+   * Returns the value itself (same object) when there is nothing to add.
+   */
+  decorateExecResult(value, agentKey, command, { now = Date.now() } = {}) {
+    const connection = this.connections.get(value.connectionId);
+    if (connection === undefined) return value;
+    const previous = this.noteHostActivity(connection, agentKey, command, now);
+    const me = isAgentKey(agentKey) ? agentKey : null;
+    // Session ids are UUIDs, but a caller spelled in another case or with
+    // stray whitespace is still the same caller, never its own peer.
+    const sameCaller = (left, right) => left === right
+      || (left !== null && right !== null && String(left).trim().toLowerCase() === String(right).trim().toLowerCase());
+    const hints = {};
+    if (previous !== null && (previous.agentKey === null || isAgentKey(previous.agentKey))
+      && !sameCaller(previous.agentKey, me) && now >= previous.at && now - previous.at <= PEER_ACTIVITY_WINDOW_MS) {
+      hints.peerActivity = {
+        secondsAgo: Math.max(1, Math.round((now - previous.at) / 1000)),
+        agent: previous.agentKey === null ? "panel" : this.shortAgentLabel(previous.agentKey),
+        digest: previous.digest
+      };
+    }
+    if (connection.remoteEnv !== undefined && connection.remoteEnv !== null) {
+      hints.remote = { os: connection.remoteEnv.os ?? null, shell: connection.remoteEnv.shell ?? null };
+    }
+    void this.probeRemoteShell(value.connectionId, { now });
+    return hints.peerActivity === undefined && hints.remote === undefined ? value : { ...value, ...hints };
+  }
+
+  /**
+   * Identify the remote OS and shell once per connection, in the background,
+   * over a separate exec channel — the caller's own command output and exit
+   * code are never touched. Started by the connect tools and after each
+   * ssh_exec; the result is cached on the connection and surfaces on later
+   * results. A failed probe leaves no hint and is not retried for a while.
+   */
+  probeRemoteShell(connectionId, { now = Date.now(), timeoutMs = 8000 } = {}) {
+    const connection = this.connections.get(connectionId);
+    if (connection === undefined || connection.remoteEnv !== undefined || connection.remoteProbing === true) return Promise.resolve(null);
+    if (connection.dead === true || connection.closing === true || typeof connection.client?.exec !== "function") return Promise.resolve(null);
+    // A stamp in the future (clock set back, VM restored) counts as expired:
+    // it must never suppress the probe forever.
+    if (connection.remoteProbedAt !== undefined) {
+      const age = now - connection.remoteProbedAt;
+      if (age >= 0 && age < REMOTE_PROBE_RETRY_MS) return Promise.resolve(null);
+    }
+    connection.remoteProbing = true;
+    return new Promise((resolve) => {
+      let settled = false;
+      let stdout = "";
+      let stream = null;
+      let timer = null;
+      const finish = (env) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        connection.remoteProbing = false;
+        connection.remoteProbedAt = Date.now();
+        if (env !== null) connection.remoteEnv = env;
+        resolve(env);
+      };
+      timer = setTimeout(() => {
+        try { stream?.close(); } catch { /* the channel is already gone */ }
+        finish(null);
+      }, timeoutMs);
+      try {
+        connection.client.exec(REMOTE_PROBE_COMMAND, { pty: false }, (error, execStream) => {
+          if (error) { finish(null); return; }
+          // This callback runs OUTSIDE the Promise executor's try/catch: an
+          // error thrown here would escape as an uncaught exception and take
+          // the whole host process down, so guard the stream and absorb.
+          if (typeof execStream?.on !== "function") {
+            try { execStream?.close?.(); } catch { /* nothing to close */ }
+            finish(null);
+            return;
+          }
+          try {
+            stream = execStream;
+            execStream.on("data", (chunk) => {
+              if (stdout.length < 4096) stdout += String(chunk).slice(0, 4096 - stdout.length);
+            });
+            execStream.on("error", () => { /* the close event reports the outcome */ });
+            execStream.on("close", () => finish(parseRemoteProbe(stdout)));
+          } catch {
+            try { execStream.close?.(); } catch { /* the channel is already gone */ }
+            finish(null);
+          }
+        });
+      } catch { finish(null); }
+    });
+  }
+
+  /** The caller's session header, or null when the host exposes none. */
+  sessionHeaderOf(agentKey) {
+    try {
+      return this.ctx?.agents?.get?.(agentKey)?.session?.header ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Ownership diagnosis for one caller (ssh_inspect). Read-only: it runs
+   * nothing, files no borrow request and wakes nobody. It answers from the
+   * same tables the borrow flow consults: who the caller is, which
+   * connections are theirs, who owns the named connection, what using it
+   * would do now, and the advised next step. It exists because ownership is
+   * recorded per conversation session — a forked, rewound or resumed session
+   * inherits the transcript but not the connections named in it, and on
+   * 2026-12-09 such a session borrowed its parent's connection blind.
+   * Conversation titles are never included (decision 51).
+   */
+  inspectAgentView(agentKey = null, connectionId = null) {
+    const scope = this.agentScope();
+    const isAgent = isAgentKey(agentKey);
+    const meta = this.resolveAgentMeta(agentKey);
+    const header = this.sessionHeaderOf(agentKey);
+    const ownConnections = [];
+    for (const [ownerKey, ownedId] of scope.entries().defaults) {
+      if (ownerKey !== agentKey) continue;
+      const connection = this.connections.get(ownedId);
+      if (connection === undefined) continue;
+      ownConnections.push({
+        connectionId: ownedId,
+        host: connection.host,
+        port: connection.port,
+        username: connection.username,
+        connected: connection.dead !== true && connection.closing !== true,
+        ...(connection.name !== undefined ? { name: connection.name } : {})
+      });
+    }
+    const caller = {
+      label: isAgent ? this.shortAgentLabel(agentKey) : "panel",
+      isAgent,
+      defaultConnectionId: isAgent ? (scope.defaultConnectionOf(agentKey) ?? null) : null,
+      isSubagent: isAgent ? meta.isSubagent === true : null,
+      seeded: isAgent && header !== null ? header.isSeeded === true : null
+    };
+    const advice = [];
+    if (isAgent && caller.seeded === true) {
+      advice.push(t("本会话由回退或分叉产生：对话历史里提到的连接编号归原会话所有，不会随历史继承到本会话。"));
+    }
+    if (!isAgent) {
+      advice.push(t("调用者不是对话中的 Agent，不存在归属与借用问题。"));
+      return { ok: true, value: { mode: "self", agentKey: null, caller, ownConnections, advice } };
+    }
+    if (ownConnections.length === 0) {
+      advice.push(t("你还没有自己的连接：用 ssh_connect_profile 连接已保存的服务器，或用 ssh_connect 新建。"));
+    } else {
+      advice.push(t("上面是你自己的连接，调用时可省略 connection_id 直接使用。"));
+    }
+    if (typeof connectionId !== "string" || connectionId === "") {
+      advice.push(t("对话历史里出现的其他连接编号可能属于别的会话：用 ssh_inspect 带上 connection_id 再查一次，即可确认归属与借用后果。"));
+      return { ok: true, value: { mode: "self", agentKey, caller, ownConnections, advice } };
+    }
+    const connection = this.connections.get(connectionId);
+    if (connection === undefined) {
+      advice.push(t(`没有编号为 ${connectionId} 的连接。编号来自 ssh_connect 的返回或 ssh_list，不要凭记忆或名称拼写。`));
+      return { ok: true, value: { mode: "connection", agentKey, caller, ownConnections, target: { connectionId, exists: false }, advice } };
+    }
+    const owner = scope.ownerOf(connectionId);
+    const ownership = owner === null ? "unowned" : owner === agentKey ? "self" : "foreign";
+    const target = {
+      connectionId,
+      exists: true,
+      host: connection.host,
+      port: connection.port,
+      username: connection.username,
+      connected: connection.dead !== true && connection.closing !== true,
+      restrictedHost: connection.restrictedHost === true,
+      ownership,
+      owner: ownership === "self" ? "you" : ownership === "unowned" ? "unowned" : this.shortAgentLabel(owner),
+      ownerWorking: owner !== null ? this.agentWorkingState(owner) : null,
+      ...(connection.name !== undefined ? { name: connection.name } : {})
+    };
+    const lastUsedAt = scope.lastUsedAt(connectionId);
+    if (lastUsedAt !== null && lastUsedAt !== undefined) {
+      target.lastUsedAt = new Date(lastUsedAt).toISOString();
+      target.lastUsedAgoMs = Math.max(0, Date.now() - lastUsedAt);
+    }
+    // Settle expiry first so `permission` and `borrow` describe one state:
+    // permissionOf rewrites an expired grant to revoked in place, and the
+    // outlook reads through the same call.
+    const livePermission = scope.permissionOf(agentKey, connectionId, Date.now()) ?? scope.rawPermissionOf(agentKey, connectionId);
+    const permission = livePermission ? { status: String(livePermission.status), source: typeof livePermission.source === "string" ? livePermission.source : null } : null;
+    const borrow = this.borrowOutlook(agentKey, connectionId);
+    if (ownership === "self") advice.push(t("这条连接属于你，可直接使用。"));
+    else if (ownership === "unowned") advice.push(t("这条连接目前无主，任何会话都可以直接使用。"));
+    else if (borrow !== null) {
+      switch (borrow.outcome) {
+        case "already-active":
+          advice.push(t("你持有这条连接的有效借用许可，可直接使用；拥有者可在 SSH 面板收回。"));
+          break;
+        case "revoking":
+          advice.push(t("你对这条连接的借用正在被收回，现在不能使用；请改用自己的连接。"));
+          break;
+        case "unavailable":
+          advice.push(t("这条连接已断开，暂时不能借用。"));
+          break;
+        case "auto-allowed":
+          advice.push(t("操作者已开启「允许借用」：直接使用会自动获得许可，拥有者会话会同时收到一条不唤醒它的提醒。"));
+          break;
+        case "auto-same-conversation":
+          advice.push(t("你与拥有者属于同一对话且主 Agent 空闲：直接使用会自动获得许可，拥有者会话会同时收到一条不唤醒它的提醒。"));
+          break;
+        case "request-capped":
+          advice.push(borrow.requestCap === "agent-cap"
+            ? t("你已有一条待批的借用申请，现在再申请会被拒绝；等它处理完，或改用自己的连接。")
+            : t("这条连接的待批借用申请已满，现在再申请会被拒绝；稍后再试，或改用自己的连接。"));
+          break;
+        default:
+          advice.push(t(`这条连接属于别的会话。直接使用会挂起，直到操作者在 SSH 面板批准，最长等待约 ${borrow.maxWaitSeconds} 秒；批准后拥有者会话会收到一条不唤醒它的提醒。`));
+      }
+      if (borrow.outcome !== "already-active" && ownConnections.length === 0) {
+        advice.push(t("如非必要，优先建立你自己的连接：同一台服务器可以各建各的，互不影响。"));
+      }
+    }
+    return { ok: true, value: { mode: "connection", agentKey, caller, ownConnections, target, permission, borrow, advice } };
   }
 
   /**
@@ -6756,8 +7064,10 @@ export default class SshOpsService extends TypertRemoteService {
    * session registry; a sub-agent owner is reached the same way — every live
    * agent is in `ctx.agents` keyed by its session id. Both paths are
    * fire-and-forget and NEVER wake the owner (`inject` = next-step, wakeup
-   * false); the panel badge stays the always-on signal. Failures are
-   * swallowed: a broken reminder must not break the borrow it announces.
+   * false); the panel badge stays the always-on signal. Failures thrown BY
+   * this call are swallowed: a broken reminder must not break the borrow it
+   * announces. A refusal that surfaces LATER cannot be caught here — see the
+   * source note at the inject call.
    */
   notifyOwnerOfBorrow(connectionId, agentKey) {
     try {
@@ -6768,7 +7078,18 @@ export default class SshOpsService extends TypertRemoteService {
       if (agent === undefined || typeof agent?.inject !== "function") return;
       const label = this.shortConnectionLabel(connectionId);
       const text = t(`你建立的连接 ${label} 刚被同一宿主上的某个 Agent 借用。授权与许可可在 SSH 面板查看或收回；本条提醒不会唤醒你的会话。`);
-      agent.inject(createUserMessage({ content: [{ type: "text", text }], source: { kind: "plugin", plugin: "dsh-ssh-fleet" } }));
+      // Source discipline: the producer declares its OWN kind. The retired
+      // wrapper (kind "plugin" plus a plugin field) passes inject()
+      // (the message only lands in the owner's inbox) and is then refused by
+      // session format v4 admission on the owner's NEXT step, which failed
+      // that session on every later turn (2026-12-09 incident: a forked
+      // session borrowed the original session's connection). The `notice`
+      // form renders as a collapsed one-off row; its summary is bounded.
+      const summary = text.length > 120 ? `${text.slice(0, 119)}…` : text;
+      agent.inject(createUserMessage({
+        content: [{ type: "text", text }],
+        source: { kind: BORROW_REMINDER_SOURCE_KIND, form: "notice", summary }
+      }));
     } catch { /* the reminder is decoration; the borrow itself already succeeded */ }
   }
 
@@ -6827,10 +7148,26 @@ export default class SshOpsService extends TypertRemoteService {
     const existing = scope.permissionOf(agentKey, connectionId, now);
     if (existing?.status === "active") return { ok: true, borrowed: true };
     if (existing?.status === "revoking") {
-      return { ok: false, error: fail("borrow-revoked", t("你对该连接的借用已被收回，正在等待在途操作结束；请改用自己的连接。")) };
+      // Actionable refusal (2026-12-09): the bare sentence left a forked
+      // session believing it had owned the connection and that the state was
+      // transient. Name the owner and point at the diagnosis tool.
+      const revokingOwner = scope.ownerOf(connectionId);
+      // Two lines, joined here: `fail()` stores the message as given, and an
+      // array would reach the host's deny reason as an array (rendered "a,b").
+      return { ok: false, error: fail("borrow-revoked", [
+        t("你对该连接的借用已被收回，正在等待在途操作结束；请改用自己的连接。"),
+        t(`这条连接归属 ${isAgentKey(revokingOwner) ? this.shortAgentLabel(revokingOwner) : "unowned"}，不是你建立的；用 ssh_inspect 带 connection_id 可查看归属与替代方案。`)
+      ].join("\n")) };
     }
     if (this.borrowDeadConnections?.has(connectionId)) {
       return { ok: false, error: fail("borrow-denied", t("该连接在等待借用确认期间断开，本次调用已取消；请稍后重试或改用自己的连接。")) };
+    }
+    // A connection already flagged dead or closing (auto-reconnect given up,
+    // plugin unloading) is refused at once: parking on it would only end in
+    // the request timeout, and the diagnosis reports the same verdict.
+    const borrowTarget = this.connections.get(connectionId);
+    if (borrowTarget?.dead === true || borrowTarget?.closing === true) {
+      return { ok: false, error: fail("borrow-denied", t("这条连接已断开，现在不能借用；请稍后重试或改用自己的连接。")) };
     }
     const digest = this.borrowCommandDigest(command);
     // Switch on: grant directly (source "auto"), still leaving a trace.
@@ -6902,6 +7239,9 @@ export default class SshOpsService extends TypertRemoteService {
         wait.signal = signal;
         wait.onAbort = () => {
           if (this.borrowWaits.get(waitKey) === wait) this.borrowWaits.delete(waitKey);
+          // Release the deadline too: a cancelled caller must not leave a
+          // live timer holding the event loop for the rest of the timeout.
+          clearTimeout(wait.timer);
           resolve({ granted: false, reason: "aborted" });
         };
         signal.addEventListener("abort", wait.onAbort, { once: true });

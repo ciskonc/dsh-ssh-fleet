@@ -103,8 +103,8 @@ const splicedEvent = (messages) => ({ type: "agent/inbox/spliced", data: { inser
 const userMessage = (text) => ({ type: "user/message", source: { kind: "user" }, content: text });
 const devMessage = (text) => ({ type: "developer/message", source: { kind: "developer" }, content: text });
 
-test("core tools list anchors on the five executables", () => {
-  assert.deepEqual([...CORE_TOOLS], ["ssh_exec", "ssh_connect", "ssh_connect_profile", "ssh_read", "ssh_list"]);
+test("core tools list anchors on the five executables plus ssh_inspect", () => {
+  assert.deepEqual([...CORE_TOOLS], ["ssh_exec", "ssh_connect", "ssh_connect_profile", "ssh_read", "ssh_list", "ssh_inspect"]);
 });
 
 test("normalizeDisclosureSessionId strips the session- wire prefix", () => {

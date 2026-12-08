@@ -6,7 +6,7 @@
 
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![DSH](https://img.shields.io/badge/DeepSeek%20Harness-plugin-blue)
-![version](https://img.shields.io/badge/version-0.6.3-blue)
+![version](https://img.shields.io/badge/version-0.6.4-blue)
 [![dsh.so risk](https://www.dsh.so/badge/dsh-ssh-fleet.svg)](https://www.dsh.so/artifact/dsh-ssh-fleet/)
 [![dsh.so install · dsh 0.2.2-rc.1](https://cdn.dsh.so/badge/install/dsh-ssh-fleet@0.2.2-rc.1.svg)](https://www.dsh.so/artifact/dsh-ssh-fleet/?ref=badge-install)
 [![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/ciskonc/dsh-ssh-fleet)
@@ -130,7 +130,7 @@ dsh plugin --profile web add dsh-ssh-fleet
 ### 从 GitHub 安装
 
 ```bash
-dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.6.3
+dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.6.4
 ```
 
 git 渠道装的是源码，安装期由 `prepare` 钩子自动执行 `npm run build` 生成入口 `lib/`，无需手动构建。**注意：pnpm ≥ 10 默认拦截依赖包的构建脚本**——若重启后 SSH 标签未出现，按 [INSTALL.md](INSTALL.md) 第 3 步检查 `node_modules/dsh-ssh-fleet/lib/`：缺失说明构建被拦，进入该包目录执行 `npm install && npm run build`（或在该 profile 的 pnpm 配置 `onlyBuiltDependencies` 中放行 `dsh-ssh-fleet`）后重启即可。
@@ -145,14 +145,14 @@ dsh web
 
 ### 从发布压缩包安装
 
-从 [GitHub Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases/tag/v0.6.3) 下载 `dsh-ssh-fleet-0.6.3.tgz` 后：
+从 [GitHub Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases/tag/v0.6.4) 下载 `dsh-ssh-fleet-0.6.4.tgz` 后：
 
 ```bash
-dsh plugin --profile web add /path/to/dsh-ssh-fleet-0.6.3.tgz
+dsh plugin --profile web add /path/to/dsh-ssh-fleet-0.6.4.tgz
 dsh web
 ```
 
-`dsh-ssh-fleet-0.6.3.zip` 适用于离线审阅或二次开发；解压后在目录中执行 `npm install`（构建自动完成）。
+`dsh-ssh-fleet-0.6.4.zip` 适用于离线审阅或二次开发；解压后在目录中执行 `npm install`（构建自动完成）。
 
 ## 使用方式
 
@@ -187,14 +187,15 @@ dsh web
 
 默认注册 41 个 Agent 工具。**设置 → SSH 资源 → 功能开关** 可分别关闭数据库、端口转发和会话日志工具，重启 DSH 后生效。操作当前 SSH 终端时可以省略 `connection_id`。支持按需加载的 DSH 会在 `db_connect` 或 `db_list_connections` 成功后提供数据库操作工具，查询时使用返回的 `db_connection_id`。
 
-#### SSH（7）
+#### SSH（8）
 
 | 工具 | 用途 |
 | --- | --- |
 | `ssh_list` | 查看当前活动连接的安全元数据与秘密无关信息；开启「AI 自动连接」后同时列出已保存服务器（不含凭据），仅在需要枚举时用 |
+| `ssh_inspect` | 归属诊断（只读）：查一条连接归谁、自己名下有哪些连接、现在使用会发生什么（自动许可 / 需操作者批准及最长等待 / 正在收回）、建议怎么做；不执行命令、不产生借用申请。来自对话历史的 `connection_id` 先用它核对——归属按会话记账，不随回退或分叉继承 |
 | `ssh_connect` | 建立 SSH 连接（密码或私钥）并设为当前服务器 |
 | `ssh_connect_profile` | 按名称连接**已保存**的 SSH 资源并设为当前服务器（右侧面板同步打开终端）；仅在操作者开启「AI 自动连接」后可用，未开启时明确报错提示转人工 |
-| `ssh_exec` | 在当前服务器执行 Agent 命令（继承交互 shell 当前目录），回传退出码/输出/cwd/耗时/超时/截断/脱敏状态 |
+| `ssh_exec` | 在当前服务器执行 Agent 命令（继承交互 shell 当前目录），回传退出码/输出/cwd/耗时/超时/截断/脱敏状态；可带两条提示：远端 shell（zsh 等非 bash 语法）与"同主机刚被其他会话执行过"的并发提醒 |
 | `ssh_read` | 按需读取右侧终端输出——默认只回上次读取之后的新增（已在上下文里的历史不重复吐），`mode: "tail"` 读全量；不静默塞入对话 |
 | `ssh_write` | 向指定终端写入交互输入；`press_enter`（默认 true）自动补回车提交（可传 `connection_id` 指定目标服务器的终端） |
 | `ssh_disconnect` | 断开当前连接及其 shell 会话 |
@@ -275,8 +276,8 @@ npm run pack:release
 
 生成物位于 `release/`：
 
-- `dsh-ssh-fleet-0.6.3.tgz`：可直接被 DSH 安装。
-- `dsh-ssh-fleet-0.6.3.zip`：完整离线源码包。
+- `dsh-ssh-fleet-0.6.4.tgz`：可直接被 DSH 安装。
+- `dsh-ssh-fleet-0.6.4.zip`：完整离线源码包。
 
 ## 许可
 

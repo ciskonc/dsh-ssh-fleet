@@ -19,6 +19,114 @@ export function execPolicyLabel(mode) {
 /** connection_id parameter description: every agent has its own default. */
 const CONNECTION_ID_DESCRIPTION = "SSH ID. Default: your own default connection (each agent has its own).";
 
+/** ssh_list description (kept next to its output contract). */
+const SSH_LIST_DESCRIPTION = "List SSH connections without credentials. Every agent (this conversation's main agent and each sub-agent) has its OWN default connection; by default this returns one row per agent default connection, with `mine` marking yours. detail: \"full\" returns every open connection, the panel's viewing pointer and (if AI auto-connect is enabled) the saved servers for ssh_connect_profile. Before using a connection_id that comes from conversation history rather than your own ssh_connect result, run ssh_inspect on it: forked or resumed sessions do not inherit connection ownership.";
+
+/**
+ * ssh_list's output contract, as the host validates it (additionalProperties
+ * is false all the way down).
+ *
+ * The service value behind it (list() / listAgentView()) carries MORE than
+ * this: connectionScopeFields() and list() also attach the operator panel's
+ * badge data — who is borrowing a connection, lease and queue state, the
+ * terminal flag — and the owner's conversation title. Those belong to the
+ * panel channel, never to an agent's tool result. One undeclared key makes
+ * the host reject the WHOLE result, which is how `ssh_list` broke from 0.6.0
+ * to 0.6.3: it worked in every clean state and failed the moment a connection
+ * was actually borrowed — exactly when agents need it most. So the tool
+ * projects every row onto the declared properties, and the key lists are
+ * derived from the schema itself so the two cannot drift apart again.
+ */
+const SSH_LIST_OUTPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    mode: { type: "string", required: true },
+    agentKey: { oneOf: [{ type: "string" }, { type: "null" }], required: true },
+    defaultConnections: {
+      type: "array",
+      required: true,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          connectionId: { type: "string", required: true },
+          name: { type: "string" },
+          host: { type: "string", required: true },
+          port: { type: "integer", required: true },
+          username: { type: "string", required: true },
+          owner: { type: "string", required: true },
+          mine: { type: "boolean", required: true },
+          restrictedHost: { type: "boolean" },
+          ownerWorking: { oneOf: [{ type: "boolean" }, { type: "null" }] },
+          lastUsedAt: { type: "string" },
+          lastUsedAgoMs: { type: "integer" }
+        }
+      }
+    },
+    activeConnectionId: { oneOf: [{ type: "string" }, { type: "null" }], required: true },
+    connections: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          connectionId: { type: "string", required: true },
+          name: { type: "string" },
+          host: { type: "string", required: true },
+          port: { type: "integer", required: true },
+          username: { type: "string", required: true },
+          connected: { type: "boolean", required: true },
+          sessions: { type: "array", required: true, items: { type: "string" } },
+          agentSession: { type: "boolean" },
+          agentRevealId: { type: "string" },
+          owner: { type: "string" },
+          ownerWorking: { oneOf: [{ type: "boolean" }, { type: "null" }] },
+          restrictedHost: { type: "boolean" },
+          lastUsedAt: { type: "string" },
+          lastUsedAgoMs: { type: "integer" }
+        }
+      }
+    },
+    resources: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          profileId: { type: "string", required: true },
+          name: { type: "string", required: true },
+          host: { type: "string", required: true },
+          port: { type: "integer", required: true },
+          username: { type: "string", required: true },
+          connected: { type: "boolean", required: true }
+        }
+      }
+    }
+  }
+};
+
+/** Declared properties per row kind, read off the schema (never hand-listed). */
+const SSH_LIST_ROW_KEYS = {
+  default: Object.keys(SSH_LIST_OUTPUT_SCHEMA.properties.defaultConnections.items.properties),
+  full: Object.keys(SSH_LIST_OUTPUT_SCHEMA.properties.connections.items.properties)
+};
+
+/** Row fields that may legitimately be null; any other optional field is dropped when null. */
+const SSH_LIST_NULLABLE_ROW_KEYS = new Set(["ownerWorking"]);
+
+/** Copy only what the output schema declares for this row kind. */
+function projectConnectionRow(row, keys) {
+  const projected = {};
+  for (const key of keys) {
+    const value = row[key];
+    if (value === undefined) continue;
+    if (value === null && !SSH_LIST_NULLABLE_ROW_KEYS.has(key)) continue;
+    projected[key] = value;
+  }
+  return projected;
+}
+
 /**
  * Ask the operator through the host's approval channel. Returns the raw
  * outcome ("allowed-once" | "rejected" | "cancelled" | "unavailable") so the
@@ -164,10 +272,10 @@ export function registerSshSessionTools(ctx, service) {
   });
 
   ctx.tools.register(defineTool({
-    name: "ssh_list",
-    description: "List SSH connections without credentials. Every agent (this conversation's main agent and each sub-agent) has its OWN default connection; by default this returns one row per agent default connection, with `mine` marking yours. detail: \"full\" returns every open connection, the panel's viewing pointer and (if AI auto-connect is enabled) the saved servers for ssh_connect_profile. Skip this when targeting your own default connection.",
+    name: "ssh_inspect",
+    description: "Diagnose SSH connection ownership BEFORE using a connection_id. Read-only: runs nothing, files no borrow request, wakes nobody. Omit connection_id to list YOUR own connections. With connection_id it reports who owns it (ownership is recorded per conversation session: a forked, rewound or resumed session does NOT inherit connections named in its transcript), any borrow permission you hold, what using it would do right now (granted automatically, or suspended until the operator approves — which also drops a non-waking reminder into the owner's session), and the advised next step. Use it whenever a connection_id comes from conversation history rather than from your own ssh_connect result.",
     parameters: {
-      detail: { type: "string", enum: ["default", "full"], description: "\"default\": one row per agent default connection. \"full\": every open connection with ownership fields, plus saved servers when AI auto-connect is on." }
+      connection_id: { type: "string", description: "The connection id to diagnose, as returned by ssh_connect or ssh_list. Omit to list your own connections." }
     },
     output: {
       schema: {
@@ -176,7 +284,19 @@ export function registerSshSessionTools(ctx, service) {
         properties: {
           mode: { type: "string", required: true },
           agentKey: { oneOf: [{ type: "string" }, { type: "null" }], required: true },
-          defaultConnections: {
+          caller: {
+            type: "object",
+            required: true,
+            additionalProperties: false,
+            properties: {
+              label: { type: "string", required: true },
+              isAgent: { type: "boolean", required: true },
+              defaultConnectionId: { oneOf: [{ type: "string" }, { type: "null" }], required: true },
+              isSubagent: { oneOf: [{ type: "boolean" }, { type: "null" }], required: true },
+              seeded: { oneOf: [{ type: "boolean" }, { type: "null" }], required: true }
+            }
+          },
+          ownConnections: {
             type: "array",
             required: true,
             items: {
@@ -188,56 +308,107 @@ export function registerSshSessionTools(ctx, service) {
                 host: { type: "string", required: true },
                 port: { type: "integer", required: true },
                 username: { type: "string", required: true },
-                owner: { type: "string", required: true },
-                mine: { type: "boolean", required: true },
-                restrictedHost: { type: "boolean" },
-                ownerWorking: { oneOf: [{ type: "boolean" }, { type: "null" }] },
-                lastUsedAt: { type: "string" },
-                lastUsedAgoMs: { type: "integer" }
-              }
-            }
-          },
-          activeConnectionId: { oneOf: [{ type: "string" }, { type: "null" }], required: true },
-          connections: {
-            type: "array",
-            items: {
-              type: "object",
-              additionalProperties: false,
-              properties: {
-                connectionId: { type: "string", required: true },
-                name: { type: "string" },
-                host: { type: "string", required: true },
-                port: { type: "integer", required: true },
-                username: { type: "string", required: true },
-                connected: { type: "boolean", required: true },
-                sessions: { type: "array", required: true, items: { type: "string" } },
-                agentSession: { type: "boolean" },
-                agentRevealId: { type: "string" },
-                owner: { type: "string" },
-                ownerWorking: { oneOf: [{ type: "boolean" }, { type: "null" }] },
-                restrictedHost: { type: "boolean" },
-                lastUsedAt: { type: "string" },
-                lastUsedAgoMs: { type: "integer" }
-              }
-            }
-          },
-          resources: {
-            type: "array",
-            items: {
-              type: "object",
-              additionalProperties: false,
-              properties: {
-                profileId: { type: "string", required: true },
-                name: { type: "string", required: true },
-                host: { type: "string", required: true },
-                port: { type: "integer", required: true },
-                username: { type: "string", required: true },
                 connected: { type: "boolean", required: true }
               }
             }
-          }
+          },
+          target: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              connectionId: { type: "string", required: true },
+              exists: { type: "boolean", required: true },
+              name: { type: "string" },
+              host: { type: "string" },
+              port: { type: "integer" },
+              username: { type: "string" },
+              connected: { type: "boolean" },
+              restrictedHost: { type: "boolean" },
+              ownership: { type: "string" },
+              owner: { type: "string" },
+              ownerWorking: { oneOf: [{ type: "boolean" }, { type: "null" }] },
+              lastUsedAt: { type: "string" },
+              lastUsedAgoMs: { type: "integer" }
+            }
+          },
+          // Nullable on purpose: there is no permission and no borrow when the
+          // caller owns the connection, it is unowned, or nothing was granted
+          // yet — exactly the tool's main use case. The host validates this
+          // output against the schema before the model sees it, so a bare
+          // `type: "object"` here would fail the call (0.6.4 robustness pass).
+          permission: {
+            oneOf: [
+              {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  status: { type: "string", required: true },
+                  source: { oneOf: [{ type: "string" }, { type: "null" }], required: true }
+                }
+              },
+              { type: "null" }
+            ]
+          },
+          borrow: {
+            oneOf: [
+              {
+                type: "object",
+                additionalProperties: false,
+                properties: {
+                  outcome: { type: "string", required: true },
+                  waitsForOperator: { type: "boolean", required: true },
+                  maxWaitSeconds: { oneOf: [{ type: "integer" }, { type: "null" }], required: true },
+                  ownerNotified: { type: "boolean", required: true },
+                  requestCap: { oneOf: [{ type: "string" }, { type: "null" }], required: true }
+                }
+              },
+              { type: "null" }
+            ]
+          },
+          advice: { type: "array", required: true, items: { type: "string" } }
         }
       },
+      render(_args, value) {
+        const lines = [];
+        const caller = value.caller ?? {};
+        lines.push(`caller: ${caller.label}${caller.isAgent ? "" : " (not an agent)"}; default connection: ${caller.defaultConnectionId ?? "none"}`);
+        if (caller.seeded === true) lines.push("note: this session was seeded (rewind/fork) — connection ids named in the transcript are NOT inherited");
+        lines.push(value.ownConnections.length === 0
+          ? "own connections: none"
+          : `own connections: ${value.ownConnections.map((own) => `${own.name ?? own.host} (${own.connectionId})`).join("; ")}`);
+        const target = value.target;
+        if (target !== undefined && target !== null) {
+          if (target.exists === false) {
+            lines.push(`target ${target.connectionId}: no such connection`);
+          } else {
+            const working = target.ownerWorking === true ? ", working" : target.ownerWorking === false ? ", idle" : "";
+            lines.push(`target ${target.connectionId}: ${target.username}@${target.host}:${target.port}${target.connected ? "" : " (disconnected)"} — ownership: ${target.ownership} (${target.owner}${working})`);
+            if (value.borrow) {
+              const borrow = value.borrow;
+              lines.push(`using it now: ${borrow.outcome}${borrow.waitsForOperator ? ` (waits up to ${borrow.maxWaitSeconds}s for the operator)` : ""}${borrow.ownerNotified ? "; the owner's session gets a non-waking reminder" : ""}${borrow.requestCap ? `; request cap: ${borrow.requestCap}` : ""}`);
+            }
+          }
+        }
+        for (const line of value.advice) lines.push(`- ${line}`);
+        return [{ type: "text", text: lines.join("\n") }];
+      }
+    },
+    async execute(args, exec) {
+      const agentKey = agentKeyOf(exec);
+      const result = service.inspectAgentView(agentKey, typeof args?.connection_id === "string" && args.connection_id !== "" ? args.connection_id : null);
+      if (!result.ok) throw new Error(`ssh_inspect failed: ${result.error.message}`);
+      return result.value;
+    }
+  }));
+
+  ctx.tools.register(defineTool({
+    name: "ssh_list",
+    description: SSH_LIST_DESCRIPTION,
+    parameters: {
+      detail: { type: "string", enum: ["default", "full"], description: "\"default\": one row per agent default connection. \"full\": every open connection with ownership fields, plus saved servers when AI auto-connect is on." }
+    },
+    output: {
+      schema: SSH_LIST_OUTPUT_SCHEMA,
       render(_args, value) {
         const lines = [];
         if (value.mode === "full") {
@@ -271,11 +442,16 @@ export function registerSshSessionTools(ctx, service) {
           agentKey,
           defaultConnections: [],
           activeConnectionId: result.value.activeConnectionId ?? null,
-          ...(result.value.connections !== undefined ? { connections: result.value.connections } : { connections: [] }),
+          connections: (result.value.connections ?? []).map((row) => projectConnectionRow(row, SSH_LIST_ROW_KEYS.full)),
           ...(result.value.resources !== undefined ? { resources: result.value.resources } : {})
         };
       }
-      return { mode: "default", agentKey, defaultConnections: result.value.defaultConnections ?? [], activeConnectionId: result.value.activeConnectionId ?? null };
+      return {
+        mode: "default",
+        agentKey,
+        defaultConnections: (result.value.defaultConnections ?? []).map((row) => projectConnectionRow(row, SSH_LIST_ROW_KEYS.default)),
+        activeConnectionId: result.value.activeConnectionId ?? null
+      };
     }
   }));
 
@@ -336,6 +512,8 @@ export function registerSshSessionTools(ctx, service) {
         agentKey: agentKeyOf(exec)
       });
       if (!result.ok) throw new Error(`ssh_connect failed: ${result.error.message}`);
+      // Identify the remote shell in the background so the first ssh_exec already carries the syntax note.
+      void service.probeRemoteShell?.(result.value.connectionId);
       return result.value;
     }
   }));
@@ -370,13 +548,15 @@ export function registerSshSessionTools(ctx, service) {
     async execute(args, exec) {
       const result = await service.agentConnectProfile({ resource: args.resource, agentKey: agentKeyOf(exec) });
       if (!result.ok) throw new Error(`ssh_connect_profile failed: ${result.error.message}`);
+      // Same background shell probe as ssh_connect (optional for the same reason).
+      void service.probeRemoteShell?.(result.value.connectionId);
       return result.value;
     }
   }));
 
   ctx.tools.register(defineTool({
     name: "ssh_exec",
-    description: "Run one non-interactive SSH command. Omit connection_id for your own default connection, without ssh_list. Use ssh_write for interactive shells, containers or onward SSH. On Linux, starts in the verified CWD of one idle terminal shell, or login CWD if no shell is detected. Busy, ambiguous or inaccessible CWD fails. DSH permissions apply. Destructive commands require operator approval to run once. Never retry or bypass rejection. The terminal also shows the command and output.",
+    description: "Run one non-interactive SSH command. Omit connection_id for your own default connection. A connection_id taken from conversation history rather than your own ssh_connect result must be checked with ssh_inspect first: ownership is per session and is not inherited by forked or resumed sessions, and using someone else's connection suspends this call until the operator approves. Use ssh_write for interactive shells, containers or onward SSH. On Linux, starts in the verified CWD of one idle terminal shell, or login CWD if no shell is detected. Busy, ambiguous or inaccessible CWD fails. DSH permissions apply. Destructive commands require operator approval to run once. Never retry or bypass rejection. The terminal also shows the command and output. Results may open with two notes under the cwd line: the remote shell (when its syntax differs from bash — e.g. zsh fails on an unmatched glob) and a warning that another session ran a command on this host seconds ago. Read both before composing the next command.",
     parameters: {
       connection_id: { type: "string", description: CONNECTION_ID_DESCRIPTION },
       command: { type: "string", required: true, description: "The shell command to execute." },
@@ -404,7 +584,24 @@ export function registerSshSessionTools(ctx, service) {
           reason: { type: "string" },
           command: { type: "string" },
           policy: { type: "string" },
-          policySource: { type: "string" }
+          policySource: { type: "string" },
+          peerActivity: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              secondsAgo: { type: "integer", required: true },
+              agent: { type: "string", required: true },
+              digest: { type: "string", required: true }
+            }
+          },
+          remote: {
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              os: { oneOf: [{ type: "string" }, { type: "null" }], required: true },
+              shell: { oneOf: [{ type: "string" }, { type: "null" }], required: true }
+            }
+          }
         }
       },
       render(args, value) {
@@ -431,7 +628,18 @@ export function registerSshSessionTools(ctx, service) {
         const cwdNote = value.cwd
           ? `[cwd: ${value.cwd}]`
           : "[cwd: login directory — no interactive shell directory detected]";
-        return [{ type: "text", text: `${cwdNote}\n${body}` }];
+        // 0.6.4 hints, directly under the cwd line so they are read before the
+        // output: which shell answers here, and who else just used this host.
+        const notes = [];
+        if (value.remote?.shell) {
+          const label = `${value.remote.shell}${value.remote.os ? ` ${value.remote.os}` : ""}`;
+          const note = service.remoteShellNote?.(value.remote.shell) ?? null;
+          notes.push(note ? t(`远端 shell：${label}。${note}`) : t(`远端 shell：${label}`));
+        }
+        if (value.peerActivity) {
+          notes.push(t(`⚠ 另一个会话（${value.peerActivity.agent}）${value.peerActivity.secondsAgo} 秒前在这台主机执行过：${value.peerActivity.digest}`));
+        }
+        return [{ type: "text", text: `${cwdNote}\n${notes.length > 0 ? `${notes.join("\n")}\n` : ""}${body}` }];
       }
     },
     async execute(args, exec) {
@@ -448,7 +656,9 @@ export function registerSshSessionTools(ctx, service) {
         signal: exec?.signal ?? null
       });
       if (!result.ok) throw new Error(`ssh_exec failed: ${result.error.message}`);
-      return result.value;
+      // Optional on purpose: a service object from another build must not
+      // turn a command that already succeeded into a failure.
+      return service.decorateExecResult?.(result.value, agentKeyOf(exec), args.command) ?? result.value;
     }
   }));
 
@@ -484,7 +694,11 @@ export function registerSshSessionTools(ctx, service) {
       }
     },
     async execute(args, exec) {
-      const result = service.readCurrentConnection({ connectionId: args.connection_id, mode: args.mode, agentKey: agentKeyOf(exec) });
+      // readCurrentConnection is async (it resolves the target through the
+      // borrow flow). Without the await the tool held a Promise, read `ok` as
+      // undefined and threw on every call — the state ssh_read shipped in from
+      // 0.6.0 to 0.6.3.
+      const result = await service.readCurrentConnection({ connectionId: args.connection_id, mode: args.mode, agentKey: agentKeyOf(exec) });
       if (!result.ok) throw new Error(`ssh_read failed: ${result.error.message}`);
       return result.value;
     }

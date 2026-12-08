@@ -6,7 +6,7 @@
 
 > Drive your servers from the DSH main conversation while keeping a real interactive terminal on the right — plus file management, port forwarding, database access, and multi-server batch execution, all in one plugin.
 
-**Version 0.6.3** · MIT License · [GitHub repository](https://github.com/ciskonc/dsh-ssh-fleet) · [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases)
+**Version 0.6.4** · MIT License · [GitHub repository](https://github.com/ciskonc/dsh-ssh-fleet) · [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases)
 
 ---
 
@@ -75,7 +75,7 @@ dsh plugin --profile web add dsh-ssh-fleet
 **GitHub channel**:
 
 ```bash
-dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.6.3
+dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.6.4
 ```
 
 The GitHub channel installs source and builds automatically during install. Note that pnpm ≥ 10 blocks build scripts of dependencies by default — if the SSH tab does not appear after a restart, go into `node_modules/dsh-ssh-fleet/`, run `npm install && npm run build`, and restart (see [INSTALL.md](../INSTALL.md) for details).
@@ -281,7 +281,7 @@ Set `query_timeout_ms` on the connection (`0` = unlimited), and save it in the r
 
 Omitting `connection_id` / `db_connection_id` targets the currently active connection — no need to list connections first.
 
-**SSH session (7)**: `ssh_list` connection metadata plus (when enabled) saved servers · `ssh_connect` open a connection · `ssh_connect_profile` connect to a saved resource by name (requires the AI auto-connect switch) · `ssh_exec` run a command · `ssh_read` incremental terminal read (by default only output since the previous read; `mode: "tail"` for the full capture) · `ssh_write` write interactive input to the terminal · `ssh_disconnect` disconnect
+**SSH session (8)**: `ssh_list` connection metadata plus (when enabled) saved servers · `ssh_inspect` ownership diagnosis (read-only: who owns a connection and what using it would do now) · `ssh_connect` open a connection · `ssh_connect_profile` connect to a saved resource by name (requires the AI auto-connect switch) · `ssh_exec` run a command (may carry the remote-shell note and the same-host peer activity warning) · `ssh_read` incremental terminal read (by default only output since the previous read; `mode: "tail"` for the full capture) · `ssh_write` write interactive input to the terminal · `ssh_disconnect` disconnect
 
 **Manual terminal context (3)**: `ssh_terminal_sessions` terminal metadata and read cursors · `ssh_terminal_context` per-confirmation redacted history · `ssh_shell_integration` enable OSC 133 integration in bash/zsh (afterwards cwd / exit code / prompt state become readable)
 
@@ -297,4 +297,4 @@ Omitting `connection_id` / `db_connection_id` targets the currently active conne
 
 ---
 
-*This document matches v0.6.3; for the fine detail consult the [README](../README.en.md) and the [CHANGELOG](../CHANGELOG.md).*
+*This document matches v0.6.4; for the fine detail consult the [README](../README.en.md) and the [CHANGELOG](../CHANGELOG.md).*

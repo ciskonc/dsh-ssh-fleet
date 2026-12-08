@@ -60,6 +60,13 @@ export function isAgentKey(agentKey) {
   return typeof agentKey === "string" && agentKey !== "";
 }
 
+/**
+ * A borrowed call's registry entry older than this is treated as leaked and
+ * dropped when counted (0.6.4). The service widens it to its queue and lease
+ * clocks; this is the floor for a bare scope.
+ */
+export const BORROWED_CALL_MAX_AGE_MS = 10 * 60_000;
+
 export function createAgentScope() {
   /** connectionId -> { owner: string|null, lastUsedAt: number|null } */
   const connections = new Map();
@@ -83,6 +90,9 @@ export function createAgentScope() {
   const preemptions = new Map();
   /** agentKey -> { working: boolean, at: number } (step two) */
   const workingStates = new Map();
+  /** `${agentKey}\u0000${connectionId}` -> Map<callId, startedAt> (0.6.4: borrowed calls in flight) */
+  const borrowedCalls = new Map();
+  let borrowedCallSeq = 0;
 
   const readKey = (agentKey, sessionId) => `${String(agentKey)}\u0000${String(sessionId)}`;
   const directoryKey = (agentKey, connectionId) => `${String(agentKey)}\u0000${String(connectionId)}`;
@@ -611,6 +621,50 @@ export function createAgentScope() {
         if (state.working) found.push(agentKey);
       }
       return found;
+    },
+
+    // ── borrowed calls in flight (0.6.4: gentle revocation drains on these) ──
+    //
+    // One entry per tool call that is acting on a connection the caller does
+    // not own. `workingStates` cannot serve here: it is one boolean per agent
+    // and only counts exec slots, while a borrow may be riding an SFTP upload,
+    // a tunnel or a terminal write. A call that is refused before its body
+    // starts never reaches the hook that would end its entry, so entries older
+    // than `maxAgeMs` are dropped when counted — a leaked entry must not keep
+    // a revocation pending forever, and no legitimate call outlives the
+    // queue/lease clocks plus a generous margin.
+
+    /** Register one borrowed tool call. Returns the entry key, or null. */
+    beginBorrowedCall(connectionId, agentKey, callId, at = Date.now()) {
+      if (connectionId === undefined || connectionId === null || !isAgentKey(agentKey)) return null;
+      if (typeof callId !== "string" || callId === "") callId = `anon-${++borrowedCallSeq}`;
+      const mapKey = `${agentKey}\u0000${connectionId}`;
+      const calls = borrowedCalls.get(mapKey) ?? new Map();
+      calls.set(callId, at);
+      borrowedCalls.set(mapKey, calls);
+      return callId;
+    },
+
+    /** End one borrowed tool call. Idempotent. */
+    endBorrowedCall(connectionId, agentKey, callId) {
+      const calls = borrowedCalls.get(`${agentKey}\u0000${connectionId}`);
+      if (calls === undefined) return false;
+      const removed = calls.delete(callId);
+      if (calls.size === 0) borrowedCalls.delete(`${agentKey}\u0000${connectionId}`);
+      return removed;
+    },
+
+    /** How many of this agent's borrowed calls on this connection are still
+     * alive. Drops entries older than `maxAgeMs` first. */
+    borrowedCallCount(connectionId, agentKey, { now = Date.now(), maxAgeMs = BORROWED_CALL_MAX_AGE_MS } = {}) {
+      const mapKey = `${agentKey}\u0000${connectionId}`;
+      const calls = borrowedCalls.get(mapKey);
+      if (calls === undefined) return 0;
+      for (const [callId, at] of calls) {
+        if (now - at > maxAgeMs) calls.delete(callId);
+      }
+      if (calls.size === 0) borrowedCalls.delete(mapKey);
+      return calls.size;
     },
 
     // ── cleanup ──────────────────────────────────────────────────────────────

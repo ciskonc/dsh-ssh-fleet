@@ -163,8 +163,26 @@ export function registerSshSessionTools(ctx, service) {
   // command) is recorded for the tool body to consume past the inner gate.
   // No approval channel at all degrades to deny, never to execute.
   if (typeof ctx.on === "function") ctx.on("tools/pre-execute", (execution, next) => {
-    if (execution?.name !== "ssh_exec") return typeof next === "function" ? next() : undefined;
-    return (async () => {
+    const proceed = () => (typeof next === "function" ? next() : undefined);
+    // In-flight registry for gentle revocation (0.6.4): every plugin tool
+    // call that rides on a borrowed connection is registered before its body
+    // starts (own connections and unrelated tools are ignored by the service)
+    // and released by the post-execute hook below, so a revocation knows when
+    // the borrower's last call is over. Best-effort: tracking must never
+    // decide whether a call runs.
+    try { service.trackBorrowedCallStart?.(execution); } catch { /* best-effort */ }
+    // A call that is refused before its body starts never reaches
+    // post-execute; its registry entry is dropped here instead — for the
+    // ssh_exec danger gate below and for any other hook's refusal (next()
+    // resolves to the final decision).
+    const dropIfRefused = (decision) => {
+      if (decision !== null && typeof decision === "object" && decision.kind === "deny") {
+        try { service.finishBorrowedCall?.(execution); } catch { /* best-effort */ }
+      }
+      return decision;
+    };
+    if (execution?.name !== "ssh_exec") return Promise.resolve(proceed()).then(dropIfRefused);
+    return Promise.resolve((async () => {
       const command = typeof execution.arguments?.command === "string" ? execution.arguments.command : "";
       const agentKey = agentKeyOf(execution);
       // Resolve ONCE for this call: the result is pinned under the call id so
@@ -224,7 +242,16 @@ export function registerSshSessionTools(ctx, service) {
         return { kind: "deny", reason: t("危险命令的确认被取消，命令未执行。请勿重试；如确需执行请与操作者确认。") };
       }
       return { kind: "deny", reason: t(`该命令属于危险操作（${t(decision.category ?? decision.reason)}），必须由操作者确认，但当前宿主没有可用的审批通道，命令未执行。请勿重试或绕行；请操作者直接在终端手动执行。`) };
-    })();
+    })()).then(dropIfRefused);
+  });
+
+  // The other end of the registry: the call's body has ended (post-execute
+  // runs only for bodies that started), so release its entry and let a
+  // pending revocation complete. NEVER throws — a throwing post-execute
+  // listener turns a successful tool call into an error.
+  if (typeof ctx.on === "function") ctx.on("tools/post-execute", (execution, _result, next) => {
+    try { service.finishBorrowedCall?.(execution); } catch { /* best-effort */ }
+    return typeof next === "function" ? next() : undefined;
   });
 
   ctx.tools.register(defineTool({

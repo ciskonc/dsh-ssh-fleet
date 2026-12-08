@@ -9,7 +9,7 @@ import { extractCliPrompt, promptReturned, cliPageRequested, stripCliOutput, san
 import { createHash, randomUUID } from "node:crypto";
 import { findReusableProfileConnection } from "./profile-connection.js";
 import { resolveProfileRef, noConnectionGuidance, AUTO_CONNECT_DISABLED_MESSAGE, formatSavedResources } from "./agent-connect.js";
-import { agentKeyOf, ancestorsFromHeader, createAgentScope, isAgentKey } from "./agent-scope.js";
+import { agentKeyOf, ancestorsFromHeader, BORROWED_CALL_MAX_AGE_MS, createAgentScope, isAgentKey } from "./agent-scope.js";
 import { migrateLegacyStorageDomains } from "./legacy-migration.js";
 import net from "node:net";
 import ssh2 from "ssh2";
@@ -6575,6 +6575,9 @@ export default class SshOpsService extends TypertRemoteService {
         bindPort: actualPort,
         remoteHost: request.remoteHost,
         remotePort: request.remotePort,
+        // Who opened it (0.6.4): a completed revocation closes the tunnels
+        // its borrower opened; the panel's own tunnels carry null.
+        openedByAgent: isAgentKey(request.agentKey) ? request.agentKey : null,
         server,
         active: true
       });
@@ -6632,6 +6635,7 @@ export default class SshOpsService extends TypertRemoteService {
       conn.tunnels.set(tunnelId, {
         id: tunnelId,
         kind: "remote",
+        openedByAgent: isAgentKey(request.agentKey) ? request.agentKey : null,
         bindAddr,
         bindPort,
         remoteHost: request.remoteHost,
@@ -6677,7 +6681,7 @@ export default class SshOpsService extends TypertRemoteService {
     const bindAddr = request.bindAddr ?? "127.0.0.1";
     const bindPort = request.bindPort ?? 0;
     const net = await import("node:net");
-    const record = { id: tunnelId, kind: "dynamic", bindAddr, bindPort, active: true, connections: 0 };
+    const record = { id: tunnelId, kind: "dynamic", bindAddr, bindPort, active: true, connections: 0, openedByAgent: isAgentKey(request.agentKey) ? request.agentKey : null };
     try {
       const server = net.createServer((socket) => {
         record.connections += 1;
@@ -6718,19 +6722,38 @@ export default class SshOpsService extends TypertRemoteService {
     const tunnel = conn.tunnels.get(request.tunnelId);
     if (tunnel === void 0) return { ok: false, error: fail("no-tunnel", `tunnel "${request.tunnelId}" does not exist on this connection`) };
     try {
-      if (tunnel.kind === "local" || tunnel.kind === "dynamic") {
-        await new Promise((resolve) => tunnel.server.close(() => resolve()));
-      } else {
-        if (tunnel.bridgeInfo?.bridge) {
-          conn.client.removeListener("tcp connection", tunnel.bridgeInfo.bridge);
-        }
-        await new Promise((resolve) => conn.client.unforwardIn(tunnel.bindAddr, tunnel.bindPort, () => resolve()));
-      }
+      await this.closeTunnelRecord(conn, tunnel);
       conn.tunnels.delete(request.tunnelId);
       return { ok: true, value: { tunnelId: request.tunnelId, stopped: true } };
     } catch (error) {
       return { ok: false, error: fail("tunnel-stop-failed", error.message) };
     }
+  }
+
+  /**
+   * Close one tunnel's listener or remote forward — shared by tunnelStop and
+   * the revocation cleanup (0.6.4). A listening server that still has live
+   * forwarded connections is not waited on forever: the tunnel goes away
+   * either way, and the open sockets end on their own.
+   */
+  async closeTunnelRecord(conn, tunnel) {
+    if (tunnel.kind === "local" || tunnel.kind === "dynamic") {
+      if (typeof tunnel.server?.close !== "function") return;
+      await new Promise((resolve) => {
+        let settled = false;
+        const done = () => { if (!settled) { settled = true; resolve(); } };
+        const timer = setTimeout(done, 2000);
+        try {
+          tunnel.server.close(() => { clearTimeout(timer); done(); });
+        } catch {
+          clearTimeout(timer);
+          done();
+        }
+      });
+      return;
+    }
+    if (tunnel.bridgeInfo?.bridge) conn.client.removeListener("tcp connection", tunnel.bridgeInfo.bridge);
+    await new Promise((resolve) => conn.client.unforwardIn(tunnel.bindAddr, tunnel.bindPort, () => resolve()));
   }
 
   /** List tunnels on a connection. */
@@ -7071,26 +7094,228 @@ export default class SshOpsService extends TypertRemoteService {
    */
   notifyOwnerOfBorrow(connectionId, agentKey) {
     try {
-      const scope = this.agentScope();
-      const ownerKey = scope.ownerOf(connectionId);
-      if (!isAgentKey(ownerKey) || ownerKey === agentKey) return;
-      const agent = this.ctx?.agents?.get?.(ownerKey);
-      if (agent === undefined || typeof agent?.inject !== "function") return;
       const label = this.shortConnectionLabel(connectionId);
-      const text = t(`你建立的连接 ${label} 刚被同一宿主上的某个 Agent 借用。授权与许可可在 SSH 面板查看或收回；本条提醒不会唤醒你的会话。`);
-      // Source discipline: the producer declares its OWN kind. The retired
-      // wrapper (kind "plugin" plus a plugin field) passes inject()
-      // (the message only lands in the owner's inbox) and is then refused by
-      // session format v4 admission on the owner's NEXT step, which failed
-      // that session on every later turn (2026-12-09 incident: a forked
-      // session borrowed the original session's connection). The `notice`
-      // form renders as a collapsed one-off row; its summary is bounded.
-      const summary = text.length > 120 ? `${text.slice(0, 119)}…` : text;
-      agent.inject(createUserMessage({
-        content: [{ type: "text", text }],
-        source: { kind: BORROW_REMINDER_SOURCE_KIND, form: "notice", summary }
-      }));
+      this.injectOwnerNotice(connectionId, agentKey, t(`你建立的连接 ${label} 刚被同一宿主上的某个 Agent 借用。授权与许可可在 SSH 面板查看或收回；本条提醒不会唤醒你的会话。`));
     } catch { /* the reminder is decoration; the borrow itself already succeeded */ }
+  }
+
+  /**
+   * One fixed-template notice to the connection's owner, shared by the
+   * borrow-start reminder and the revocation-complete notice (0.6.4). Returns
+   * whether a message was handed to a live owner. Throws nothing the caller
+   * must handle — but callers still wrap it: a notice must never break the
+   * flow it decorates.
+   */
+  injectOwnerNotice(connectionId, excludeAgentKey, text) {
+    const scope = this.agentScope();
+    const ownerKey = scope.ownerOf(connectionId);
+    if (!isAgentKey(ownerKey) || ownerKey === excludeAgentKey) return false;
+    const agent = this.ctx?.agents?.get?.(ownerKey);
+    if (agent === undefined || typeof agent?.inject !== "function") return false;
+    // Source discipline: the producer declares its OWN kind. The retired
+    // wrapper (kind "plugin" plus a plugin field) passes inject()
+    // (the message only lands in the owner's inbox) and is then refused by
+    // session format v4 admission on the owner's NEXT step, which failed
+    // that session on every later turn (2026-12-09 incident: a forked
+    // session borrowed the original session's connection). The `notice`
+    // form renders as a collapsed one-off row; its summary is bounded.
+    const summary = text.length > 120 ? `${text.slice(0, 119)}…` : text;
+    agent.inject(createUserMessage({
+      content: [{ type: "text", text }],
+      source: { kind: BORROW_REMINDER_SOURCE_KIND, form: "notice", summary }
+    }));
+    return true;
+  }
+
+  /** Tell the owner a revocation it asked for has fully completed (0.6.4). */
+  notifyOwnerOfBorrowEnd(connectionId, agentKey) {
+    try {
+      const label = this.shortConnectionLabel(connectionId);
+      const borrower = this.shortAgentLabel(agentKey);
+      this.injectOwnerNotice(connectionId, agentKey, t(`你对连接 ${label} 收回借用的操作已完成：在途操作已结束，${borrower} 不再持有这条连接的许可。`));
+    } catch { /* decoration only */ }
+  }
+
+  // ── gentle revocation: completion path (0.6.4) ──────────────────────────────
+  //
+  // 0.6.0 defined the gentle revocation ("in-flight work finishes, then the
+  // permission lapses") but only ever implemented its first half: a permission
+  // marked `revoking` was never completed anywhere in production, so the panel
+  // badge read "Revoking…" forever and the borrower could never ask again.
+  // Completion needs to know when the borrower's LAST call on the connection
+  // has ended; that is what the borrowed-call registry (agent-scope) and the
+  // tool-boundary hooks below provide.
+
+  /** Tools whose call may ride on a borrowed connection. */
+  static BORROWABLE_TOOL = /^(ssh_|sftp_|scp_|tunnel_)/;
+
+  /**
+   * Which borrowed connection (if any) one tool call is about to act on:
+   * null for unrelated tools, panel callers and an agent's own connection.
+   * Read-only apart from the "last used" stamp resolveConnection applies.
+   */
+  borrowedCallTarget(execution) {
+    if (!SshOpsService.BORROWABLE_TOOL.test(String(execution?.name ?? ""))) return null;
+    const agentKey = agentKeyOf(execution);
+    if (!isAgentKey(agentKey) || typeof execution?.callId === "undefined" || execution.callId === null) return null;
+    const resolved = this.resolveConnection(execution.arguments?.connection_id, agentKey);
+    let connectionId;
+    if (resolved.ok) {
+      // Own connection (or an unowned one): nothing drains here.
+      if (this.agentScope().ownerOf(resolved.connectionId) === agentKey) return null;
+      connectionId = resolved.connectionId;
+    } else if (resolved.error?.code === "borrow-required") {
+      connectionId = resolved.error.connectionId;
+    } else {
+      return null;
+    }
+    return { agentKey, connectionId, callId: String(execution.callId) };
+  }
+
+  /** tools/pre-execute: remember that this call is using a borrowed connection. */
+  trackBorrowedCallStart(execution) {
+    const target = this.borrowedCallTarget(execution);
+    if (target === null) return false;
+    this.borrowedCallKeys ??= new Map();
+    this.borrowedCallKeys.set(target.callId, target);
+    this.agentScope().beginBorrowedCall(target.connectionId, target.agentKey, target.callId);
+    return true;
+  }
+
+  /** tools/post-execute: the call is over — drop its entry and see whether a
+   * pending revocation has now drained. Never throws: a throwing
+   * post-execute listener would turn a successful tool call into an error. */
+  finishBorrowedCall(execution) {
+    try {
+      const callId = execution?.callId === undefined || execution?.callId === null ? null : String(execution.callId);
+      const target = callId === null ? undefined : this.borrowedCallKeys?.get(callId);
+      if (target === undefined) return false;
+      this.borrowedCallKeys.delete(callId);
+      this.agentScope().endBorrowedCall(target.connectionId, target.agentKey, callId);
+      this.settleBorrowRevocation(target.agentKey, target.connectionId);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Oldest a borrowed call's registry entry may be before it counts as leaked. */
+  revocationDrainMaxAgeMs() {
+    return Math.max(this.queueTimeoutMs ?? 600_000, this.leaseTimeoutMs ?? 600_000, BORROWED_CALL_MAX_AGE_MS) + 60_000;
+  }
+
+  /**
+   * Complete a gentle revocation once the borrower has nothing left in
+   * flight on the connection: no live borrowed call, and no write lease it
+   * is still using. An idle lease is handed back here — after a revocation the
+   * borrower cannot start a new write, so holding it protects nothing.
+   * Returns true when the permission reached `revoked`.
+   */
+  settleBorrowRevocation(agentKey, connectionId) {
+    if (!isAgentKey(agentKey)) return false;
+    const scope = this.agentScope();
+    const key = `${agentKey}\u0000${connectionId}`;
+    const record = scope.rawPermissionOf(agentKey, connectionId);
+    if (record === undefined || record.status !== "revoking") return false;
+    const inflight = scope.borrowedCallCount(connectionId, agentKey, { maxAgeMs: this.revocationDrainMaxAgeMs() });
+    const holdsLease = scope.leaseHolder(connectionId) === agentKey;
+    if (inflight > 0 || (holdsLease && scope.isWorking(agentKey))) {
+      // Still busy. The hooks and the lease return points settle it; the timer
+      // only guards against a registry entry that leaked (a call refused
+      // before its body started never reaches post-execute).
+      this.armRevocationSettle(agentKey, connectionId);
+      return false;
+    }
+    // Released directly (not through returnWriteLease): that method calls
+    // back into this settle, and the completion must happen exactly once.
+    if (holdsLease) {
+      scope.releaseLease(connectionId, agentKey);
+      void this.logUsage("lease-released", { agentKey, connectionId });
+      scope.clearLeaseGuard(connectionId);
+      this.kickLeaseWaiters(connectionId);
+    }
+    if (!scope.completePermissionRevocation(agentKey, connectionId, Date.now())) return false;
+    this.disarmRevocationSettle(key);
+    const source = this.revocationSources?.get(key) ?? "panel";
+    this.revocationSources?.delete(key);
+    void this.logUsage("borrow-revoked", { agentKey, connectionId, source });
+    void this.closeBorrowerTunnels(connectionId, agentKey);
+    this.notifyOwnerOfBorrowEnd(connectionId, agentKey);
+    return true;
+  }
+
+  armRevocationSettle(agentKey, connectionId) {
+    this.revocationSettleTimers ??= new Map();
+    const key = `${agentKey}\u0000${connectionId}`;
+    if (this.revocationSettleTimers.has(key)) return;
+    const timer = setTimeout(() => {
+      this.revocationSettleTimers?.delete(key);
+      try { this.settleBorrowRevocation(agentKey, connectionId); } catch { /* the next release point retries */ }
+    }, this.revocationDrainMaxAgeMs() + 5_000);
+    if (typeof timer.unref === "function") timer.unref();
+    this.revocationSettleTimers.set(key, timer);
+  }
+
+  disarmRevocationSettle(key) {
+    const timer = this.revocationSettleTimers?.get(key);
+    if (timer !== undefined) clearTimeout(timer);
+    this.revocationSettleTimers?.delete(key);
+  }
+
+  /** Cancel the borrower's queued exec entries on a connection (they have not
+   * started, so nothing of theirs is interrupted) and wake as many waiters. */
+  cancelQueuedForBorrower(connectionId, agentKey) {
+    const scope = this.agentScope();
+    let cancelled = 0;
+    for (const entry of scope.queueOf(connectionId)) {
+      if (entry.agentKey !== agentKey) continue;
+      if (scope.cancelQueued(connectionId, entry.seq)) cancelled += 1;
+    }
+    const sleepers = this.execKicks?.get(connectionId);
+    for (let index = 0; index < cancelled && sleepers !== undefined && sleepers.length > 0; index += 1) {
+      const kick = sleepers.shift();
+      try { kick(); } catch {}
+    }
+    if (sleepers !== undefined && sleepers.length === 0) this.execKicks.delete(connectionId);
+    return cancelled;
+  }
+
+  /**
+   * Start a gentle revocation (operator click, or the borrow switch going
+   * off): mark it, stop the borrower's queued work, ask for the lease back at
+   * its next return point, and complete at once when nothing is in flight.
+   */
+  beginGentleRevocation(agentKey, connectionId, source) {
+    const scope = this.agentScope();
+    const key = `${agentKey}\u0000${connectionId}`;
+    this.revocationSources ??= new Map();
+    if (scope.beginPermissionRevocation(agentKey, connectionId, Date.now())) {
+      this.revocationSources.set(key, source);
+      void this.logUsage("borrow-revoking", { agentKey, connectionId, source });
+    }
+    this.cancelQueuedForBorrower(connectionId, agentKey);
+    if (scope.leaseHolder(connectionId) === agentKey) {
+      scope.markLeaseRevoking(connectionId);
+      this.kickLeaseWaiters(connectionId);
+    }
+    this.settleBorrowRevocation(agentKey, connectionId);
+  }
+
+  /** Close the tunnels a borrower opened on a connection (attribution exists
+   * since 0.6.4; older tunnel records carry none and are left alone). */
+  async closeBorrowerTunnels(connectionId, agentKey) {
+    const connection = this.connections.get(connectionId);
+    if (connection?.tunnels === undefined || connection.tunnels === null) return 0;
+    let closed = 0;
+    for (const [tunnelId, tunnel] of [...connection.tunnels.entries()]) {
+      if (tunnel?.openedByAgent !== agentKey) continue;
+      try {
+        await this.closeTunnelRecord(connection, tunnel);
+      } catch { /* the record is dropped either way: the tunnel must not outlive its grant */ }
+      connection.tunnels.delete(tunnelId);
+      closed += 1;
+    }
+    return closed;
   }
 
   /**
@@ -7311,8 +7536,11 @@ export default class SshOpsService extends TypertRemoteService {
     if (record === undefined || (record.status !== "active" && record.status !== "revoking")) {
       return { ok: false, error: fail("no-borrow-permission", t("该借用许可不存在或已撤销。")) };
     }
-    scope.beginPermissionRevocation(agentKey, connectionId, Date.now());
-    void this.logUsage("borrow-revoking", { agentKey, connectionId, source: "panel" });
+    // Marks the revocation, cancels the borrower's queued work and completes
+    // at once when nothing of theirs is in flight (0.6.4: before this the
+    // permission stayed `revoking` forever). A second click on a revocation
+    // that is still draining just re-checks it.
+    this.beginGentleRevocation(agentKey, connectionId, "panel");
     return { ok: true, value: { ok: true } };
   }
 
@@ -7371,14 +7599,14 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** Gentle revocation of every live borrow permission (decision 55: flipping
    * the switch off is exactly revoking them one by one). Pending requests
-   * wake up refused; revoking permissions keep draining in-flight work. */
+   * wake up refused; live permissions drain their in-flight work and then
+   * complete (0.6.4). */
   revokeAllBorrowPermissions() {
     const scope = this.agentScope();
     const now = Date.now();
     for (const record of this.borrowPermissionSummaries()) {
-      if (record.status === "active") {
-        scope.beginPermissionRevocation(record.agentKey, record.connectionId, now);
-        void this.logUsage("borrow-revoking", { agentKey: record.agentKey, connectionId: record.connectionId, source: "switch-off" });
+      if (record.status === "active" || record.status === "revoking") {
+        this.beginGentleRevocation(record.agentKey, record.connectionId, "switch-off");
       } else if (record.status === "pending") {
         scope.revokePermission(record.agentKey, record.connectionId, now);
         void this.logUsage("borrow-request-withdrawn", { agentKey: record.agentKey, connectionId: record.connectionId, source: "switch-off" });
@@ -7800,6 +8028,8 @@ export default class SshOpsService extends TypertRemoteService {
     void this.logUsage("lease-released", { agentKey, connectionId });
     scope.clearLeaseGuard(connectionId);
     this.kickLeaseWaiters(connectionId);
+    // The lease was the last thing a revoking borrower held: complete now.
+    if (isAgentKey(agentKey)) this.settleBorrowRevocation(agentKey, connectionId);
     return true;
   }
 

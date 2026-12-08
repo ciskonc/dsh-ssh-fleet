@@ -39,8 +39,12 @@ function locateHostEntry(explicit) {
   }
 }
 
-/** Capture the exact reminder the service injects, with the real service code. */
-function captureReminder() {
+/**
+ * Capture the exact notices the service injects, with the real service code:
+ * the borrow-start reminder and the revocation-complete notice (0.6.4). Both
+ * go through the same injection path and must carry the same source kind.
+ */
+function captureNotices() {
   const OWNER = "owner-session-0001";
   const STRANGER = "stranger-session-0001";
   const CONN = "conn-aaaaaaaa";
@@ -50,7 +54,8 @@ function captureReminder() {
   service.agentScope = () => ({ ownerOf: (id) => (id === CONN ? OWNER : null) });
   service.shortConnectionLabel = () => "aaaa";
   service.notifyOwnerOfBorrow(CONN, STRANGER);
-  return agent.injected[0];
+  service.notifyOwnerOfBorrowEnd(CONN, STRANGER);
+  return agent.injected;
 }
 
 /** One durable inbox row carrying `message`, shaped like the host's own log. */
@@ -98,19 +103,24 @@ if (retiredVerdict.ok) {
   process.exit(0);
 }
 
-const reminder = captureReminder();
-if (!reminder) {
-  console.error("host-admission-smoke: the service injected no reminder (stub wiring is broken)");
+const notices = captureNotices();
+if (notices.length !== 2) {
+  console.error(`host-admission-smoke: the service injected ${notices.length} notices, expected 2 (stub wiring is broken)`);
   process.exit(1);
 }
-const verdict = admit(host, reminder);
-console.log(`  reminder source kind "${reminder.source?.kind}": ${verdict.ok ? "ADMITTED" : `REFUSED — ${verdict.reason}`}`);
-if (reminder.source?.kind !== BORROW_REMINDER_SOURCE_KIND) {
-  console.error(`RESULT: FAIL — reminder carries "${reminder.source?.kind}", expected "${BORROW_REMINDER_SOURCE_KIND}"`);
-  process.exit(1);
-}
-if (!verdict.ok) {
-  console.error("RESULT: FAIL — the host refuses the reminder this build injects; do not release");
-  process.exit(1);
-}
-console.log(`RESULT: PASS — the host admits the borrow-start reminder (source kind "${BORROW_REMINDER_SOURCE_KIND}")`);
+const names = ["borrow-start reminder", "revocation-complete notice"];
+let failed = false;
+notices.forEach((notice, index) => {
+  const verdict = admit(host, notice);
+  console.log(`  ${names[index]} source kind "${notice.source?.kind}": ${verdict.ok ? "ADMITTED" : `REFUSED — ${verdict.reason}`}`);
+  if (notice.source?.kind !== BORROW_REMINDER_SOURCE_KIND) {
+    console.error(`RESULT: FAIL — the ${names[index]} carries "${notice.source?.kind}", expected "${BORROW_REMINDER_SOURCE_KIND}"`);
+    failed = true;
+  }
+  if (!verdict.ok) {
+    console.error(`RESULT: FAIL — the host refuses the ${names[index]} this build injects; do not release`);
+    failed = true;
+  }
+});
+if (failed) process.exit(1);
+console.log(`RESULT: PASS — the host admits both injected notices (source kind "${BORROW_REMINDER_SOURCE_KIND}")`);

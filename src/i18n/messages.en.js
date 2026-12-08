@@ -1048,6 +1048,7 @@ export const en = {
   "等待写租约超过 ${seconds} 秒，本次写入已取消。可稍后重试，或请拥有者结束其操作。": "The write-lease wait exceeded ${seconds} seconds and this write was cancelled. Retry later, or ask the owner to finish their work.",
   // ── Reminders, reconnect and restart semantics (step two F) ────────────────
   "你建立的连接 ${connection} 刚被同一宿主上的某个 Agent 借用。授权与许可可在 SSH 面板查看或收回；本条提醒不会唤醒你的会话。": "One of your connections (${connection}) has just been borrowed by an agent on this host. Grants and permissions can be reviewed or revoked in the SSH panel; this notice does not wake your session.",
+  "你对连接 ${label} 收回借用的操作已完成：在途操作已结束，${borrower} 不再持有这条连接的许可。": "Your revocation of ${label} has completed: in-flight work has ended and ${borrower} no longer holds a permission on this connection.",
   "该连接在等待借用确认期间断开，本次调用已取消；请稍后重试或改用自己的连接。": "The connection dropped while the borrow confirmation was pending and this call was cancelled; retry later or use your own connection.",
   "服务器「${name}」在上次插件重启前由某个 Agent 建立连接，归属待操作者确认，暂时无法绑定为自己的默认连接。": "The server \"${name}\" had a connection opened by an agent before the last plugin restart; ownership is pending operator confirmation, so it cannot be bound as your default connection yet.",
   "出路（任选其一）：": "Ways out (pick either):",

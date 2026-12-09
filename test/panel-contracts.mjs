@@ -187,6 +187,22 @@ function makeRegistry(entries) {
 }
 
 {
+  // 0.6.4: once a revocation completes, the connection carries no borrower
+  // badge any more. Before it the permission stayed `revoking` forever and the
+  // panel read "Revoking…" for good.
+  const service = makePanelService();
+  const scope = service.agentScope();
+  scope.setOwner(CONN, OWNER);
+  scope.requestPermission(STRANGER, CONN, { at: Date.now(), commandDigest: "ls" });
+  scope.grantPermission(STRANGER, CONN, { source: "operator", fingerprint: "fp-2", at: Date.now() });
+  assert.equal(service.connectionScopeFields(CONN).borrowers.length, 1, "a live borrower shows on the connection");
+  assert.equal((await service.borrowRevoke({ agentKey: STRANGER, connectionId: CONN })).ok, true);
+  assert.equal(service.connectionScopeFields(CONN).borrowers, undefined, "the badge is gone once the revocation completed");
+  assert.equal(scope.rawPermissionOf(STRANGER, CONN).status, "revoked");
+  assert.equal(service.borrowPermissionSummaries().find((row) => row.agentKey === STRANGER && row.connectionId === CONN)?.status, "revoked", "the ledger row, when listed, says revoked");
+}
+
+{
   // Queue depth with only the first three waiter labels (decision 6⑧).
   const service = makePanelService();
   const scope = service.agentScope();

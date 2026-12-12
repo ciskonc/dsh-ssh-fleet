@@ -30,8 +30,9 @@ import { redactForModel } from "./redact.js";
 import { createUsageLog, digestCommand } from "./usage-log.js";
 import { PEER_ACTIVITY_WINDOW_MS, REMOTE_PROBE_COMMAND, REMOTE_PROBE_RETRY_MS, hostKeyOf, maskPeerDigest, parseRemoteProbe, shellSyntaxNoteKey } from "./exec-hints.js";
 import { isTransientConnectError } from "./net-errors.js";
+import { detectPeerSqueeze, findRestrictedHostConnection, looksLikeSessionLimit, restrictedHostState } from "./restricted-host.js";
 import { isIdentMismatchError, withRepairedBanner } from "./ssh-banner.js";
-import { createAuthTracker, makeAuthHandler, classifyConnectFailure, formatConnectFailure, wasAuthCut } from "./ssh-auth.js";
+import { createAuthTracker, makeAuthHandler, classifyConnectFailure, formatConnectFailure, wasAuthCut, CONNECT_FAILURE_STAGES } from "./ssh-auth.js";
 import { applyAgentForwarding } from "./ssh-agent.js";
 import { processTerminalInput } from "./terminal-input.js";
 import { fail } from "./envelope.js";
@@ -140,6 +141,9 @@ const { Client } = ssh2;
 const RECONNECT_BASE_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30000;
 const RECONNECT_WAIT_MS = 30000;
+// How long a second agent waits for a first, still-connecting attempt to the
+// same single-session host before it gives up on sharing and opens its own.
+const RESTRICTED_HOST_WAIT_MS = 30000;
 // Stream push keepalive: when the terminal is idle the generator still yields
 // an empty item at this cadence, so the client can tell a live-but-quiet
 // terminal from a dead WebSocket mux.
@@ -213,6 +217,12 @@ const profileRecordSchema = z.object({
   // Operator-ticked single-session host (step two G). Optional so records
   // saved before the flag existed keep loading without a migration.
   singleSessionHost: z.boolean().nullable().optional(),
+  // What the plugin inferred on its own: the host squeezed a peer connection
+  // off (or refused a second login with a session-limit message). Optional —
+  // a record saved before this field existed simply has no verdict. It only
+  // records an OBSERVATION; the operator confirms it by ticking
+  // `singleSessionHost`, and only that tick enables sharing.
+  singleSessionDetected: z.boolean().nullable().optional(),
   proxyJump: z.array(z.union([z.object({ profileId: z.string().uuid() }), z.object({
     host: z.string(), port: z.number().int(), username: z.string(),
     authKind: z.enum(["credential", "password", "key"]).optional(), credentialId: z.string().uuid().optional(), hostKeyMode: z.string().optional()
@@ -1181,6 +1191,22 @@ export default class SshOpsService extends TypertRemoteService {
       && findReusableProfileConnection([own], record.profileId, { reuseExisting: true }) !== null) {
       return this.revealRemoteWorkspaceConnection(own, { reused: true, agentKey });
     }
+    // A single-session host keeps ONE login session: opening a second
+    // connection for this workspace would take that slot away from whoever
+    // holds it. Reuse the live connection instead — as a borrow when it
+    // belongs to somebody else, so the gate still decides.
+    if (this.isRestrictedHost(record.profileId)) {
+      const live = this.restrictedHostConnection(record.profileId);
+      if (live !== null) {
+        const ownerKey = scope.ownerOf(live.id);
+        if (ownerKey !== null && ownerKey !== agentKey) {
+          const borrow = await this.acquireBorrow(live.id, agentKey, { command: "" });
+          if (!borrow.ok) throw new RemoteWorkspacePathError(borrow.error.message, REMOTE_WORKSPACE_OFFLINE);
+        }
+        scope.setDefaultConnectionUnowned(agentKey, live.id);
+        return this.revealRemoteWorkspaceConnection(live, { reused: true, agentKey });
+      }
+    }
     if (record.autoConnect !== true) {
       throw new RemoteWorkspacePathError(`remote workspace is offline: connect ${JSON.stringify(profile.name)} in the SSH panel, or enable auto-connect for this workspace`, REMOTE_WORKSPACE_OFFLINE);
     }
@@ -1827,6 +1853,11 @@ export default class SshOpsService extends TypertRemoteService {
       id,
       client: null,
       hops: [],
+      // When this transport was established. The restricted-host squeeze
+      // detector compares it against a NEWER connection to the same host
+      // (src/restricted-host.js): only a fresh login can have lost the
+      // server's single session slot to a newcomer.
+      createdAt: Date.now(),
       host: connectConfig.host,
       port: connectConfig.port,
       username: connectConfig.username,
@@ -1885,6 +1916,7 @@ export default class SshOpsService extends TypertRemoteService {
     } catch (error) {
       try { record.client?.end(); } catch {}
       for (const hop of record.hops) { try { hop.end(); } catch {} }
+      void this.noteSessionLimitRefusal(record, error);
       this.connections.delete(id);
       return { ok: false, error: fail("connect-failed", `${error?.message ?? String(error)}${this.singleSessionConnectNote(profileId)}${this.connectFailureGuidance(agentKey)}`) };
     } finally {
@@ -2369,6 +2401,21 @@ export default class SshOpsService extends TypertRemoteService {
   handleTransportLoss(record, client, error) {
     if (record.closing || record.client !== client || record.dead) return;
     record.dead = true;
+    // A server with ONE session slot drops the OLDER session when a newer
+    // login arrives — the connect itself SUCCEEDS, so this can never be
+    // learned from a failed login. The plugin owns both sides of that, so it
+    // can tell a squeeze apart from an ordinary network drop: a NEWER
+    // connection to the same host is still alive. Remember the verdict, stop
+    // the reconnect storm (two agents would otherwise take turns kicking each
+    // other) and tell the owner what happened.
+    const squeeze = detectPeerSqueeze(record, this.connections.values(), { now: Date.now() });
+    if (squeeze.squeezed) {
+      record.squeezedByPeer = true;
+      if (record.profileId !== undefined && record.profileId !== null) {
+        void this.markRestrictedHostDetected(record.profileId);
+      }
+      this.notifyOwnerOfSqueeze(record);
+    }
     const transportCode = typeof error?.code === "string" && /^[A-Z0-9_]{1,40}$/.test(error.code) ? error.code
       : error?.level === "client-timeout" ? "timeout" : error ? "error" : "close";
     this.log(`SSH transport lost: connection=${record.id}, reason=${transportCode}, sessions=${record.sessions.size}`);
@@ -2404,6 +2451,11 @@ export default class SshOpsService extends TypertRemoteService {
   /** Auto-reconnect a dead record with capped exponential backoff. */
   scheduleReconnect(record) {
     if (record.closing || !record.dead || record.reconnectTimer !== null) return;
+    // A single-session host has ONE slot. Reconnecting here would take that
+    // slot from whoever holds it now and start a kick loop between the agents
+    // that share the host. Stay down and let the sharing path deal with it.
+    if (record.squeezedByPeer === true) return;
+    if (record.profileId !== undefined && record.profileId !== null && this.isRestrictedHost(record.profileId)) return;
     const delay = Math.min(
       RECONNECT_MAX_DELAY_MS,
       RECONNECT_BASE_DELAY_MS * 2 ** Math.min(record.reconnectAttempts, 5)
@@ -2575,6 +2627,12 @@ export default class SshOpsService extends TypertRemoteService {
       loginCommand: record.loginCommand ?? null,
       execPolicy: ["standard", "custom", "allowAll"].includes(record.execPolicy) ? record.execPolicy : null,
       singleSessionHost: record.singleSessionHost === true,
+      // What the plugin inferred on its own (a peer connection was squeezed
+      // off this host). It stays a suggestion until the operator ticks the
+      // "single-session host" box: the inference reads a server-controlled
+      // error string, and a hostile server must not be able to downgrade an
+      // ordinary host into a shared one.
+      singleSessionDetected: record.singleSessionDetected === true,
       groupId: group === undefined ? null : record.groupId,
       groupName: group?.name ?? null,
       credentialConfigured: primary.configured,
@@ -2749,6 +2807,13 @@ export default class SshOpsService extends TypertRemoteService {
       const singleSessionHost = Object.hasOwn(request, "singleSessionHost")
         ? request.singleSessionHost === true
         : (previous?.singleSessionHost === true);
+      // The automatic detection follows the operator's tick: ticking the box
+      // confirms the verdict (the host IS single-session), unticking it
+      // dismisses it (the detection was wrong). An untouched field keeps the
+      // previous value, so a plain rename never clears the verdict.
+      const singleSessionDetected = Object.hasOwn(request, "singleSessionHost")
+        ? singleSessionHost === true
+        : (previous?.singleSessionDetected === true);
       const seenJumpProfiles = new Set();
       for (const hop of proxyJump) {
         if (hop.profileId) {
@@ -2776,6 +2841,7 @@ export default class SshOpsService extends TypertRemoteService {
         loginCommand,
         execPolicy: ["standard", "custom", "allowAll"].includes(execPolicy) ? execPolicy : null,
         singleSessionHost,
+        singleSessionDetected,
         proxyJump,
         groupId,
         createdAt: previous?.createdAt ?? now,
@@ -2905,7 +2971,7 @@ export default class SshOpsService extends TypertRemoteService {
         retries: request.retries,
         auth: targetAuth,
         ...(proxyJump.length > 0 ? { proxyJump } : {})
-      }, request.profileId);
+      }, request.profileId, request.agentKey ?? null);
     } catch (error) {
       return { ok: false, error: fail("profile-connect-failed", error.message) };
     }
@@ -3354,9 +3420,24 @@ export default class SshOpsService extends TypertRemoteService {
         `2. ${liveLine}`
       ].join("\n")), staleOwnerKey: stale?.ownerKey ?? null };
     }
+    // Restricted host (a server that keeps ONE login session alive): a second
+    // agent cannot open its own connection there — the newcomer takes the
+    // single slot and the older session is dropped. Share the live connection
+    // instead; that is still a borrow, so the gate decides and the owner is
+    // reminded. With no live connection to share, the caller falls through to
+    // the normal path and opens one (safe: nobody else holds the host).
+    if (isAgentKey(agentKey) && this.isRestrictedHost(resolved.profileId)) {
+      // Another agent may be connecting to the same host right now. On a
+      // single-session host two overlapping logins take turns kicking each
+      // other off, so wait for the first attempt to settle and share its
+      // result instead of racing it.
+      await this.waitForConnectingProfile(resolved.profileId);
+      const shared = await this.shareRestrictedHostConnection(resolved, agentKey, request.signal ?? null);
+      if (shared !== null) return shared;
+    }
     // Always a fresh physical connection: never reuse another agent's (or
     // even one's own) live connection for the same profile.
-    const connected = await this.profileConnect({ profileId: resolved.profileId, reuseExisting: false });
+    const connected = await this.profileConnect({ profileId: resolved.profileId, reuseExisting: false, agentKey });
     if (!connected.ok) return connected;
     const connectionId = connected.value.connectionId;
     const rollback = async (error) => {
@@ -3407,6 +3488,8 @@ export default class SshOpsService extends TypertRemoteService {
         port: connected.value.port,
         username: connected.value.username,
         reused: false,
+        shared: false,
+        borrowed: false,
         terminalOpened,
         ...(connected.value.warning !== undefined ? { warning: connected.value.warning } : {})
       }
@@ -3417,7 +3500,13 @@ export default class SshOpsService extends TypertRemoteService {
   async runCommandOnProfile(profileId, command, timeoutMs = 30000) {
     const record = this.requireProfileTable().get(profileId);
     if (record === undefined) return { ok: false, error: fail("no-profile", `SSH resource "${profileId}" does not exist`) };
-    const connect = await this.profileConnect({ profileId });
+    // A single-session host keeps ONE login session: run the command on the
+    // live connection instead of opening a second one (which would take that
+    // slot and then drop it again right afterwards).
+    const live = this.restrictedHostConnection(profileId);
+    const connect = live !== null
+      ? { ok: true, value: { connectionId: live.id } }
+      : await this.profileConnect({ profileId });
     if (!connect.ok) return connect;
     const connectionId = connect.value.connectionId;
     try {
@@ -3427,7 +3516,8 @@ export default class SshOpsService extends TypertRemoteService {
     } catch (error) {
       return { ok: false, error: fail("exec-failed", error.message) };
     } finally {
-      await this.disconnect({ connectionId }).catch(() => {});
+      // Only a connection this call opened may be closed again.
+      if (live === null) await this.disconnect({ connectionId }).catch(() => {});
     }
   }
 
@@ -3612,6 +3702,7 @@ export default class SshOpsService extends TypertRemoteService {
     } catch (error) {
       this.sessions.delete(sessionId);
       conn.sessions.delete(sessionId);
+      void this.noteSessionLimitRefusal(this.connections.get(request.connectionId), error);
       return { ok: false, error: fail("shell-failed", `could not open shell on connection "${request.connectionId}"${loginCommand ? ` (login command: ${loginCommand})` : ""}: ${error.message}`) };
     }
     return {
@@ -4206,7 +4297,15 @@ export default class SshOpsService extends TypertRemoteService {
       // for that profile, or connect it first.
       let sshConnectionId = undefined;
       if (record.sshProfileId) {
-        const sshConn = [...this.connections.values()].find((c) => c.profileId === record.sshProfileId);
+        // A single-session host keeps ONE login session: reuse the live
+        // connection instead of opening a second one, which would take the
+        // slot away from whoever holds it. The plain lookup also ignores
+        // connections that are still handshaking or already gone — a
+        // half-open record has no client to tunnel through.
+        const live = this.restrictedHostConnection(record.sshProfileId);
+        const sshConn = live ?? [...this.connections.values()].find((c) => (
+          c.profileId === record.sshProfileId && c.dead !== true && c.closing !== true && c.connecting !== true
+        ));
         if (sshConn) {
           sshConnectionId = sshConn.id;
         } else {
@@ -4976,6 +5075,222 @@ export default class SshOpsService extends TypertRemoteService {
       t("该服务器已被操作者标记为「单会话主机」：同一资源同时只能保持一条登录会话。"),
       t("请不要再新建连接；让 Agent 在调用里带上现有连接的 connection_id 走借用流程（操作者在 SSH 面板批准后生效）。")
     ].join("\n");
+  }
+
+  // ── restricted hosts (single-session servers) ────────────────────────────
+  //
+  // A server that keeps ONE login session alive cannot give a second agent a
+  // connection of its own: the newcomer takes the slot and the older session
+  // is dropped. The sharing path below therefore reuses the existing
+  // connection instead of opening a second one — but only after the borrow
+  // gate said yes, exactly like any other use of somebody else's connection.
+  // See docs/working/v0.7.0_受限主机共用连接_实施方案.md.
+
+  /**
+   * The sharing verdict for one saved resource.
+   *
+   * `restricted` is true only for a host the operator confirmed (or ticked
+   * manually). A detected-but-unconfirmed host reports `pending: true` and is
+   * NOT shareable yet — the detection reads a server-controlled error string,
+   * so a hostile server must not be able to downgrade an ordinary host into a
+   * shared one.
+   *
+   * @param {string|undefined|null} profileId
+   * @returns {{ restricted: boolean, source: string, pending: boolean }}
+   */
+  restrictedHostVerdict(profileId) {
+    if (profileId === undefined || profileId === null) return { restricted: false, source: "none", pending: false };
+    let profile;
+    try { profile = this.profileTable?.get?.(profileId); } catch { return { restricted: false, source: "none", pending: false }; }
+    return restrictedHostState(profile);
+  }
+
+  /**
+   * Whether this saved resource is a confirmed single-session host.
+   * @param {string|undefined|null} profileId
+   * @returns {boolean}
+   */
+  isRestrictedHost(profileId) {
+    return this.restrictedHostVerdict(profileId).restricted === true;
+  }
+
+  /**
+   * Remember what the plugin inferred about a resource: the host squeezed a
+   * peer connection off, or refused a second login with a session-limit
+   * message. This only RECORDS the observation — the operator confirms it by
+   * ticking the "single-session host" box, which is what enables sharing.
+   *
+   * @param {string|undefined|null} profileId
+   * @returns {Promise<boolean>} whether a new detection was recorded.
+   */
+  async markRestrictedHostDetected(profileId) {
+    if (profileId === undefined || profileId === null) return false;
+    try {
+      const table = this.requireProfileTable();
+      const record = table.get(profileId);
+      if (record === undefined) return false;
+      if (record.singleSessionHost === true) return false;
+      if (record.singleSessionDetected === true) return false;
+      await table.put(profileId, { ...record, singleSessionDetected: true, updatedAt: Date.now() });
+      this.log?.(`restricted host detected: profile=${profileId} (awaiting operator confirmation)`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Record the "this host refuses a second login" observation.
+   *
+   * The refusal is the rare shape of a single-session host: the server
+   * accepts the transport, then refuses the session because it already keeps
+   * one. Three conditions must hold before the plugin believes it:
+   *
+   *   1. the failure text mentions a session limit (server-controlled text,
+   *      so this alone proves nothing);
+   *   2. the failure is NOT an authentication rejection — a wrong password
+   *      must never be read as a session limit;
+   *   3. a live connection to the SAME resource already exists — without one
+   *      there is nothing to be squeezed out of.
+   *
+   * The verdict is only recorded (awaiting the operator's confirmation); it
+   * never enables sharing on its own.
+   *
+   * @param {object} record - the connection record that failed.
+   * @param {Error|{message?: string}|undefined} error
+   * @returns {Promise<boolean>} whether a new detection was recorded.
+   */
+  async noteSessionLimitRefusal(record, error) {
+    const profileId = record?.profileId;
+    if (profileId === undefined || profileId === null) return false;
+    const message = error?.message ?? String(error ?? "");
+    if (!looksLikeSessionLimit(message)) return false;
+    try {
+      const diagnosis = classifyConnectFailure(error instanceof Error ? error : new Error(message), record.authTracker, {
+        hasPassword: record.connectConfig?.password !== undefined,
+        hasPrivateKey: record.connectConfig?.privateKey !== undefined
+      });
+      if (diagnosis.stage === CONNECT_FAILURE_STAGES.AUTH || diagnosis.stage === CONNECT_FAILURE_STAGES.CREDENTIAL) return false;
+    } catch {
+      // A diagnosis that cannot be made is not a reason to accuse the host.
+      return false;
+    }
+    if (this.restrictedHostConnection(profileId) === null) return false;
+    // The connection that failed may itself be the live one (the refusal can
+    // happen after the handshake, while the session channel is opened). It
+    // does not squeeze itself out.
+    const live = this.restrictedHostConnection(profileId);
+    if (record?.id !== undefined && live.id === record.id) return false;
+    return await this.markRestrictedHostDetected(profileId);
+  }
+
+  /**
+   * The live connection of one saved resource that another agent may share.
+   * @param {string|undefined|null} profileId
+   * @returns {object|null}
+   */
+  restrictedHostConnection(profileId) {
+    return findRestrictedHostConnection(this.connections.values(), profileId);
+  }
+
+  /**
+   * Wait until no connection to this resource is still handshaking.
+   *
+   * On a single-session host two logins that overlap do not coexist — the
+   * newcomer takes the slot and the other one is dropped. When a second agent
+   * arrives while the first one is still connecting, opening its own
+   * connection would start exactly that race, so it waits for the first
+   * attempt to settle (and then shares its result) instead.
+   *
+   * @param {string|undefined|null} profileId
+   * @param {number} timeoutMs - how long to wait before giving up.
+   * @returns {Promise<boolean>} true when nothing is connecting any more.
+   */
+  async waitForConnectingProfile(profileId, timeoutMs = RESTRICTED_HOST_WAIT_MS) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const pending = [...this.connections.values()].some((connection) => (
+        connection.profileId === profileId && connection.connecting === true
+      ));
+      if (!pending) return true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return false;
+  }
+
+  /**
+   * Share the live connection of a restricted host instead of opening a
+   * second one.
+   *
+   * Sharing a single-session host is a BORROW in every sense: the other
+   * agent's connection is used, so the borrow gate decides and the owner is
+   * reminded. The only difference to an ordinary borrow is that no physical
+   * connection is opened — on a host with one session slot, opening one would
+   * take the slot away from the agent that is already working.
+   *
+   * Returns null when there is nothing to share (the caller then opens its
+   * own connection, which is safe while nobody else holds the host).
+   *
+   * @param {{profileId: string, name: string}} resolved - the saved resource.
+   * @param {string} agentKey - the calling agent.
+   * @param {AbortSignal|null} signal - lets the caller cancel a pending request.
+   * @returns {Promise<{ok: boolean, value?: object, error?: object}>}
+   */
+  async shareRestrictedHostConnection(resolved, agentKey, signal = null) {
+    const existing = this.restrictedHostConnection(resolved.profileId);
+    if (existing === null) return null;
+    const scope = this.agentScope();
+    const ownerKey = scope.ownerOf(existing.id);
+    const base = {
+      connectionId: existing.id,
+      profileId: resolved.profileId,
+      name: resolved.name,
+      host: existing.host,
+      port: existing.port,
+      username: existing.username
+    };
+    if (ownerKey === null || ownerKey === agentKey) {
+      // Ours already, or nobody's. Pointing at it never steals an ownership
+      // (setDefaultConnection would take an unowned connection over), and an
+      // unowned connection — the operator's own — is only borrowed, so the
+      // use is recorded.
+      scope.setDefaultConnectionUnowned(agentKey, existing.id);
+      void this.logUsage("share-adopt", { agentKey, connectionId: existing.id, source: ownerKey === null ? "unowned" : "own" });
+      return { ok: true, value: { ...base, reused: true, shared: true, borrowed: false, terminalOpened: false } };
+    }
+    // Somebody else's connection: this is a borrow, exactly as if the agent
+    // had named the id by hand. The gate decides; the owner is reminded.
+    const borrow = await this.acquireBorrow(existing.id, agentKey, { command: "", signal });
+    if (!borrow.ok) return { ok: false, error: borrow.error };
+    scope.setDefaultConnectionUnowned(agentKey, existing.id);
+    void this.logUsage("share-granted", { agentKey, connectionId: existing.id, source: "restricted-host" });
+    return { ok: true, value: { ...base, reused: true, shared: true, borrowed: true, terminalOpened: false } };
+  }
+
+  /**
+   * Tell the owner of a connection that a newer login on the same host took
+   * the server's single session slot away. The notice does not wake the
+   * session (same rule as the borrow reminder).
+   * @param {object} record - the connection that lost its transport.
+   */
+  notifyOwnerOfSqueeze(record) {
+    try {
+      const scope = this.agentScope();
+      const ownerKey = scope.ownerOf(record.id);
+      if (!isAgentKey(ownerKey)) return false;
+      const agent = this.ctx?.agents?.get?.(ownerKey);
+      if (agent === undefined || typeof agent?.inject !== "function") return false;
+      const label = this.shortConnectionLabel(record.id);
+      const text = t(`你建立的连接 ${label} 被同主机的另一条新连接挤掉了：该服务器只允许 1 个登录会话。已自动标记为「单会话主机（待确认）」，确认后同一台机器上的其他 Agent 将改为共用这条连接，而不是各自新建。`);
+      const summary = text.length > 120 ? `${text.slice(0, 119)}…` : text;
+      agent.inject(createUserMessage({
+        content: [{ type: "text", text }],
+        source: { kind: BORROW_REMINDER_SOURCE_KIND, form: "notice", summary }
+      }));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -6929,12 +7244,20 @@ export default class SshOpsService extends TypertRemoteService {
     const summaries = [];
     for (const record of this.agentScope().allPermissions()) {
       if (record.status === "pending") {
+        const connection = this.connections.get(record.connectionId);
         summaries.push({
           agentKey: record.agentKey,
           agentLabel: this.shortAgentLabel(record.agentKey),
           connectionId: record.connectionId,
           commandDigest: record.commandDigest ?? null,
-          requestedAt: record.requestedAt
+          requestedAt: record.requestedAt,
+          // What the operator is actually approving: which machine, whether
+          // the host keeps ONE login session (the shared-connection case),
+          // and which dangerous-command policy will be in force afterwards.
+          host: connection?.host ?? null,
+          port: connection?.port ?? null,
+          restricted: connection !== undefined && this.isRestrictedHost(connection.profileId),
+          policyMode: connection === undefined ? null : (this.resolveExecPolicy(connection.id)?.mode ?? null)
         });
       }
     }

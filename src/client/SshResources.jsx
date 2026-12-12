@@ -63,6 +63,7 @@ function emptyForm(defaultUsername) {
     defaultProjectPath: "",
     loginCommand: "",
     execPolicy: "",
+    singleSessionHost: false,
     proxyJump: [],
     secret: "",
     passphrase: "",
@@ -89,6 +90,7 @@ function profileToForm(profile) {
     defaultProjectPath: profile.defaultProjectPath ?? "",
     loginCommand: profile.loginCommand ?? "",
     execPolicy: profile.execPolicy ?? "",
+    singleSessionHost: profile.singleSessionHost === true,
     proxyJump: (profile.proxyJump ?? []).map((hop) => ({ ...hop, authKind: hop.authKind ?? "credential", password: "", privateKey: "", passphrase: "" }))
   };
 }
@@ -208,6 +210,10 @@ function ResourceEditor({ initial, groups, profiles, sharedCredentials = [], cre
         defaultProjectPath: form.defaultProjectPath.trim() || null,
         loginCommand: form.loginCommand.trim() || null,
         execPolicy: form.execPolicy || null,
+        // Always sent: the box IS the operator's verdict on the automatic
+        // detection, so ticking it confirms the host and unticking it
+        // dismisses the detection.
+        singleSessionHost: form.singleSessionHost === true,
         proxyJump: form.proxyJump.map((hop) => ({ profileId: hop.profileId }))
       });
       const primaryRef = form.authKind === "password" ? saved.credentialRefs.password : saved.credentialRefs.privateKey;
@@ -355,6 +361,12 @@ function ResourceEditor({ initial, groups, profiles, sharedCredentials = [], cre
                 <option value="custom">{t("自定义放行")}</option>
                 <option value="allowAll">{t("全部放行")}</option>
               </select>
+            </Field>
+            <Field label={t("单会话主机")} hint={t("该服务器同时只允许 1 个登录会话。勾选后，同一台机器上的多个 Agent 不再各自新建连接（新建会把对方踢下线），而是共用同一条连接（共用按借用处理，需在面板批准）")}>
+              <Check label={t("同一资源同时只保留一条登录会话")} checked={form.singleSessionHost} onChange={set("singleSessionHost")} />
+              {initial?.singleSessionDetected === true && !form.singleSessionHost
+                ? <div style={styles.advNotice}>{t("插件已自动识别到该服务器只允许 1 个会话（另一条连接被新连接挤掉）。勾选后生效；不勾选并保存则忽略此识别。")}</div>
+                : null}
             </Field>
           </div>
         )}

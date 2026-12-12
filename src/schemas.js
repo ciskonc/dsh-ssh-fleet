@@ -468,7 +468,12 @@ export const profileInfoSchema = profileMetadataSchema.extend({
   defaultProjectPath: projectDirectorySchema.nullable(),
   loginCommand: loginCommandSchema.nullable(),
   execPolicy: execPolicyModeSchema.nullable(),
-  singleSessionHost: z.boolean()
+  singleSessionHost: z.boolean(),
+  // The plugin's own inference (a peer connection was squeezed off this
+  // host). Read-only for the panel: the operator confirms it by ticking
+  // "single-session host", and only that tick enables sharing. Optional so a
+  // hand-built profile shape still validates.
+  singleSessionDetected: z.boolean().optional()
 });
 
 const credentialInfoSchema = z.object({ credentialId: credentialIdSchema, name: z.string(), authKind: profileAuthKindSchema, credentialConfigured: z.boolean(), passphraseConfigured: z.boolean(), secondaryConfigured: z.boolean() });

@@ -219,6 +219,7 @@ test("ordinary host: the agent still opens its own connection (decision 41)", as
   assert.equal(result.ok, true);
   assert.equal(result.value.shared, false);
   assert.equal(result.value.reused, false);
+  assert.equal(result.value.borrowed, false, "a connection of its own needs no borrow");
   assert.equal(connects, 1, "an ordinary host still gets a connection of its own");
 });
 

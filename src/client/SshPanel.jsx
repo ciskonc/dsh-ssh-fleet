@@ -976,11 +976,31 @@ function BorrowCard({ api }) {
     <div style={panelStyles.borrowCard}>
       {pending.map((entry) => {
         const key = `pending:${entry.agentKey}:${entry.connectionId}`;
+        // A single-session host is the case where the operator must read more
+        // than a command digest before pressing 同意: the borrow is long-lived,
+        // it covers the whole terminal, and it carries the danger-matrix
+        // authorization for the borrower's subagents. Say so on the card.
+        const shared = entry.restricted === true;
         return (
           <div key={key} style={panelStyles.borrowRow}>
             <span style={panelStyles.borrowDigest} title={entry.commandDigest ?? ""}>
               {t("Agent")} {entry.agentLabel ?? entry.agentKey} {t("请求借用连接")} {shortConn(entry.connectionId)}{entry.commandDigest ? `: ${entry.commandDigest}` : ""}
             </span>
+            {shared ? (
+              <span style={{ ...panelStyles.borrowDigest, display: "block", whiteSpace: "normal" }}>
+                {t("该服务器只允许 1 个登录会话，共用同一条连接可以避免互相踢线。")}
+                {"\n"}
+                {t("批准后生效，且长期有效（直到你点「收回」）：")}
+                {"\n"}
+                {t("① 对方可在该连接上执行任意命令；本次批准同时授权对方及其子代理执行危险命令。")}
+                {"\n"}
+                {t("② 对方可读取该连接终端的全部历史输出与后续输出。")}
+                {"\n"}
+                {t("③ 对方可在本连接上使用文件传输、隧道等工具。")}
+                {"\n"}
+                {t(`当前生效的危险命令策略：${entry.policyMode ? execPolicyLabel(entry.policyMode) : "—"}`)}
+              </span>
+            ) : null}
             <button type="button" style={panelStyles.btnPrimary} disabled={busyKey === key} onClick={() => decide("approve", entry)}>
               {busyKey === key ? t("处理中…") : t("同意")}
             </button>

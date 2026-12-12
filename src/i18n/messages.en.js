@@ -1070,5 +1070,20 @@ export const en = {
   "选择目标对话": "Pick the target conversation",
   "无法自动确定目标（没有或多个对话正在工作）；请点选要把该连接设为默认连接的对话。空闲对话同样可以选。": "Cannot auto-pick a target (zero or several conversations are working); click the conversation that should get this connection as its default. Idle conversations can be picked too.",
   "（工作中）": " (working)",
-  "（空闲）": " (idle)"
+  "（空闲）": " (idle)",
+  // ── restricted host sharing (0.7.0) ──
+  "借用已获批准": "the borrow was approved",
+  "连接属于你": "the connection is yours",
+  "已连接保存的服务器「${value.name}」（${value.username}@${value.host}:${value.port}，id: ${value.connectionId}）。该服务器只允许 1 个登录会话，本次没有新建连接，而是共用已有连接（${shareNote}），并已设为你的默认 SSH 连接，后续 ssh_exec 等工具默认作用于这台机器。": "Connected to the saved server “${value.name}” (${value.username}@${value.host}:${value.port}, id: ${value.connectionId}). The server keeps only one login session, so no new connection was opened — the existing connection is shared (${shareNote}) and it is now your default SSH connection, so ssh_exec and the other tools act on this machine by default.",
+  "你建立的连接 ${label} 被同主机的另一条新连接挤掉了：该服务器只允许 1 个登录会话。已自动标记为「单会话主机（待确认）」，确认后同一台机器上的其他 Agent 将改为共用这条连接，而不是各自新建。": "The connection ${label} you opened was squeezed off by a newer connection to the same host: that server keeps only one login session. It was marked as a “single-session host (pending confirmation)” automatically — once you confirm it, the other agents on this machine will share this connection instead of opening one each.",
+  "单会话主机": "Single-session host",
+  "该服务器同时只允许 1 个登录会话。勾选后，同一台机器上的多个 Agent 不再各自新建连接（新建会把对方踢下线），而是共用同一条连接（共用按借用处理，需在面板批准）": "This server keeps only one login session at a time. Ticking it stops the agents on this machine from opening a connection each (which would kick the other one off) — they share one connection instead (a share counts as a borrow and needs your approval in the panel).",
+  "同一资源同时只保留一条登录会话": "Keep only one login session alive for this resource",
+  "插件已自动识别到该服务器只允许 1 个会话（另一条连接被新连接挤掉）。勾选后生效；不勾选并保存则忽略此识别。": "The plugin noticed on its own that this server keeps only one session (another connection was squeezed off by a newer one). Ticking the box confirms it; saving without ticking it ignores the detection.",
+  "该服务器只允许 1 个登录会话，共用同一条连接可以避免互相踢线。": "This server keeps only one login session; sharing one connection avoids the agents kicking each other off.",
+  "批准后生效，且长期有效（直到你点「收回」）：": "It takes effect once you approve and stays valid until you press “revoke”:",
+  "① 对方可在该连接上执行任意命令；本次批准同时授权对方及其子代理执行危险命令。": "① The other side may run any command on this connection — this approval also authorises their sub-agents to run dangerous commands.",
+  "② 对方可读取该连接终端的全部历史输出与后续输出。": "② The other side may read the full terminal history of this connection and everything printed on it afterwards.",
+  "③ 对方可在本连接上使用文件传输、隧道等工具。": "③ The other side may use file transfer, tunnels and the other tools on this connection.",
+  "当前生效的危险命令策略：${policy}": "Dangerous-command policy in force: ${policy}"
 };

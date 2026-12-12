@@ -487,7 +487,8 @@ function connection(id, overrides = {}) {
   assert.match(connectRendered, /可在右侧 SSH 面板查看/);
   assert.match(connectRendered, /你的默认 SSH 连接/, "the result says the connection is the agent's own default");
   assert.match(listTool.description, /OWN default connection|own default/i, "ssh_list describes per-agent defaults");
-  assert.match(connectTool.description, /never reused|always false/i, "ssh_connect_profile says connections are never reused");
+  assert.match(connectTool.description, /single-session host|one login session/i, "ssh_connect_profile says a single-session host is shared instead of opened twice");
+  assert.match(connectTool.description, /each agent opens its own connection/i, "ssh_connect_profile keeps the per-agent connection on ordinary hosts");
   assert.match(tools.find((tool) => tool.name === "ssh_connect").description, /YOUR default connection/i);
 }
 

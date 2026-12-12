@@ -547,7 +547,7 @@ export function registerSshSessionTools(ctx, service) {
 
   ctx.tools.register(defineTool({
     name: "ssh_connect_profile",
-    description: "Open a saved server by name as a NEW connection of your own and make it YOUR default connection; it appears in the right-side terminal. Each agent opens its own connection — an already-open connection for the same server is never reused (reused is always false). Requires AI auto-connect. If disabled, ask the operator to connect. Never fall back to ssh_connect with credentials from chat.",
+    description: "Open a saved server by name and make it YOUR default connection; it appears in the right-side terminal. On an ordinary server each agent opens its own connection (reused is false). On a server that keeps only ONE login session alive (a single-session host), opening a second connection would drop the session another agent is using, so the existing connection is shared instead (reused is true) and the borrow has to be approved in the SSH panel first. Requires AI auto-connect. If disabled, ask the operator to connect. Never fall back to ssh_connect with credentials from chat.",
     parameters: {
       resource: { type: "string", required: true, description: "The saved resource's name as shown by ssh_list (e.g. 'dev', 'prod'), or its profile id. A unique partial name is accepted; unknown or ambiguous names fail with the list of available resources. Saved names are often the raw host/IP literal — check ssh_list detail:'full' first instead of guessing a name." }
     },
@@ -563,17 +563,32 @@ export function registerSshSessionTools(ctx, service) {
           port: { type: "integer", required: true },
           username: { type: "string", required: true },
           reused: { type: "boolean", required: true },
+          // True when the connection was shared instead of opened: the host
+          // keeps one login session, so a second one would have dropped the
+          // session another agent is using. Optional so an older caller shape
+          // still validates.
+          shared: { type: "boolean" },
+          // True when the shared connection belongs to another conversation and
+          // the borrow was granted (by the operator or by the borrow switch).
+          borrowed: { type: "boolean" },
           terminalOpened: { type: "boolean", required: true },
           warning: { type: "string" }
         }
       },
       render(_args, value) {
-        const base = t(`已连接保存的服务器「${value.name}」（${value.username}@${value.host}:${value.port}，id: ${value.connectionId}），并已设为你的默认 SSH 连接，后续 ssh_exec 等工具默认作用于这台机器。${value.terminalOpened ? t("已为它打开终端会话（可在右侧 SSH 面板查看该机器）。") : ""}`);
+        // The share note is resolved first so the template keeps one
+        // interpolation per value — the i18n catalog keys messages by their
+        // template source and needs the English form to have the same number
+        // of placeholders.
+        const shareNote = value.borrowed === true ? t("借用已获批准") : t("连接属于你");
+        const base = value.shared === true
+          ? t(`已连接保存的服务器「${value.name}」（${value.username}@${value.host}:${value.port}，id: ${value.connectionId}）。该服务器只允许 1 个登录会话，本次没有新建连接，而是共用已有连接（${shareNote}），并已设为你的默认 SSH 连接，后续 ssh_exec 等工具默认作用于这台机器。`)
+          : t(`已连接保存的服务器「${value.name}」（${value.username}@${value.host}:${value.port}，id: ${value.connectionId}），并已设为你的默认 SSH 连接，后续 ssh_exec 等工具默认作用于这台机器。${value.terminalOpened ? t("已为它打开终端会话（可在右侧 SSH 面板查看该机器）。") : ""}`);
         return [{ type: "text", text: value.warning ? `${base}\n⚠️ ${value.warning}` : base }];
       }
     },
     async execute(args, exec) {
-      const result = await service.agentConnectProfile({ resource: args.resource, agentKey: agentKeyOf(exec) });
+      const result = await service.agentConnectProfile({ resource: args.resource, agentKey: agentKeyOf(exec), signal: exec?.signal ?? null });
       if (!result.ok) throw new Error(`ssh_connect_profile failed: ${result.error.message}`);
       // Same background shell probe as ssh_connect (optional for the same reason).
       void service.probeRemoteShell?.(result.value.connectionId);

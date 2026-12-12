@@ -200,6 +200,18 @@ Under **Settings → SSH resources → edit a resource → Advanced** (right bel
 - **Watching is never interrupted**: connections an agent builds appear as background tabs without switching the tab you are currently watching; on a plain host, multiple agents connecting to the same server each build their own independent connection (no sharing);
 - **Watch any time**: the operator can click a tab at any time to switch to that agent's terminal view (a read-only view switch that changes neither ownership nor cursors).
 
+#### Single-session hosts (servers that allow one login at a time)
+
+Some devices (routers, NAS boxes, firmware-limited servers) keep only **one** login session alive at a time: a second agent that opens its own connection does not get a second session — it drops the first one.
+
+For such servers the plugin can **share one connection** instead:
+
+- **How to turn it on**: tick **single-session host** under **Settings → SSH Resources → edit the server → Advanced options**. The plugin also detects this on its own (it sees another connection squeezed off by a newer one, or the server refusing a login with a "session limit" wording), but the automatic verdict is only a **suggestion** — it takes effect only after you tick the box. The detection reads the server's own error text, and a compromised server must not be able to downgrade an ordinary host into a shared one. Saving without ticking it ignores the detection.
+- **What changes**: the second agent on that machine no longer opens a connection; it reuses the existing one. **A share counts as a borrow** — the panel asks you to approve it, and the connection owner receives a reminder that does not wake the session.
+- **Read the card before approving**: sharing means the other side may run any command on that connection (this approval also authorises its sub-agents to run dangerous commands), may read the connection's **entire terminal history and everything printed afterwards**, and may use file transfer and tunnels. The permission is **long-lived** until you press "revoke".
+- **No more kicking each other**: a connection squeezed off a single-session host is not reconnected automatically (otherwise two agents take turns kicking each other in a loop).
+- **Ordinary servers are unaffected**: they keep one connection per agent.
+
 ### 6.3 AI command execution policy (important)
 
 This is the dial for how much the AI may do, configured under **Settings → SSH Resources → AI command execution policy**, with three tiers:

@@ -159,6 +159,40 @@ const STREAM_HIGH_WATER_MARK = 256 * 1024;
 // unread body bytes precede it (Node reports request close only after the body
 // drains), so an idle-socket timeout backstops the cancelled-upload cleanup.
 const STREAM_IDLE_TIMEOUT_MS = 30000;
+
+/**
+ * The request-source fence of the streaming byte routes, across host
+ * generations. DSH 0.2.x exposes `connection.requestRejection(req)` and this
+ * route runs it itself. DSH 0.3.0-rc.1 removed that method: the webServer now
+ * admits every named route before its handler runs (`auth` defaults to
+ * `required`, decided through `webserver/authorize` by
+ * `connection.admit(request)`) and hands the admitted Peer to the handler as
+ * its third argument. Order: the legacy verdict, then an already admitted
+ * Peer, then `admit()`. A host offering none of the three is refused, so the
+ * byte plane never ships without a fence.
+ * @param {object} connection - the host's `connection` service.
+ * @param {object} req - Node HTTP request (headers, method, url, socket).
+ * @param {object|undefined} peer - Peer the webServer admitted for this call.
+ * @returns {number|undefined} 401/403/503 to refuse with, or undefined to serve.
+ */
+export function streamRequestRejection(connection, req, peer) {
+  if (typeof connection?.requestRejection === "function") {
+    return connection.requestRejection(req);
+  }
+  if (peer !== undefined && peer !== null) return undefined;
+  if (typeof connection?.admit === "function") {
+    const verdict = connection.admit({
+      headers: req.headers,
+      ...(req.method !== undefined ? { method: req.method } : {}),
+      ...(req.url !== undefined ? { url: req.url } : {}),
+      ...(req.socket !== undefined && req.socket !== null ? { socket: { destroyed: req.socket.destroyed === true } } : {})
+    });
+    if (verdict !== null && typeof verdict === "object" && "rejection" in verdict) return verdict.rejection;
+    return undefined;
+  }
+  return 403;
+}
+
 // batchRun opens a full SSH connect + exec per target; an unbounded Promise.all
 // would storm every selected server (and any rate-limited network path between)
 // at once. Worker-pool the targets instead.
@@ -774,8 +808,10 @@ export default class SshOpsService extends TypertRemoteService {
       hostCtx.effect(() => hostCtx.webServer.register({
         kind: "prefix",
         path: STREAM_ROUTE_PREFIX,
-        handler: (req, res) => {
-          this.handleStreamRoute(req, res, hostCtx.connection);
+        // The webServer admits the route first (DSH 0.3.0-rc.1) and passes the
+        // admitted Peer as the third handler argument; older hosts pass none.
+        handler: (req, res, peer) => {
+          this.handleStreamRoute(req, res, hostCtx.connection, peer);
         }
       }), "ssh-fleet: streaming file routes");
 
@@ -5578,9 +5614,12 @@ export default class SshOpsService extends TypertRemoteService {
   // the typert business envelope ({ok:false,error:{code,message}}) with an HTTP
   // status for the transport-level outcome; success replies are {ok:true,value}.
 
-  /** Route entry: auth fence first, then path/method dispatch. */
-  handleStreamRoute(req, res, connection) {
-    const rejection = connection.requestRejection(req);
+  /**
+   * Route entry: auth fence first, then path/method dispatch.
+   * @param {object|undefined} peer - Peer the webServer admitted (DSH 0.3.0-rc.1).
+   */
+  handleStreamRoute(req, res, connection, peer) {
+    const rejection = streamRequestRejection(connection, req, peer);
     if (rejection !== void 0) {
       res.writeHead(rejection, { "content-type": "text/plain; charset=utf-8" });
       res.end(rejection === 401 ? "unauthorized" : "forbidden");

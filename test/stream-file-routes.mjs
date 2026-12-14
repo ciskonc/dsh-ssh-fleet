@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
-import SshOpsService from "../src/index.js";
+import SshOpsService, { streamRequestRejection } from "../src/index.js";
 
 function response() {
   return {
@@ -52,6 +52,80 @@ function response() {
 }
 
 console.log("stream routes: archive namespace guard passed");
+
+// The route's request-source fence follows the host generation it runs on.
+// DSH 0.3.0-rc.1 removed connection.requestRejection(req): the webServer now
+// admits every named route before its handler (auth defaults to "required")
+// and hands the admitted Peer to the handler as its third argument; the same
+// verdict is available through connection.admit(request) as { peer } or
+// { rejection }. Reading the removed method threw a TypeError on the first
+// line of every request, so the byte plane (SFTP upload/download streams)
+// answered 500. DSH 0.2.x hosts still answer through requestRejection, and
+// that verdict outranks everything else. Without any fence the route refuses.
+{
+  const service = Object.create(SshOpsService.prototype);
+  const ARCHIVE = "/ssh-fleet/stream/archive?connectionId=c1&path=%2Fdata";
+  const request = (overrides = {}) => ({ method: "GET", url: ARCHIVE, headers: { host: "127.0.0.1:3086" }, socket: { destroyed: false }, ...overrides });
+  const serve = (connection, peer, req = request()) => {
+    const res = response();
+    assert.doesNotThrow(() => service.handleStreamRoute(req, res, connection, peer));
+    return res;
+  };
+  // 501 is the archive branch: proof the fence let the request through.
+  const SERVED = 501;
+  const peer = { principal: { kind: "owner" } };
+
+  // Admitted by the webServer (Peer handed over): served, admit() not consulted.
+  const consulted = [];
+  assert.equal(serve({ admit: (facts) => { consulted.push(facts); return { rejection: 403 }; } }, peer).status, SERVED);
+  assert.deepEqual(consulted, []);
+
+  // No Peer: admit() decides, and receives the request facts the host fence reads.
+  const facts = [];
+  const admitOnly = (verdict) => ({ admit: (value) => { facts.push(value); return verdict; } });
+  const refused = serve(admitOnly({ rejection: 403 }), undefined);
+  assert.equal(refused.status, 403);
+  assert.equal(refused.body, "forbidden");
+  assert.equal(serve(admitOnly({ rejection: 401 }), undefined).body, "unauthorized");
+  assert.equal(serve(admitOnly({ rejection: 503 }), undefined).status, 503);
+  assert.deepEqual(facts[0], { headers: { host: "127.0.0.1:3086" }, method: "GET", url: ARCHIVE, socket: { destroyed: false } });
+  assert.equal(serve(admitOnly({ peer }), undefined).status, SERVED);
+
+  // A request whose carrier already dropped reports that socket state.
+  const dropped = [];
+  streamRequestRejection({ admit: (value) => { dropped.push(value); return { rejection: 403 }; } }, request({ socket: { destroyed: true } }), undefined);
+  assert.equal(dropped[0].socket.destroyed, true);
+  assert.equal(streamRequestRejection({ admit: () => ({ rejection: 403 }) }, request({ socket: undefined }), undefined), 403);
+  // A request without method/url still gets a fence decision.
+  const bare = [];
+  assert.equal(streamRequestRejection({ admit: (value) => { bare.push(value); return { rejection: 401 }; } }, { headers: {} }, undefined), 401);
+  assert.deepEqual(bare, [{ headers: {} }]);
+
+  // No fence at all: refused, never a TypeError that turns the route into a 500.
+  assert.equal(serve({}, undefined).status, 403);
+  assert.equal(serve(undefined, undefined).status, 403);
+  assert.equal(serve(null, null).status, 403);
+}
+
+// DSH 0.2.x hosts answer through requestRejection(req) alone: that verdict
+// stands, an undefined one serves, and an admitted Peer never bypasses it.
+{
+  const service = Object.create(SshOpsService.prototype);
+  const ARCHIVE = "/ssh-fleet/stream/archive?connectionId=c1&path=%2Fdata";
+  const seen = [];
+  const legacy = (verdict) => ({ requestRejection: (req) => { seen.push(req); return verdict; } });
+  const req = { method: "GET", url: ARCHIVE, headers: { host: "127.0.0.1:3086" }, socket: {} };
+  const peer = { principal: { kind: "owner" } };
+  const admitted = response();
+  service.handleStreamRoute(req, admitted, legacy(undefined), undefined);
+  assert.equal(admitted.status, 501);
+  assert.equal(seen[0], req, "the legacy fence receives the raw request");
+  const refused = response();
+  service.handleStreamRoute(req, refused, legacy(403), peer);
+  assert.equal(refused.status, 403, "a legacy refusal outranks an admitted Peer");
+}
+
+console.log("stream routes: request-source fence follows the host generation (0.2.x requestRejection / 0.3.0-rc.1 admitted Peer + admit)");
 
 // A browser disconnect must stop the upstream SFTP stream, even if the peer
 // would otherwise continue producing data indefinitely.

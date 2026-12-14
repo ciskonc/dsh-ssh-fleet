@@ -27,6 +27,12 @@
  *     `session/event` listener can release packs the very first turn needs;
  *   - `restrict()` throws on names outside the agent's visible set, so every
  *     pack deny list is intersected with `agent.ctx.tools.schemas(agent)`.
+ *
+ * DSH 0.3.0-rc.1 keeps every fact above except the last read: the schema view
+ * `schemas(agent)` is gone, and the agent's root registry lists its entries
+ * through `getAll(agent)` instead (an unregistered name in a `deny` list is
+ * accepted there, so the intersection stays a precision aid rather than a
+ * crash guard). `visibleNames` reads either.
  */
 import { z } from "zod";
 import { defineDomain, domainTable } from "@deepseek-ai/dsh-storage-domain";
@@ -322,10 +328,15 @@ export function initDisclosure({ ctx, service, table }) {
 
   const visibleNames = (agent) => {
     try {
-      const schemas = agent?.ctx?.tools?.schemas;
-      if (typeof schemas !== "function") return null;
-      const listed = schemas.call(agent.ctx.tools, agent);
-      return new Set((Array.isArray(listed) ? listed : []).map((entry) => entry?.name).filter((name) => typeof name === "string"));
+      const tools = agent?.ctx?.tools;
+      // DSH 0.2.x answers `schemas(agent)`; 0.3.0-rc.1 replaced the schema
+      // view with the root registry's entries, `getAll(scope)`. Both list
+      // every tool the agent can call.
+      const listed = typeof tools?.schemas === "function"
+        ? tools.schemas(agent)
+        : typeof tools?.getAll === "function" ? tools.getAll(agent) : null;
+      if (!Array.isArray(listed)) return null;
+      return new Set(listed.map((entry) => entry?.name).filter((name) => typeof name === "string"));
     } catch {
       return null;
     }

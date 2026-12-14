@@ -53,18 +53,30 @@ function makeTable(initial = {}) {
 /**
  * Agent mock: records every restrict call; `visible` decides the schema view;
  * restrictDisabled simulates hosts/scopes where restrict throws.
+ * `registryApi` picks the host generation: "schemas" is DSH 0.2.x
+ * (`ctx.tools.schemas(agent)`), "getAll" is 0.3.0-rc.1 (`getAll(scope)`, no
+ * schemas()), "none" is a registry that offers neither.
  */
-function makeAgent({ id = "session-11111111-1111-4111-8111-111111111111", visible = null, restrictDisabled = false } = {}) {
+function makeAgent({ id = "session-11111111-1111-4111-8111-111111111111", visible = null, restrictDisabled = false, registryApi = "schemas" } = {}) {
   const restrictions = [];
+  const scopes = [];
+  const catalog = () => (visible === null
+    ? [...CORE_TOOLS, ...REMOTE_OPS.tools, ...DB_PACK.tools].map((name) => ({ name }))
+    : visible.map((name) => ({ name })));
   const agent = {
     id,
     restrictions,
+    scopes,
     sections: [],
     ctx: {
       tools: {
-        schemas: () => (visible === null
-          ? [...CORE_TOOLS, ...REMOTE_OPS.tools, ...DB_PACK.tools].map((name) => ({ name }))
-          : visible.map((name) => ({ name}))),
+        ...(registryApi === "schemas" ? { schemas: () => catalog() } : {}),
+        ...(registryApi === "getAll" ? {
+          getAll: (scope) => {
+            scopes.push(scope);
+            return catalog();
+          }
+        } : {}),
         restrict: ({ deny }) => {
           if (restrictDisabled) throw new Error("restrict unavailable");
           const entry = { deny: [...deny], lifted: false };
@@ -375,6 +387,50 @@ test("visibleTools reports no-live-agent without a registry hit", async () => {
     const outcome = await controller.visibleTools("session-99999999-9999-4999-8999-999999999999");
     assert.equal(outcome.ok, false);
     assert.equal(outcome.error, "no-live-agent");
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("DSH 0.3.0-rc.1 lists an agent's tools through getAll(scope); the gate and the panel read follow", async () => {
+  // 0.3.0-rc.1 removed ctx.tools.schemas(agent); the agent's root registry
+  // answers getAll(agent) instead. Reading schemas() alone made
+  // visibleNames() null on that host: every deny list skipped the
+  // intersection, and the panel's visibleTools() fell to "no-registry",
+  // taking the mechanical E2E evidence with it.
+  const { ctx, agents } = makeCtx();
+  const controller = initDisclosure({ ctx, service: makeService(), table: makeTable() });
+  try {
+    const visible = [...CORE_TOOLS, "ssh_write", "sftp_read", "db_query"];
+    const agent = makeAgent({ registryApi: "getAll", visible });
+    agents.byId.set(agent.id, agent);
+    ctx.emit("agent/created", { agent, source: "fresh" });
+    await settle();
+    assert.equal("schemas" in agent.ctx.tools, false, "the 0.3.0-rc.1 mock must not carry the removed schemas()");
+    // Two packs gate (remote-ops and db), each with exactly the names the
+    // getAll() view lists: the intersection survives the host change.
+    assert.equal(agent.restrictions.length, 2);
+    assert.deepEqual(agent.restrictions.flatMap((entry) => entry.deny).sort(), ["db_query", "sftp_read", "ssh_write"]);
+    // The scope argument is the agent itself, the 0.3.0-rc.1 ScopeKey form.
+    assert.equal(agent.scopes.length > 0 && agent.scopes.every((scope) => scope === agent), true);
+    const outcome = await controller.visibleTools(agent.id);
+    assert.equal(outcome.ok, true);
+    assert.deepEqual(outcome.tools, [...visible].sort());
+    assert.equal(outcome.agents, 1);
+  } finally {
+    controller.dispose();
+  }
+});
+
+test("a registry with neither schemas() nor getAll() reports no-registry instead of guessing", async () => {
+  const { ctx, agents } = makeCtx();
+  const controller = initDisclosure({ ctx, service: makeService(), table: makeTable() });
+  try {
+    const agent = makeAgent({ registryApi: "none" });
+    agents.byId.set(agent.id, agent);
+    const outcome = await controller.visibleTools(agent.id);
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.error, "no-registry");
   } finally {
     controller.dispose();
   }

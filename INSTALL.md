@@ -4,7 +4,7 @@
 
 ## 更新已安装的插件
 
-使用 DSH 左侧的插件管理从 npm 安装包名 `dsh-ssh-fleet`（命令行方式：`dsh plugin --profile <profile> add dsh-ssh-fleet`）。也可经 Git 通道安装源码（安装期由 `prepare` 钩子自动构建）：`dsh plugin --profile <profile> add github:ciskonc/dsh-ssh-fleet#v0.5.0`。支持更新的 DSH 版本会为注册表安装且被宿主标记为可更新的插件提供版本检查与更新。更新前完成 SSH 连接和文件传输；根据宿主提示决定是否重启。
+使用 DSH 左侧的插件管理从 npm 安装包名 `dsh-ssh-fleet`（命令行方式：`dsh plugin --profile <profile> add dsh-ssh-fleet`）。也可经 Git 通道安装源码（安装期由 `prepare` 钩子自动构建）：`dsh plugin --profile <profile> add github:ciskonc/dsh-ssh-fleet#vX.Y.Z`。支持更新的 DSH 版本会为注册表安装且被宿主标记为可更新的插件提供版本检查与更新。更新前完成 SSH 连接和文件传输；根据宿主提示决定是否重启。
 
 本地 `link:`、Git 和压缩包安装不会显示宿主的注册表版本更新区块；按各自的来源更新。
 
@@ -20,12 +20,12 @@
 
 ## 旧版安装步骤（仅供历史参考）
 
-以下内容记录的是旧版、特定环境的安装示例，不是当前 Desktop 的通用命令。示例中的 `web` profile、路径、0.3.12 包和命令选项均须按实际宿主重新确认；不要直接复制执行。
+以下内容记录的是旧版、特定环境的安装示例，不是当前 Desktop 的通用命令。示例中的 `web` profile、路径、包版本和命令选项均须按实际宿主重新确认；不要直接复制执行。
 
 ## 0. 前置条件
 
 - 已安装并运行 **DSH Desktop**。
-- 已取得成品包 `dsh-ssh-ops-0.3.12.tgz`（来源：GitHub Releases 下载，或源码 `npm run pack:release` 构建产物 `release/` 下）。
+- 已取得成品包 `dsh-ssh-fleet-X.Y.Z.tgz`（来源：GitHub Releases 下载，或源码 `npm run pack:release` 构建产物 `release/` 下）。
 
 ### 兼容性
 
@@ -56,22 +56,22 @@ $dsh  = "<INSTALL_DIR>\DSH Desktop\resources\app\node_modules\@deepseek-ai\dsh\l
 把 `<TARBALL>` 替换为 tgz 的绝对路径。
 
 ```powershell
-dsh plugin --profile web add "<TARBALL>\dsh-ssh-ops-0.3.12.tgz"
+dsh plugin --profile web add "<TARBALL>\dsh-ssh-fleet-X.Y.Z.tgz"
 ```
 
 若 `dsh` 不在 PATH，用：
 
 ```powershell
-& $node $dsh plugin --profile web add "<TARBALL>\dsh-ssh-ops-0.3.12.tgz"
+& $node $dsh plugin --profile web add "<TARBALL>\dsh-ssh-fleet-X.Y.Z.tgz"
 ```
 
 ## 3. 校验安装结果
 
 安装成功应满足全部 3 条（Windows 下 profile 目录为 `%APPDATA%\dsh-desktop\harness\profiles\web`）：
 
-1. `profiles\web\package.json` 的 `dependencies` 含 `"dsh-ssh-ops"`；
-2. 同一文件 `dsh.profile.bundles` 数组含 `"dsh-ssh-ops"`；
-3. `profiles\web\node_modules\dsh-ssh-ops\lib\` 下存在 `index.js` 与 `client.js`。
+1. `profiles\web\package.json` 的 `dependencies` 含 `"dsh-ssh-fleet"`；
+2. 同一文件 `dsh.profile.bundles` 数组含 `"dsh-ssh-fleet"`；
+3. `profiles\web\node_modules\dsh-ssh-fleet\lib\` 下存在 `index.js` 与 `client.js`。
 
 > 第 3 条不满足（`lib\` 缺失）通常出现在 `github:` 源码渠道且宿主 pnpm（≥ 10）拦截了依赖的构建脚本：进入 `node_modules\dsh-ssh-fleet\` 执行 `npm install && npm run build`（或在该 profile 的 pnpm 配置 `onlyBuiltDependencies` 中放行 `dsh-ssh-fleet`），然后重启。tgz 渠道的包自带 `lib\`，不受此影响。
 
@@ -91,10 +91,10 @@ dsh plugin --profile web add "<TARBALL>\dsh-ssh-ops-0.3.12.tgz"
 ## 6. 卸载 / 回滚
 
 ```powershell
-dsh plugin --profile web remove dsh-ssh-ops
+dsh plugin --profile web remove dsh-ssh-fleet
 ```
 
-（或手动：从 `profiles\web\package.json` 移除 `dsh-ssh-ops` 依赖与 `bundles` 条目，然后重启 DSH Desktop。）
+（或手动：从 `profiles\web\package.json` 移除 `dsh-ssh-fleet` 依赖与 `bundles` 条目，然后重启 DSH Desktop。）
 
 ---
 

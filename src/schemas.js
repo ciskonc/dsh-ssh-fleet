@@ -189,6 +189,11 @@ export const agentSettingsResultSchema = resultSchema(z.object({
   // Progressive disclosure switches (goal ⑤); absent = older host build.
   disclosureEnabled: z.boolean().optional(),
   disclosureAutoRelease: z.boolean().optional(),
+  // Runtime-only read-backs (allowBorrow, borrowReminders, the three
+  // timeouts, borrowPermissions, borrowRequests) are deliberately NOT declared
+  // here: the host gateway passes results through unstripped, and a panel from
+  // another build must still read whatever it knows about. Only REQUEST keys
+  // are stripped when undeclared — see agentSettingsSaveRequestSchema.
   // The custom tier's checklist as served by the host (single source of truth).
   categories: z.array(z.object({ key: z.string(), label: z.string() })).optional()
 }));
@@ -208,6 +213,8 @@ export const agentSettingsSaveRequestSchema = z.object({
   // schema, so a missing field means the panel saves old values forever with
   // no error (0.6.0 regression: the allow-borrow switch was a no-op).
   allowBorrow: z.boolean().optional(),
+  // v0.7.2: borrow-start / revocation-done reminders to the owner (default on).
+  borrowReminders: z.boolean().optional(),
   borrowRequestTimeoutMs: z.number().optional(),
   queueTimeoutMs: z.number().optional(),
   leaseTimeoutMs: z.number().optional()
@@ -290,6 +297,9 @@ export const languageSaveRequestSchema = z.object({ language: languageValueSchem
 const borrowEntryBaseSchema = z.object({
   agentKey: z.string(),
   agentLabel: z.string(),
+  // Operator-facing conversation title (v0.7.2), when the host has one;
+  // the panel shows it instead of the bare agent-xxxx label.
+  agentTitle: z.string().optional(),
   connectionId: z.string(),
   commandDigest: z.string().nullable().optional()
 });

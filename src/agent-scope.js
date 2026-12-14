@@ -428,6 +428,24 @@ export function createAgentScope() {
       return found;
     },
 
+    /**
+     * Every agent holding a LIVE borrow permission on `connectionId` right
+     * now — a non-empty result means the connection is SHARED (v0.7.2: an
+     * approved borrower uses it alongside its owner). Each record is settled
+     * through `permissionOf` first, so an active grant past `expiresAt` is
+     * folded to revoked here and never counts: reading the raw status would
+     * keep calling a connection shared forever after a time-limited grant
+     * lapsed. `pending` is not shared yet and `revoking` is no longer shared
+     * (the operator is ending it).
+     */
+    activeBorrowerKeysOf(connectionId, now = Date.now()) {
+      const keys = [];
+      for (const record of scope.permissionsOfConnection(connectionId)) {
+        if (scope.permissionOf(record.agentKey, record.connectionId, now)?.status === "active") keys.push(record.agentKey);
+      }
+      return keys;
+    },
+
     /** Every permission record, for service-level ledgers and revocation
      * sweeps. Read-only copies of the live records. */
     allPermissions() {

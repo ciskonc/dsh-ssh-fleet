@@ -11,6 +11,12 @@
  *   action or on mount/session change.
  * - Rehide keeps the terminal alive; it only re-restricts the definitions,
  *   so the button never needs a confirmation.
+ * - Every pack chip states its STATUS next to the action (v0.7.2, operator
+ *   request): with action words alone ("放行" / "重新隐藏") the operator could
+ *   not tell whether a family was already released. The status is a flat,
+ *   border-less pill and the action stays an outlined button, so the two never
+ *   look alike. Status wording shares the verb of the "首条消息自动放行"
+ *   switch: 未放行 / 已放行.
  */
 import * as React from "react";
 import { t } from "../i18n/core.js";
@@ -38,6 +44,17 @@ const stripStyles = {
     background: "var(--dsh-ssh-fleet-surface, #1b2028)"
   },
   chipOn: { borderColor: "#4ea1ff", color: "#8fc6ff" },
+  state: {
+    display: "inline-flex",
+    alignItems: "center",
+    padding: "1px 7px",
+    borderRadius: 9,
+    fontSize: 11,
+    lineHeight: "16px",
+    userSelect: "none"
+  },
+  stateHidden: { background: "rgba(255,255,255,0.07)", color: "#9aa4b2" },
+  stateReleased: { background: "rgba(78,161,255,0.20)", color: "#8fc6ff" },
   btn: {
     cursor: "pointer",
     fontSize: 12,
@@ -111,6 +128,13 @@ export function DisclosureStrip({ api, chatSessionId }) {
       {enabled && packs.map((pack) => (
         <span key={pack.id} style={{ ...stripStyles.chip, ...(pack.released ? stripStyles.chipOn : {}) }}>
           {pack.zhLabel}
+          <span
+            style={{ ...stripStyles.state, ...(pack.released ? stripStyles.stateReleased : stripStyles.stateHidden) }}
+            data-dsh-ssh-fleet-pack-state={pack.id}
+            data-state={pack.released ? "released" : "hidden"}
+          >
+            {pack.released ? t("已放行") : t("未放行")}
+          </span>
           <button
             type="button"
             style={stripStyles.btn}

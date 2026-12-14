@@ -85,7 +85,11 @@ const payload = {
       disclosureSet: (input) => {
         setCalls.push(input);
         if (input.packs !== undefined) {
-          return new Promise((resolve) => { releaseResolve = () => resolve({ ...payload, packs: payload.packs.map((p) => ({ ...p, released: true })) }); });
+          // Only the family that was clicked flips (v0.7.2: the strip shows
+          // every family's status, so the other one must stay as it was).
+          const target = input.packs[0];
+          const turningReleased = input.action !== "rehide";
+          return new Promise((resolve) => { releaseResolve = () => resolve({ ...payload, packs: payload.packs.map((p) => (p.id === target ? { ...p, released: turningReleased } : p)) }); });
         }
         return Promise.resolve(payload);
       }
@@ -98,9 +102,18 @@ const payload = {
     assert.ok(document.querySelector("[data-dsh-ssh-fleet-disclosure-enabled]"), "the master switch carries a stable anchor");
     assert.ok(document.querySelector("[data-dsh-ssh-fleet-disclosure-auto-release]"), "the auto-release switch carries a stable anchor");
     assert.ok(document.querySelector('[data-dsh-ssh-fleet-pack="remote-ops"]'), "every pack button carries its pack id as an anchor");
+    // v0.7.2 (operator request): every chip states its current status next to
+    // the action button — action words alone did not say whether a family was
+    // already released.
+    const stateOf = (id) => document.querySelector(`[data-dsh-ssh-fleet-pack-state="${id}"]`);
+    const releaseButton = document.querySelector('[data-dsh-ssh-fleet-pack="remote-ops"]');
+    assert.ok(stateOf("remote-ops") && stateOf("db"), "every pack carries a status badge anchored by pack id");
+    assert.equal(stateOf("remote-ops").tagName, "SPAN", "the status is a badge, not a second button");
+    assert.equal(stateOf("remote-ops").getAttribute("data-state"), "hidden", "the badge exposes the state mechanically");
+    assert.equal(stateOf("remote-ops").textContent, "未放行", "a hidden family says so");
+    assert.equal(releaseButton.textContent, "放行", "and the button stays the action");
 
     // ③ double activation: the second click lands on a disabled control.
-    const releaseButton = document.querySelector('[data-dsh-ssh-fleet-pack="remote-ops"]');
     assert.equal(releaseButton.disabled, false);
     await act(async () => releaseButton.click());
     await act(async () => releaseButton.click());
@@ -109,6 +122,9 @@ const payload = {
     assert.equal(setCalls.length, 1);
     const releasedAfter = document.querySelector('[data-dsh-ssh-fleet-pack="remote-ops"]');
     assert.match(releasedAfter.textContent, /重新隐藏/, "the button flips to the rehide label once released");
+    assert.equal(stateOf("remote-ops").getAttribute("data-state"), "released", "the badge flips with the state");
+    assert.equal(stateOf("remote-ops").textContent, "已放行", "a released family says so");
+    assert.equal(stateOf("db").textContent, "未放行", "the other family is untouched");
   } finally {
     if (root) await act(async () => root.unmount());
     dom.window.close();

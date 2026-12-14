@@ -217,8 +217,14 @@ const mustValidate = (tool, value, label) => assert.deepEqual(violations(tool, v
   assert.ok(execTool, "ssh_exec is registered");
   // Only the transport-boundary methods are stubbed. Result assembly
   // (executeCommand), decoration and rendering are the real code.
-  const ownerConnection = service.connections.get(CONN);
-  service.resolveCallConnection = async () => ({ ok: true, connectionId: CONN, connection: ownerConnection });
+  //
+  // The hint shape is exercised on the borrower's OWN connection (OWN), which
+  // nobody borrows. Since v0.7.2 a SHARED connection — CONN here, BORROWER
+  // holds a live permission on it — carries no peer-activity note, so CONN can
+  // no longer show the 0.6.4 shape; the shared case is asserted at the end of
+  // this block.
+  const execConnection = service.connections.get(OWN);
+  service.resolveCallConnection = async () => ({ ok: true, connectionId: OWN, connection: execConnection });
   service.acquireExecSlot = async () => ({ ok: true, seq: 1 });
   service.releaseExecSlot = () => {};
   const innerValue = () => ({
@@ -231,14 +237,14 @@ const mustValidate = (tool, value, label) => assert.deepEqual(violations(tool, v
   });
   service.execOnConnection = async () => ({ ok: true, value: innerValue() });
   // The shell probe already answered for this connection.
-  ownerConnection.remoteEnv = { os: "Linux", shell: "zsh" };
+  execConnection.remoteEnv = { os: "Linux", shell: "zsh" };
 
-  // The borrower ran a command on the same host four seconds ago.
-  service.noteHostActivity(service.connections.get(OWN), BORROWER, `mysql -p${PEER_SECRET} -e "select 1"`, Date.now() - 4_000);
+  // The owner ran a command on the same host four seconds ago (on CONN).
+  service.noteHostActivity(service.connections.get(CONN), OWNER, `mysql -p${PEER_SECRET} -e "select 1"`, Date.now() - 4_000);
 
-  const hinted = await execTool.execute({ command: "uname -a" }, execAs(OWNER));
+  const hinted = await execTool.execute({ command: "uname -a" }, execAs(BORROWER));
   mustValidate(execTool, hinted, "ssh_exec with both hints");
-  assert.equal(hinted.peerActivity.agent, "agent-bbbb0002", "the peer is a short label, never a session id");
+  assert.equal(hinted.peerActivity.agent, "agent-aaaa0001", "the peer is a short label, never a session id");
   assert.ok(hinted.peerActivity.secondsAgo >= 4 && hinted.peerActivity.secondsAgo < 60, "the peer's age is in seconds");
   assert.match(hinted.peerActivity.digest, /^mysql -p\*\*\*/, "the peer's credential is masked in the digest");
   assert.deepEqual(hinted.remote, { os: "Linux", shell: "zsh" });
@@ -246,22 +252,34 @@ const mustValidate = (tool, value, label) => assert.deepEqual(violations(tool, v
   assert.doesNotMatch(JSON.stringify(hinted), new RegExp(PEER_SECRET), "the peer's credential never reaches a tool result");
   const hintText = execTool.output.render({}, hinted)[0].text;
   assert.match(hintText, /^\[cwd: \/home\/gamer\]\n远端 shell：zsh Linux。.*通配符/m, "the shell note sits directly under the cwd line");
-  assert.match(hintText, /\n⚠ 另一个会话（agent-bbbb0002）\d+ 秒前在这台主机执行过：mysql -p\*\*\*/, "the peer warning names the peer and shows the masked digest");
+  assert.match(hintText, /\n⚠ 另一个会话（agent-aaaa0001）\d+ 秒前在这台主机执行过：mysql -p\*\*\*/, "the peer warning names the peer and shows the masked digest");
   assert.doesNotMatch(hintText, new RegExp(PEER_SECRET), "the rendered text does not leak the peer's credential either");
 
   // The same agent running again is never its own peer.
-  const again = await execTool.execute({ command: "uptime" }, execAs(OWNER));
+  const again = await execTool.execute({ command: "uptime" }, execAs(BORROWER));
   mustValidate(execTool, again, "ssh_exec without peer activity");
   assert.equal(again.peerActivity, undefined, "a session is not reported as its own peer");
   assert.doesNotMatch(execTool.output.render({}, again)[0].text, /另一个会话/);
 
   // Peer activity older than the window is not reported.
-  service.noteHostActivity(service.connections.get(OWN), BORROWER, "echo stale", Date.now() - 130_000);
-  service.connections.get(CONN).remoteEnv = undefined;
-  const stale = await execTool.execute({ command: "uptime" }, execAs(OWNER));
+  service.noteHostActivity(service.connections.get(CONN), OWNER, "echo stale", Date.now() - 130_000);
+  execConnection.remoteEnv = undefined;
+  const stale = await execTool.execute({ command: "uptime" }, execAs(BORROWER));
   mustValidate(execTool, stale, "ssh_exec after the peer window and without a probe result");
   assert.equal(stale.peerActivity, undefined, "peer activity older than the window is not reported");
   assert.equal(stale.remote, undefined, "no probe result means no remote key at all");
+
+  // v0.7.2 (D1): the same situation on a SHARED connection. OWNER runs on
+  // CONN — where BORROWER holds a live permission — four seconds after
+  // BORROWER ran on the same host: the peer note is suppressed by design, and
+  // the result still satisfies the registered schema.
+  service.resolveCallConnection = async () => ({ ok: true, connectionId: CONN, connection: service.connections.get(CONN) });
+  service.execOnConnection = async () => ({ ok: true, value: innerValue() });
+  service.noteHostActivity(service.connections.get(OWN), BORROWER, "uptime", Date.now() - 4_000);
+  const shared = await execTool.execute({ command: "uname -a" }, execAs(OWNER));
+  mustValidate(execTool, shared, "ssh_exec on a shared connection");
+  assert.equal(shared.peerActivity, undefined, "a shared connection carries no peer-activity note");
+  assert.doesNotMatch(execTool.output.render({}, shared)[0].text, /另一个会话/);
 
   // Blocked destructive command: the deny shape carries the policy tier.
   service.execOnConnection = async () => service.blockedExecResult(CONN, "rm -rf /tmp/x", "deletes files recursively", { mode: "standard", source: "session" });

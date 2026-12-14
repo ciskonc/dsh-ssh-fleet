@@ -984,7 +984,7 @@ function BorrowCard({ api }) {
         return (
           <div key={key} style={panelStyles.borrowRow}>
             <span style={panelStyles.borrowDigest} title={entry.commandDigest ?? ""}>
-              {t("Agent")} {entry.agentLabel ?? entry.agentKey} {t("请求借用连接")} {shortConn(entry.connectionId)}{entry.commandDigest ? `: ${entry.commandDigest}` : ""}
+              {entry.agentTitle ? t(`对话「${entry.agentTitle}」`) : `${t("Agent")} ${entry.agentLabel ?? entry.agentKey}`} {t("请求借用连接")} {shortConn(entry.connectionId)}{entry.commandDigest ? `: ${entry.commandDigest}` : ""}
             </span>
             {shared ? (
               <span style={{ ...panelStyles.borrowDigest, display: "block", whiteSpace: "normal" }}>
@@ -1016,7 +1016,7 @@ function BorrowCard({ api }) {
         return (
           <div key={key} style={{ ...panelStyles.borrowRow, ...(revoking ? panelStyles.borrowRowRevoking : {}) }}>
             <span style={panelStyles.borrowDigest}>
-              {t("Agent")} {entry.agentLabel ?? entry.agentKey} {revoking ? t("借用收回中：") : t("正在借用")} {shortConn(entry.connectionId)}
+              {entry.agentTitle ? t(`对话「${entry.agentTitle}」`) : `${t("Agent")} ${entry.agentLabel ?? entry.agentKey}`} {revoking ? t("借用收回中：") : t("正在借用")} {shortConn(entry.connectionId)}
             </span>
             <button
               type="button"
@@ -1575,8 +1575,8 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
           const borrowerLabel = borrowers.length === 0
             ? null
             : borrowers.length === 1
-              ? borrowers[0].label
-              : `${borrowers[0].label} +${borrowers.length - 1}`;
+              ? (borrowers[0].title || borrowers[0].label)
+              : `${borrowers[0].title || borrowers[0].label} +${borrowers.length - 1}`;
           const borrowerRevoking = borrowers.some((entry) => entry.revoking);
           const queue = conn.queue ?? null;
           return (
@@ -1598,7 +1598,7 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
                   data-dsh-ssh-fleet-agent-owner={conn.owner}
                   role="img"
                   title={conn.ownerTitle
-                    ? t(`由对话「${conn.ownerTitle}」（${conn.owner}）建立，是该对话 Agent 的默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。`)
+                    ? t(`由对话「${conn.ownerTitle}」建立，是其默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。`)
                     : t(`由 Agent（${conn.owner}）建立，是其默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。`)}
                   aria-label={conn.ownerTitle
                     ? t(`由对话「${conn.ownerTitle}」建立`)

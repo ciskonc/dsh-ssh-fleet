@@ -21,9 +21,9 @@ export const en = {
   "你持有这条连接的有效借用许可，可直接使用；拥有者可在 SSH 面板收回。": "You hold a live borrow permission for this connection and may use it directly; the owner can revoke it in the SSH panel.",
   "你对这条连接的借用正在被收回，现在不能使用；请改用自己的连接。": "Your borrow of this connection is being revoked and cannot be used now; switch to a connection of your own.",
   "这条连接已断开，暂时不能借用。": "This connection is disconnected and cannot be borrowed right now.",
-  "操作者已开启「允许借用」：直接使用会自动获得许可，拥有者会话会同时收到一条不唤醒它的提醒。": "The operator has enabled borrowing: using it grants the permission automatically, and the owner's session receives a non-waking reminder.",
-  "你与拥有者属于同一对话且主 Agent 空闲：直接使用会自动获得许可，拥有者会话会同时收到一条不唤醒它的提醒。": "You and the owner share a conversation and its main agent is idle: using it grants the permission automatically, and the owner's session receives a non-waking reminder.",
-  "这条连接属于别的会话。直接使用会挂起，直到操作者在 SSH 面板批准，最长等待约 ${maxWaitSeconds} 秒；批准后拥有者会话会收到一条不唤醒它的提醒。": "This connection belongs to another session. Using it suspends the call until the operator approves it in the SSH panel (up to about ${maxWaitSeconds} s); once approved, the owner's session receives a non-waking reminder.",
+  "操作者已开启「允许借用」：直接使用会自动获得许可。首次借用会提醒拥有者会话（不唤醒它），再次借用不再提醒；操作者可在设置中关闭借用提醒。": "The operator has enabled borrowing: using it grants the permission automatically. The first borrow reminds the owner's session (without waking it); repeat borrows do not remind again, and the operator can switch borrow reminders off in the settings.",
+  "你与拥有者属于同一对话且主 Agent 空闲：直接使用会自动获得许可。首次借用会提醒拥有者会话（不唤醒它），再次借用不再提醒；操作者可在设置中关闭借用提醒。": "You and the owner share a conversation and its main agent is idle: using it grants the permission automatically. The first borrow reminds the owner's session (without waking it); repeat borrows do not remind again, and the operator can switch borrow reminders off in the settings.",
+  "这条连接属于别的会话。直接使用会挂起，直到操作者在 SSH 面板批准，最长等待约 ${maxWaitSeconds} 秒；批准后首次借用会提醒拥有者会话（不唤醒它），再次借用不再提醒；操作者可在设置中关闭借用提醒。": "This connection belongs to another session. Using it suspends the call until the operator approves it in the SSH panel (up to about ${maxWaitSeconds} s); once approved, the first borrow reminds the owner's session (without waking it), repeat borrows do not remind again, and the operator can switch borrow reminders off in the settings.",
   "你已有一条待批的借用申请，现在再申请会被拒绝；等它处理完，或改用自己的连接。": "You already have a pending borrow request, so another one would be refused; wait for it to be handled or switch to a connection of your own.",
   "这条连接的待批借用申请已满，现在再申请会被拒绝；稍后再试，或改用自己的连接。": "This connection already has its maximum number of pending borrow requests, so another one would be refused; try later or switch to a connection of your own.",
   "如非必要，优先建立你自己的连接：同一台服务器可以各建各的，互不影响。": "Unless you truly need this one, open a connection of your own: sessions can each connect to the same server independently.",
@@ -48,6 +48,8 @@ export const en = {
   "渐进式披露控制器不可用。": "The progressive disclosure controller is unavailable.",
   "工具族按需加载": "On-demand tool families",
   "首条消息自动放行": "Auto-release on the first message",
+  "未放行": "Not released",
+  "已放行": "Released",
   "放行": "Release",
   "重新隐藏": "Rehide",
   "本次会话可能需要：": "This session may need:",
@@ -201,7 +203,8 @@ export const en = {
   "（已截断 200 行）": " (truncated at 200 rows)",
   "（由 Agent 建立）": " (opened by an agent)",
   "（单会话主机）": " (single-session host)",
-  "由对话「${conn.ownerTitle}」（${conn.owner}）建立，是该对话 Agent 的默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。": "Opened by the conversation “${conn.ownerTitle}” (${conn.owner}); it is that conversation agent's default connection. Every agent uses its own default. Clicking a tab only switches the terminal you are watching and never changes any agent's target.",
+  "由对话「${conn.ownerTitle}」建立，是其默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。": "Opened by the conversation “${conn.ownerTitle}”; it is that agent's default connection. Every agent uses its own default. Clicking a tab only switches the terminal you are watching and never changes any agent's target.",
+  "对话「${agentTitle}」": "The conversation “${agentTitle}”",
   "由 Agent（${conn.owner}）建立，是其默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。": "Opened by agent ${conn.owner}; it is that agent's default connection. Every agent uses its own default. Clicking a tab only switches the terminal you are watching and never changes any agent's target.",
   "由对话「${conn.ownerTitle}」建立": "Opened by the conversation “${conn.ownerTitle}”",
   "由 Agent ${conn.owner} 建立": "Opened by agent ${conn.owner}",
@@ -1085,5 +1088,8 @@ export const en = {
   "① 对方可在该连接上执行任意命令；本次批准同时授权对方及其子代理执行危险命令。": "① The other side may run any command on this connection — this approval also authorises their sub-agents to run dangerous commands.",
   "② 对方可读取该连接终端的全部历史输出与后续输出。": "② The other side may read the full terminal history of this connection and everything printed on it afterwards.",
   "③ 对方可在本连接上使用文件传输、隧道等工具。": "③ The other side may use file transfer, tunnels and the other tools on this connection.",
-  "当前生效的危险命令策略：${policy}": "Dangerous-command policy in force: ${policy}"
+  "当前生效的危险命令策略：${policy}": "Dangerous-command policy in force: ${policy}",
+  // ── borrow reminder noise reduction (0.7.2) ──
+  "借用提醒": "Borrow reminders",
+  "其他 Agent 借用你的连接、以及你收回借用完成时，提醒你的会话（每个借用者对同一条连接只提醒首次，不唤醒会话）。关闭后这两类提醒不再投递；面板徽标与使用日志不受影响，单会话主机被挤下线的通知也不受影响。": "Remind your session when another agent borrows your connection and when a revocation you asked for has completed (each borrower is announced once per connection; the reminder never wakes the session). Switching this off stops both; panel badges and the usage log are unaffected, and so is the notice that a single-session host squeezed your connection off."
 };

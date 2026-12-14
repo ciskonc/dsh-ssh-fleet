@@ -6,7 +6,7 @@
 
 > 在 DSH 主对话里指挥服务器干活，右侧始终留着一台真实交互终端——外加文件管理、端口转发、数据库操作与多机批量执行，全部在一个插件里。
 
-**版本 0.7.1** · MIT 协议 · [GitHub 仓库](https://github.com/ciskonc/dsh-ssh-fleet) · [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases)
+**版本 0.7.2** · MIT 协议 · [GitHub 仓库](https://github.com/ciskonc/dsh-ssh-fleet) · [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases)
 
 ---
 
@@ -55,7 +55,7 @@
 
 配套的 **设置 → SSH 资源** 是服务器资产管理页（与通用设置并列的一等菜单），内含三段：**服务器分组**、**共享 SSH 凭据**、**AI 命令执行策略**。
 
-主对话里的 AI 共获得 **41 个工具**（详见附录总表）。
+主对话里的 AI 共获得 **51 个工具**（详见附录总表；按需放行的三族默认隐藏）。
 
 ## 4. 安装
 
@@ -75,7 +75,7 @@ dsh plugin --profile web add dsh-ssh-fleet
 **GitHub 渠道**：
 
 ```bash
-dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.7.1
+dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.7.2
 ```
 
 GitHub 渠道装的是源码，安装期自动构建。注意 pnpm ≥ 10 默认拦截依赖构建脚本——若重启后 SSH 标签没出现，进 `node_modules/dsh-ssh-fleet/` 手动执行 `npm install && npm run build` 后再重启（详见 [INSTALL.md](../INSTALL.md)）。
@@ -207,7 +207,9 @@ AI 会把命令下发到当前连接的服务器，**命令和回显实时出现
 对这类服务器，插件可以改为**共用同一条连接**：
 
 - **怎么开启**：在 **设置 → SSH 资源 → 编辑该服务器 → 高级选项 → 单会话主机** 勾选。插件也会自动识别（观察到另一条连接被新连接挤掉，或服务器以「会话数已满」措辞拒绝登录），但自动识别**只作提示，须你确认后勾选才生效**——识别读的是服务器自己的错误文本，不能让一台被入侵的服务器把普通主机降级成共享模式。不勾选并保存即忽略该识别。
-- **开启后的行为**：同一台机器上的第二个 Agent 不再新建连接，改为复用已有的那条；**共用按借用处理**——面板会弹出借用申请，你同意后才生效，连接拥有者会收到一条不唤醒的提醒。
+- **开启后的行为**：同一台机器上的第二个 Agent 不再新建连接，改为复用已有的那条；**共用按借用处理**——面板会弹出借用申请，你同意后才生效。连接拥有者的会话在该借用者**首次**借用这条连接时收到一条不唤醒的提醒；同一借用者再次借用（含收回后重借）不再提醒。
+- **共用连接上的提示更安静**：共用连接上执行命令不再每次附带「另一个会话在这台主机执行过」的提醒（双方都已知情）；远端 shell 语法提示（如 zsh 的通配符规则）每个会话对同一条连接只提示一次。同一台机器上各自新建的连接不受影响，仍照常提醒。
+- **借用提醒可以关**：设置 → 借用分组 → **借用提醒**（默认开启）。关闭后「有人借用了你的连接」与「收回已完成」两类提醒不再投递；面板徽标与使用日志不受影响，单会话主机被挤下线的通知也不受影响。
 - **批准前请看清后果**：共用意味着对方能在该连接上执行任意命令（本次批准同时授权对方及其子代理执行危险命令）、能读取该连接终端的**全部历史输出与后续输出**、能使用文件传输与隧道；许可**长期有效**，直到你在面板点「收回」。
 - **不再互踢**：受限主机上被挤下线的连接不会自动重连（否则两个 Agent 会互相踢成死循环）。
 - **普通服务器不受影响**：仍按各自新建连接的方式工作。
@@ -289,11 +291,11 @@ AI 会把命令下发到当前连接的服务器，**命令和回显实时出现
 **数据库大查询被 30 秒掐断？**
 连接时设 `query_timeout_ms`（`0` 为不限），或在资源里保存该设置。
 
-## 9. 附录：Agent 工具总表（41 个）
+## 9. 附录：Agent 工具总表（51 个）
 
 省略 `connection_id` / `db_connection_id` 时默认作用于当前活动连接，无需先列连接。
 
-**SSH 会话（8）**：`ssh_list` 列出连接元数据与（开关开启时）已保存资源 · `ssh_inspect` 归属诊断（只读：查连接归谁与现在使用的借用后果）· `ssh_connect` 建立连接 · `ssh_connect_profile` 按名称连接已保存资源（需 AI 自动连接开关）· `ssh_exec` 执行命令（可带远端 shell 与同主机并发提醒）· `ssh_read` 增量读终端输出（默认只回上次读取之后的新增，`mode: "tail"` 读全量）· `ssh_write` 向终端写入交互输入 · `ssh_disconnect` 断开
+**SSH 会话（8）**：`ssh_list` 列出连接元数据与（开关开启时）已保存资源 · `ssh_inspect` 归属诊断（只读：查连接归谁与现在使用的借用后果）· `ssh_connect` 建立连接 · `ssh_connect_profile` 按名称连接已保存资源（需 AI 自动连接开关）· `ssh_exec` 执行命令（可带远端 shell 提示——每会话一次——与同主机并发提醒——共用连接上不带）· `ssh_read` 增量读终端输出（默认只回上次读取之后的新增，`mode: "tail"` 读全量）· `ssh_write` 向终端写入交互输入 · `ssh_disconnect` 断开
 
 **手动终端上下文（3）**：`ssh_terminal_sessions` 列出终端游标元数据 · `ssh_terminal_context` 经每次确认读取脱敏历史 · `ssh_shell_integration` 在 bash/zsh 里启用 OSC 133 集成（此后能读到 cwd/退出码/提示符状态）
 
@@ -303,10 +305,14 @@ AI 会把命令下发到当前连接的服务器，**命令和回显实时出现
 
 **端口转发（3）**：`tunnel_start`（`local` 本地 / `remote` 远程 / `dynamic` SOCKS5）· `tunnel_list` · `tunnel_stop`
 
+**SCP（2）**：`scp_upload` · `scp_download`（legacy SCP 线协议；远端路径须写绝对路径，`~` 不展开）
+
 **批量执行（1）**：`ssh_batch`——仅当用户明确要求多机批量时使用，操作者勾选确认后并发下发
 
 **数据库（15）**：`db_connect` · `db_list_connections` · `db_query`（强制只读）· `db_execute`（写操作，高危拦截+备份）· `db_list_tables` · `db_describe_table` · `db_preview` · `db_explain` · `db_export` · `db_run`（Redis 命令 / MongoDB 操作）· `db_disconnect` · `db_tx_begin` / `db_tx_execute` / `db_tx_commit` / `db_tx_rollback`
 
+**FTP（7）**：`ftp_connect` · `ftp_list` · `ftp_upload` · `ftp_download` · `ftp_delete` · `ftp_mkdir` · `ftp_disconnect`（FTP / 显式与隐式 FTPS）
+
 ---
 
-*文档对应版本 v0.7.1，功能细节以 [README](../README.md) 与 [CHANGELOG](../CHANGELOG.md) 为准。*
+*文档对应版本 v0.7.2，功能细节以 [README](../README.md) 与 [CHANGELOG](../CHANGELOG.md) 为准。*

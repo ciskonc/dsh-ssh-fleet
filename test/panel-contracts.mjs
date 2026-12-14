@@ -75,7 +75,7 @@ function makeRegistry(entries) {
     [OWNER]: { header: { origin: "conversation" }, status: "running" }
   });
   const service = makePanelService({ registry });
-  const { ok, value } = service.agentsList();
+  const { ok, value } = await service.agentsList();
   assert.equal(ok, true);
   assert.equal(value.agents.length, 3);
   assert.deepEqual(value.agents.map((row) => row.agentKey), [OWNER, STRANGER, "sub-agent-0001"], "roots first, then subagents; running before idle within roots");
@@ -86,7 +86,7 @@ function makeRegistry(entries) {
 
 {
   const service = makePanelService({ registry: new Map() });
-  const { ok, value } = service.agentsList();
+  const { ok, value } = await service.agentsList();
   assert.equal(ok, true);
   assert.deepEqual(value.agents, [], "empty registry yields an empty list, not a crash");
 }

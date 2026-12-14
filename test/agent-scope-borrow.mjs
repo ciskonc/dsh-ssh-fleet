@@ -466,7 +466,9 @@ function registerSshSessionToolsForTest(service, hooks) {
   const waiting = service.acquireBorrow(CONN, STRANGER, { command: "echo book" });
   await sleep(5);
 
-  const book = service.borrowList();
+  // v0.7.2: borrowList is async (it refreshes the borrowers' conversation
+  // titles before assembling the pending cards).
+  const book = await service.borrowList();
   assert.equal(book.ok, true);
   assert.equal(book.value.pending.length, 1);
   const entry = book.value.pending[0];
@@ -477,7 +479,7 @@ function registerSshSessionToolsForTest(service, hooks) {
 
   await service.borrowApprove({ agentKey: STRANGER, connectionId: CONN });
   assert.equal((await waiting).ok, true);
-  const after = service.borrowList();
+  const after = await service.borrowList();
   assert.equal(after.value.pending.length, 0);
   assert.equal(after.value.permissions.length, 1);
   assert.equal(after.value.permissions[0].status, "active");

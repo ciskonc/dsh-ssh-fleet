@@ -51,6 +51,9 @@ function captureNotices() {
   const agent = { injected: [], inject(input) { agent.injected.push(input); } };
   const service = Object.create(SshOpsService.prototype);
   service.ctx = { agents: new Map([[OWNER, agent]]) };
+  // A connection record, like the real service has: since v0.7.2 the borrow
+  // reminder keeps its "already announced" memory on that record.
+  service.connections = new Map([[CONN, { id: CONN, sessions: new Set() }]]);
   service.agentScope = () => ({ ownerOf: (id) => (id === CONN ? OWNER : null) });
   service.shortConnectionLabel = () => "aaaa";
   service.notifyOwnerOfBorrow(CONN, STRANGER);

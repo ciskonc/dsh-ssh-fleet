@@ -6,7 +6,7 @@
 
 > Drive your servers from the DSH main conversation while keeping a real interactive terminal on the right — plus file management, port forwarding, database access, and multi-server batch execution, all in one plugin.
 
-**Version 0.7.1** · MIT License · [GitHub repository](https://github.com/ciskonc/dsh-ssh-fleet) · [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases)
+**Version 0.7.2** · MIT License · [GitHub repository](https://github.com/ciskonc/dsh-ssh-fleet) · [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases)
 
 ---
 
@@ -55,7 +55,7 @@ Changes apply immediately to all connections and split panes, persist in the cur
 
 The companion **Settings → SSH Resources** page manages server assets (a first-class entry in the settings menu) with three segments: **Server groups**, **Shared SSH credentials**, and **AI command execution policy**.
 
-The AI in the main conversation gains **40 tools** in total (see the appendix for the full table).
+The AI in the main conversation gains **51 tools** in total (see the appendix for the full table; the three on-demand families stay hidden by default).
 
 ## 4. Installation
 
@@ -75,7 +75,7 @@ dsh plugin --profile web add dsh-ssh-fleet
 **GitHub channel**:
 
 ```bash
-dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.7.1
+dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#v0.7.2
 ```
 
 The GitHub channel installs source and builds automatically during install. Note that pnpm ≥ 10 blocks build scripts of dependencies by default — if the SSH tab does not appear after a restart, go into `node_modules/dsh-ssh-fleet/`, run `npm install && npm run build`, and restart (see [INSTALL.md](../INSTALL.md) for details).
@@ -207,7 +207,9 @@ Some devices (routers, NAS boxes, firmware-limited servers) keep only **one** lo
 For such servers the plugin can **share one connection** instead:
 
 - **How to turn it on**: tick **single-session host** under **Settings → SSH Resources → edit the server → Advanced options**. The plugin also detects this on its own (it sees another connection squeezed off by a newer one, or the server refusing a login with a "session limit" wording), but the automatic verdict is only a **suggestion** — it takes effect only after you tick the box. The detection reads the server's own error text, and a compromised server must not be able to downgrade an ordinary host into a shared one. Saving without ticking it ignores the detection.
-- **What changes**: the second agent on that machine no longer opens a connection; it reuses the existing one. **A share counts as a borrow** — the panel asks you to approve it, and the connection owner receives a reminder that does not wake the session.
+- **What changes**: the second agent on that machine no longer opens a connection; it reuses the existing one. **A share counts as a borrow** — the panel asks you to approve it. The connection owner's session receives one non-waking reminder the **first** time a given borrower borrows that connection; the same borrower borrowing it again (including after a revoke) is not announced again.
+- **Quieter hints on a shared connection**: commands run on a shared connection no longer append the "another session ran a command on this host" warning on every call (both sides already know); the remote-shell syntax note (zsh's glob rules, for instance) is shown once per session per connection. Separate connections to the same machine are unaffected and keep the warning.
+- **Borrow reminders can be switched off**: Settings → Borrow group → **Borrow reminders** (on by default). Off stops both the "your connection was borrowed" and the "revocation completed" reminders; panel badges and the usage log are unaffected, and so is the notice that a single-session host squeezed your connection off.
 - **Read the card before approving**: sharing means the other side may run any command on that connection (this approval also authorises its sub-agents to run dangerous commands), may read the connection's **entire terminal history and everything printed afterwards**, and may use file transfer and tunnels. The permission is **long-lived** until you press "revoke".
 - **No more kicking each other**: a connection squeezed off a single-session host is not reconnected automatically (otherwise two agents take turns kicking each other in a loop).
 - **Ordinary servers are unaffected**: they keep one connection per agent.
@@ -289,11 +291,11 @@ First make sure it is not a man-in-the-middle and you are not hitting a rebuilt 
 **Big database queries get cut off at 30 seconds?**
 Set `query_timeout_ms` on the connection (`0` = unlimited), and save it in the resource.
 
-## 9. Appendix: all 41 agent tools
+## 9. Appendix: all 51 agent tools
 
 Omitting `connection_id` / `db_connection_id` targets the currently active connection — no need to list connections first.
 
-**SSH session (8)**: `ssh_list` connection metadata plus (when enabled) saved servers · `ssh_inspect` ownership diagnosis (read-only: who owns a connection and what using it would do now) · `ssh_connect` open a connection · `ssh_connect_profile` connect to a saved resource by name (requires the AI auto-connect switch) · `ssh_exec` run a command (may carry the remote-shell note and the same-host peer activity warning) · `ssh_read` incremental terminal read (by default only output since the previous read; `mode: "tail"` for the full capture) · `ssh_write` write interactive input to the terminal · `ssh_disconnect` disconnect
+**SSH session (8)**: `ssh_list` connection metadata plus (when enabled) saved servers · `ssh_inspect` ownership diagnosis (read-only: who owns a connection and what using it would do now) · `ssh_connect` open a connection · `ssh_connect_profile` connect to a saved resource by name (requires the AI auto-connect switch) · `ssh_exec` run a command (may carry the remote-shell note — once per session — and the same-host peer activity warning — not on a shared connection) · `ssh_read` incremental terminal read (by default only output since the previous read; `mode: "tail"` for the full capture) · `ssh_write` write interactive input to the terminal · `ssh_disconnect` disconnect
 
 **Manual terminal context (3)**: `ssh_terminal_sessions` terminal metadata and read cursors · `ssh_terminal_context` per-confirmation redacted history · `ssh_shell_integration` enable OSC 133 integration in bash/zsh (afterwards cwd / exit code / prompt state become readable)
 
@@ -303,10 +305,14 @@ Omitting `connection_id` / `db_connection_id` targets the currently active conne
 
 **Port forwarding (3)**: `tunnel_start` (`local` / `remote` / `dynamic` SOCKS5) · `tunnel_list` · `tunnel_stop`
 
+**SCP (2)**: `scp_upload` · `scp_download` (legacy SCP wire protocol; remote paths must be absolute — `~` is not expanded)
+
 **Batch execution (1)**: `ssh_batch` — use only when the user explicitly asks for multi-server batch; runs after operator checkbox confirmation
 
 **Database (15)**: `db_connect` · `db_list_connections` · `db_query` (enforced read-only) · `db_execute` (writes; high-risk blocked + backed up) · `db_list_tables` · `db_describe_table` · `db_preview` · `db_explain` · `db_export` · `db_run` (Redis commands / MongoDB operations) · `db_disconnect` · `db_tx_begin` / `db_tx_execute` / `db_tx_commit` / `db_tx_rollback`
 
+**FTP (7)**: `ftp_connect` · `ftp_list` · `ftp_upload` · `ftp_download` · `ftp_delete` · `ftp_mkdir` · `ftp_disconnect` (FTP and explicit/implicit FTPS)
+
 ---
 
-*This document matches v0.7.1; for the fine detail consult the [README](../README.en.md) and the [CHANGELOG](../CHANGELOG.md).*
+*This document matches v0.7.2; for the fine detail consult the [README](../README.en.md) and the [CHANGELOG](../CHANGELOG.md).*

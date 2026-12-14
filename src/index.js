@@ -28,7 +28,7 @@ import { buildTrashCommand, parseSimpleDeleteCommand, parseTrashOutput } from ".
 import { scpCommand, scpDownload, scpDownloadToFile, scpUpload, scpUploadFromFile } from "./scp.js";
 import { redactForModel } from "./redact.js";
 import { createUsageLog, digestCommand } from "./usage-log.js";
-import { PEER_ACTIVITY_WINDOW_MS, REMOTE_PROBE_COMMAND, REMOTE_PROBE_RETRY_MS, hostKeyOf, maskPeerDigest, parseRemoteProbe, shellSyntaxNoteKey } from "./exec-hints.js";
+import { PEER_ACTIVITY_WINDOW_MS, REMOTE_PROBE_COMMAND, REMOTE_PROBE_RETRY_MS, hostKeyOf, maskPeerDigest, parseRemoteProbe, shouldSuppressPeerActivity, shellSyntaxNoteKey } from "./exec-hints.js";
 import { isTransientConnectError } from "./net-errors.js";
 import { detectPeerSqueeze, findRestrictedHostConnection, looksLikeSessionLimit, restrictedHostState } from "./restricted-host.js";
 import { isIdentMismatchError, withRepairedBanner } from "./ssh-banner.js";
@@ -381,7 +381,13 @@ export const usageDomainSpec = defineDomain({
 
 // Operator-level plugin settings (one row, id "main"). New fields must be
 // optional so records written by older builds keep loading.
-const settingsRecordSchema = z.object({
+//
+// This schema is ALSO the read filter of the stored row: the storage domain
+// parses every record it hands back, and zod drops keys the schema does not
+// declare. A field that is written but not declared here is saved to disk and
+// silently missing again after a restart (found by the v0.7.2 E2E for
+// `borrowReminders`). Exported so tests can replay the storage read.
+export const settingsRecordSchema = z.object({
   agentAutoConnect: z.boolean().optional(),
   features: featureSettingsSchema.optional(),
   // Interface language chosen by the operator ("zh" | "en"). Absent means
@@ -412,6 +418,8 @@ const settingsRecordSchema = z.object({
   // borrow-request card; 60s..1h, default 5 minutes (decision in the design
   // doc: 借用申请超时默认 5 分钟).
   allowBorrow: z.boolean().optional(),
+  // v0.7.2: borrow reminders to the owner (default ON, see loadSettingsRecord).
+  borrowReminders: z.boolean().optional(),
   borrowRequestTimeoutMs: z.number().optional(),
   // Step two C: how long one exec may sit in a connection's FIFO before it
   // is dropped with queue-timeout (separate from the command's own timeout).
@@ -427,6 +435,58 @@ export const settingsDomainSpec = defineDomain({
     settings: domainTable(settingsRecordSchema)
   }
 });
+
+// ── panel-facing conversation titles (v0.7.2) ────────────────────────────────
+
+/** Longest conversation title a panel row, tab or card will show. */
+export const PANEL_TITLE_MAX_CHARS = 48;
+/** How long a known title is reused before the host is asked again. */
+const PANEL_TITLE_TTL_MS = 120_000;
+/** How long an agent is remembered as untitled (so a missing session is not
+ * re-queried on every panel poll, yet a title that arrives soon shows up). */
+const PANEL_TITLE_MISS_TTL_MS = 15_000;
+
+/**
+ * One conversation title, cut to PANEL_TITLE_MAX_CHARS with an ellipsis, or
+ * null for nothing. Cut by code points so a surrogate pair is never split.
+ */
+export function truncatePanelTitle(title) {
+  const chars = Array.from(String(title ?? ""));
+  if (chars.length === 0) return null;
+  return chars.length > PANEL_TITLE_MAX_CHARS ? `${chars.slice(0, PANEL_TITLE_MAX_CHARS - 1).join("")}…` : chars.join("");
+}
+
+/**
+ * An optional host service by name, or null when this host generation does
+ * not provide it.
+ *
+ * Cordis refuses PROPERTY access to a service the plugin did not list in
+ * `inject`: touching it throws `cannot get property "sessionTitle" without
+ * inject`. Swallowed by a caller's try/catch, that reads as "the host has
+ * no title" — which, on DSH 0.3.0-rc.1, is how every panel title fell back
+ * to the short label in the first v0.7.2 build. `ctx.get(name)` is the
+ * optional lookup (same as `workingDirectory` / `workspaceRegistry` below).
+ * These services stay OUT of `inject` on purpose: a required entry would
+ * keep the whole plugin "pending" on an older host that lacks them.
+ */
+function hostService(ctx, name) {
+  try {
+    return ctx?.get?.(name) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** The live in-memory title projection the host keeps for a live agent. */
+function liveAgentTitle(agentKey, ctx) {
+  try {
+    const agent = ctx?.agents?.get?.(agentKey);
+    const title = hostService(ctx, "sessionTitle")?.get?.(agent?.session)?.title;
+    return typeof title === "string" ? truncatePanelTitle(title) : null;
+  } catch {
+    return null;
+  }
+}
 
 const SETTINGS_ROW_ID = "main";
 
@@ -462,6 +522,11 @@ export function loadSettingsRecord(record = {}) {
     defaultUsername: normalizeDefaultUsername(record.defaultUsername),
     disclosureEnabled: record.disclosureEnabled !== false,
     disclosureAutoRelease: record.disclosureAutoRelease !== false,
+    // v0.7.2: borrow reminders default ON. Like the disclosure switches this
+    // reads `!== false`, NOT the `=== true` of allowBorrow below (which
+    // defaults off): a record that predates the field, or a non-boolean,
+    // must keep reminding rather than silently switch existing users off.
+    borrowReminders: record.borrowReminders !== false,
     allowBorrow: record.allowBorrow === true,
     borrowRequestTimeoutMs: normalizeDuration(record.borrowRequestTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 300_000 }),
     queueTimeoutMs: normalizeDuration(record.queueTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 600_000 }),
@@ -884,6 +949,8 @@ export default class SshOpsService extends TypertRemoteService {
       // Borrowing switches (step two): OFF by default; the request timeout
       // bounds a borrower's suspension on the panel card.
       this.allowBorrow = loaded.allowBorrow;
+      // v0.7.2: borrow reminders to the owner, ON by default (see loadSettingsRecord).
+      this.borrowReminders = loaded.borrowReminders;
       this.borrowRequestTimeoutMs = loaded.borrowRequestTimeoutMs;
       this.queueTimeoutMs = loaded.queueTimeoutMs;
       this.leaseTimeoutMs = loaded.leaseTimeoutMs;
@@ -1378,6 +1445,8 @@ export default class SshOpsService extends TypertRemoteService {
   // ── Remote methods ─────────────────────────────────────────────────────────
 
   async list() {
+    // Panel rows carry each owner's conversation title; fill the cache first.
+    await this.refreshAgentTitles(this.connectionOwnerKeys());
     const connections = [];
     for (const [connectionId, c] of this.connections) {
       const connection = {
@@ -1451,15 +1520,24 @@ export default class SshOpsService extends TypertRemoteService {
    * acquireBorrow decision order with every side effect removed: no grant, no
    * request card, no owner reminder. Returns null when no borrow is involved
    * (the caller owns the connection, or it is unowned). `ownerNotified`
-   * states that a grant drops one non-waking reminder into the owner's
-   * session.
+   * states whether a grant would drop a non-waking reminder into the owner's
+   * session: true only when the borrow-reminder switch is on AND this borrower
+   * was not already announced on this connection (v0.7.2 — the rule
+   * notifyOwnerOfBorrow applies, so the outlook and the reminder agree).
+   * Verdicts that grant nothing say `false`.
    */
   borrowOutlook(agentKey, connectionId) {
     if (!isAgentKey(agentKey)) return null;
     const scope = this.agentScope();
     const owner = scope.ownerOf(connectionId);
     if (owner === null || owner === agentKey) return null;
-    const outlook = { outcome: "needs-operator", waitsForOperator: true, maxWaitSeconds: null, ownerNotified: true, requestCap: null };
+    const outlook = {
+      outcome: "needs-operator",
+      waitsForOperator: true,
+      maxWaitSeconds: null,
+      ownerNotified: this.borrowReminders !== false && this.connections?.get?.(connectionId)?.borrowReminderShownTo?.has(agentKey) !== true,
+      requestCap: null
+    };
     const existing = scope.permissionOf(agentKey, connectionId, Date.now());
     if (existing?.status === "active") return { ...outlook, outcome: "already-active", waitsForOperator: false, ownerNotified: false };
     if (existing?.status === "revoking") return { ...outlook, outcome: "revoking", waitsForOperator: false, ownerNotified: false };
@@ -1522,6 +1600,24 @@ export default class SshOpsService extends TypertRemoteService {
    * and the remote shell identity. The earlier host record is read before
    * this run replaces it, so a caller is never reported as its own peer.
    * Returns the value itself (same object) when there is nothing to add.
+   *
+   * Noise rule D1 (v0.7.2): on a SHARED connection — an agent holds a live
+   * borrow permission on it — the peer-activity note stays off. Everybody on
+   * a shared connection knows about everybody else, so the line would fire on
+   * nearly every call and say nothing new. Judged here, at decoration time,
+   * without locks: a grant that lapses or is revoked while the command was in
+   * flight simply restores the note on this result. The activity is still
+   * recorded above either way, so a third, unshared connection to the same
+   * machine keeps being told.
+   *
+   * Noise rule D2 (v0.7.2): the remote-shell note is shown ONCE per agent per
+   * connection. Who was told is remembered on the connection record
+   * (`shellHintShownTo`): a disconnect discards the record and with it the
+   * memory, a self-healed transport keeps both (the shell did not change). An
+   * agent joins the set only when the note was really produced here — a probe
+   * that has not answered yet produces nothing and remembers nothing, so a
+   * later result can still be the one that tells it. Callers that are not
+   * agents (the panel) are never deduplicated.
    */
   decorateExecResult(value, agentKey, command, { now = Date.now() } = {}) {
     const connection = this.connections.get(value.connectionId);
@@ -1533,7 +1629,8 @@ export default class SshOpsService extends TypertRemoteService {
     const sameCaller = (left, right) => left === right
       || (left !== null && right !== null && String(left).trim().toLowerCase() === String(right).trim().toLowerCase());
     const hints = {};
-    if (previous !== null && (previous.agentKey === null || isAgentKey(previous.agentKey))
+    const shared = shouldSuppressPeerActivity(this.agentScope().activeBorrowerKeysOf(value.connectionId, now));
+    if (!shared && previous !== null && (previous.agentKey === null || isAgentKey(previous.agentKey))
       && !sameCaller(previous.agentKey, me) && now >= previous.at && now - previous.at <= PEER_ACTIVITY_WINDOW_MS) {
       hints.peerActivity = {
         secondsAgo: Math.max(1, Math.round((now - previous.at) / 1000)),
@@ -1542,7 +1639,11 @@ export default class SshOpsService extends TypertRemoteService {
       };
     }
     if (connection.remoteEnv !== undefined && connection.remoteEnv !== null) {
-      hints.remote = { os: connection.remoteEnv.os ?? null, shell: connection.remoteEnv.shell ?? null };
+      const told = isAgentKey(agentKey) && connection.shellHintShownTo?.has(agentKey) === true;
+      if (!told) {
+        hints.remote = { os: connection.remoteEnv.os ?? null, shell: connection.remoteEnv.shell ?? null };
+        if (isAgentKey(agentKey)) (connection.shellHintShownTo ??= new Set()).add(agentKey);
+      }
     }
     void this.probeRemoteShell(value.connectionId, { now });
     return hints.peerActivity === undefined && hints.remote === undefined ? value : { ...value, ...hints };
@@ -1719,10 +1820,10 @@ export default class SshOpsService extends TypertRemoteService {
           advice.push(t("这条连接已断开，暂时不能借用。"));
           break;
         case "auto-allowed":
-          advice.push(t("操作者已开启「允许借用」：直接使用会自动获得许可，拥有者会话会同时收到一条不唤醒它的提醒。"));
+          advice.push(t("操作者已开启「允许借用」：直接使用会自动获得许可。首次借用会提醒拥有者会话（不唤醒它），再次借用不再提醒；操作者可在设置中关闭借用提醒。"));
           break;
         case "auto-same-conversation":
-          advice.push(t("你与拥有者属于同一对话且主 Agent 空闲：直接使用会自动获得许可，拥有者会话会同时收到一条不唤醒它的提醒。"));
+          advice.push(t("你与拥有者属于同一对话且主 Agent 空闲：直接使用会自动获得许可。首次借用会提醒拥有者会话（不唤醒它），再次借用不再提醒；操作者可在设置中关闭借用提醒。"));
           break;
         case "request-capped":
           advice.push(borrow.requestCap === "agent-cap"
@@ -1730,7 +1831,7 @@ export default class SshOpsService extends TypertRemoteService {
             : t("这条连接的待批借用申请已满，现在再申请会被拒绝；稍后再试，或改用自己的连接。"));
           break;
         default:
-          advice.push(t(`这条连接属于别的会话。直接使用会挂起，直到操作者在 SSH 面板批准，最长等待约 ${borrow.maxWaitSeconds} 秒；批准后拥有者会话会收到一条不唤醒它的提醒。`));
+          advice.push(t(`这条连接属于别的会话。直接使用会挂起，直到操作者在 SSH 面板批准，最长等待约 ${borrow.maxWaitSeconds} 秒；批准后首次借用会提醒拥有者会话（不唤醒它），再次借用不再提醒；操作者可在设置中关闭借用提醒。`));
       }
       if (borrow.outcome !== "already-active" && ownConnections.length === 0) {
         advice.push(t("如非必要，优先建立你自己的连接：同一台服务器可以各建各的，互不影响。"));
@@ -3052,6 +3153,8 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   async agentSettingsGet() {
+    // The borrow ledger rows carry the borrower's conversation title.
+    await this.refreshAgentTitles(this.borrowAgentKeys());
     const policy = this.globalExecPolicy();
     const toolGroups = this.configuredToolGroups();
     const registered = this.registeredToolGroups ?? toolGroups;
@@ -3081,6 +3184,8 @@ export default class SshOpsService extends TypertRemoteService {
         disclosureAutoRelease: this.disclosureAutoRelease !== false,
         // Borrowing switches (step two); the panel mirrors them.
         allowBorrow: this.allowBorrow === true,
+        // v0.7.2: borrow reminders (default on) — `!== false`, see loadSettingsRecord.
+        borrowReminders: this.borrowReminders !== false,
         borrowRequestTimeoutMs: this.borrowRequestTimeoutMs,
         queueTimeoutMs: this.queueTimeoutMs,
         leaseTimeoutMs: this.leaseTimeoutMs,
@@ -3142,6 +3247,8 @@ export default class SshOpsService extends TypertRemoteService {
         defaultUsername: request.defaultUsername === undefined ? (previous.defaultUsername ?? defaultUsername ?? undefined) : (defaultUsername ?? undefined),
         disclosureEnabled: request.disclosureEnabled === undefined ? (previous.disclosureEnabled ?? true) : request.disclosureEnabled === true,
         disclosureAutoRelease: request.disclosureAutoRelease === undefined ? (previous.disclosureAutoRelease ?? true) : request.disclosureAutoRelease === true,
+        // Absent keeps whatever is stored: a panel built before v0.7.2 never sends it.
+        borrowReminders: request.borrowReminders === undefined ? (previous.borrowReminders ?? true) : request.borrowReminders === true,
         allowBorrow,
         borrowRequestTimeoutMs,
         queueTimeoutMs,
@@ -3160,6 +3267,7 @@ export default class SshOpsService extends TypertRemoteService {
     this.defaultUsername = loaded.defaultUsername;
     this.disclosureEnabled = loaded.disclosureEnabled;
     this.disclosureAutoRelease = loaded.disclosureAutoRelease;
+    this.borrowReminders = loaded.borrowReminders;
     this.allowBorrow = loaded.allowBorrow;
     this.borrowRequestTimeoutMs = loaded.borrowRequestTimeoutMs;
     this.queueTimeoutMs = loaded.queueTimeoutMs;
@@ -4978,21 +5086,87 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /**
-   * The conversation title behind an agent key, or null when unknown. The
-   * host's log-backed session-title service (`ctx.sessionTitle`) is the
-   * source and `agent.session` is already in hand wherever this is used.
+   * The conversation title behind an agent key for PANEL-facing lists, or
+   * null when none is known. Synchronous by contract (connection rows are
+   * assembled synchronously); the value comes from a small cache that
+   * `refreshAgentTitles` fills ahead of the panel RPCs that need it, and a
+   * cache miss still tries the live projection on the spot.
+   *
+   * Sources, in order (v0.7.2 — on DSH 0.3.0 the live projection alone
+   * answered nothing for sessions that were not the active one, so every
+   * owner fell back to "agent-xxxx"):
+   *   1. `sessionTitle.get(agent.session)` — the live projection;
+   *   2. `sessionQuery.readTitle(agentKey)` — the log-backed fold, which
+   *      also reaches sessions that are not live. It throws for an unknown
+   *      session: caught, and the agent is remembered as untitled briefly;
+   *   3. nothing → null, and the panel wording falls back to the short label.
+   * Titles are cut to PANEL_TITLE_MAX_CHARS so a long name never widens a tab.
+   * Both services are reached through `hostService` (`ctx.get(name)`), never
+   * as a property — the property form throws on Cordis (see hostService).
+   *
    * Panel-facing only: decision 51 keeps conversation titles out of
-   * agent-facing views (`ssh_list`); the operator's panel is not an agent
-   * surface, and "agent-25c48cd1" alone told the operator nothing.
+   * agent-facing views (`ssh_list`, `ssh_inspect`); the operator's panel is not
+   * an agent surface, and "agent-25c48cd1" alone told the operator nothing.
    */
   agentTitle(agentKey) {
-    try {
-      const agent = this.ctx?.agents?.get?.(agentKey);
-      const title = this.ctx?.sessionTitle?.get?.(agent?.session)?.title;
-      return typeof title === "string" && title.length > 0 ? title : null;
-    } catch {
-      return null;
+    if (!isAgentKey(agentKey)) return null;
+    const cached = this.agentTitles?.get(agentKey);
+    if (cached !== undefined) return cached.title;
+    const live = liveAgentTitle(agentKey, this.ctx);
+    if (live !== null) this.rememberAgentTitle(agentKey, live, Date.now() + PANEL_TITLE_TTL_MS);
+    return live;
+  }
+
+  rememberAgentTitle(agentKey, title, expiresAt) {
+    this.agentTitles ??= new Map();
+    this.agentTitles.set(agentKey, { title, expiresAt });
+  }
+
+  /**
+   * Make sure `agentTitle` can answer for every key, asking the host only
+   * for the ones whose cached answer expired. The live projection is checked
+   * first (synchronous, free); the rest go to the log-backed fold in
+   * parallel. Never throws: an untitled agent is a normal outcome.
+   */
+  async refreshAgentTitles(agentKeys) {
+    const now = Date.now();
+    const pending = [];
+    for (const agentKey of new Set(Array.isArray(agentKeys) ? agentKeys : [])) {
+      if (!isAgentKey(agentKey)) continue;
+      const cached = this.agentTitles?.get(agentKey);
+      if (cached !== undefined && now < cached.expiresAt) continue;
+      const live = liveAgentTitle(agentKey, this.ctx);
+      if (live !== null) {
+        this.rememberAgentTitle(agentKey, live, now + PANEL_TITLE_TTL_MS);
+        continue;
+      }
+      pending.push(agentKey);
     }
+    await Promise.all(pending.map(async (agentKey) => {
+      let title;
+      try {
+        title = truncatePanelTitle((await hostService(this.ctx, "sessionQuery")?.readTitle?.(agentKey))?.title);
+      } catch {
+        title = null;
+      }
+      this.rememberAgentTitle(agentKey, title, now + (title === null ? PANEL_TITLE_MISS_TTL_MS : PANEL_TITLE_TTL_MS));
+    }));
+  }
+
+  /** Every agent that owns a live connection — the panel's connection rows. */
+  connectionOwnerKeys() {
+    const scope = this.agentScope();
+    const keys = [];
+    for (const connectionId of this.connections.keys()) {
+      const owner = scope.ownerOf(connectionId);
+      if (isAgentKey(owner)) keys.push(owner);
+    }
+    return keys;
+  }
+
+  /** Every agent with a permission record — the panel's borrow ledger. */
+  borrowAgentKeys() {
+    return this.agentScope().allPermissions().map((record) => record.agentKey);
   }
 
   /** Whether an agent's owner is currently working. Step two wires the
@@ -5030,7 +5204,13 @@ export default class SshOpsService extends TypertRemoteService {
       if (record.connectionId !== connectionId) continue;
       if (record.status === "revoking") leaseRevoking = true;
       if (record.status !== "active" && record.status !== "revoking") continue;
-      borrowers.push({ agentKey: record.agentKey, label: this.shortAgentLabel(record.agentKey), revoking: record.status === "revoking" });
+      const borrowerTitle = this.agentTitle(record.agentKey);
+      borrowers.push({
+        agentKey: record.agentKey,
+        label: this.shortAgentLabel(record.agentKey),
+        ...(borrowerTitle !== null ? { title: borrowerTitle } : {}),
+        revoking: record.status === "revoking"
+      });
     }
     if (borrowers.length > 0) fields.borrowers = borrowers;
     if (leaseRevoking) fields.leaseRevoking = true;
@@ -7265,6 +7445,8 @@ export default class SshOpsService extends TypertRemoteService {
       summaries.push({
         agentKey: record.agentKey,
         agentLabel: this.shortAgentLabel(record.agentKey),
+        // Operator-facing conversation title (see agentTitle), when known.
+        ...(this.agentTitle(record.agentKey) !== null ? { agentTitle: this.agentTitle(record.agentKey) } : {}),
         connectionId: record.connectionId,
         status: record.status,
         source: record.source ?? null,
@@ -7287,6 +7469,7 @@ export default class SshOpsService extends TypertRemoteService {
         summaries.push({
           agentKey: record.agentKey,
           agentLabel: this.shortAgentLabel(record.agentKey),
+          ...(this.agentTitle(record.agentKey) !== null ? { agentTitle: this.agentTitle(record.agentKey) } : {}),
           connectionId: record.connectionId,
           commandDigest: record.commandDigest ?? null,
           requestedAt: record.requestedAt,
@@ -7305,7 +7488,8 @@ export default class SshOpsService extends TypertRemoteService {
 
   /** The panel's borrow account book: pending cards + live permissions in
    * one RPC so one poll refreshes the whole ledger. */
-  borrowList() {
+  async borrowList() {
+    await this.refreshAgentTitles(this.borrowAgentKeys());
     return { ok: true, value: { pending: this.borrowPendingSummaries(), permissions: this.borrowPermissionSummaries() } };
   }
 
@@ -7453,11 +7637,35 @@ export default class SshOpsService extends TypertRemoteService {
    * this call are swallowed: a broken reminder must not break the borrow it
    * announces. A refusal that surfaces LATER cannot be caught here — see the
    * source note at the inject call.
+   *
+   * Quiet rules (v0.7.2, borrow-reminder noise reduction):
+   * - D4: the `borrowReminders` switch OFF silences it. Only an explicit
+   *   `false` does — the flag's default is on, so a service or record that
+   *   predates it never falls silent by accident.
+   * - D3: each borrower is announced ONCE per connection. Who was announced is
+   *   remembered on the connection record (`borrowReminderShownTo`): a
+   *   disconnect discards the record and with it the memory, a self-healed
+   *   transport keeps both. The switch is read FIRST, so a borrow made while
+   *   reminders were off is not remembered — switching back on re-announces on
+   *   the next borrow (rather one duplicate than a missed first use).
+   * - A reminder that was never delivered never counts: the borrower joins the
+   *   set only when `injectOwnerNotice` reports that a live owner took the
+   *   message. An owner whose session has ended but whose connection lives is
+   *   therefore still told when it comes back.
+   * The usage log and the panel badge are untouched by all of this; they are
+   * written at the call sites.
    */
   notifyOwnerOfBorrow(connectionId, agentKey) {
     try {
+      if (this.borrowReminders === false) return;
+      // Optional chaining on purpose: smoke stubs build the service from the
+      // prototype without a connections map. No record → no memory → no
+      // dedup, and the reminder still goes out.
+      const record = this.connections?.get?.(connectionId);
+      if (isAgentKey(agentKey) && record?.borrowReminderShownTo?.has(agentKey) === true) return;
       const label = this.shortConnectionLabel(connectionId);
-      this.injectOwnerNotice(connectionId, agentKey, t(`你建立的连接 ${label} 刚被同一宿主上的某个 Agent 借用。授权与许可可在 SSH 面板查看或收回；本条提醒不会唤醒你的会话。`));
+      const delivered = this.injectOwnerNotice(connectionId, agentKey, t(`你建立的连接 ${label} 刚被同一宿主上的某个 Agent 借用。授权与许可可在 SSH 面板查看或收回；本条提醒不会唤醒你的会话。`));
+      if (delivered && isAgentKey(agentKey) && record !== undefined && record !== null) (record.borrowReminderShownTo ??= new Set()).add(agentKey);
     } catch { /* the reminder is decoration; the borrow itself already succeeded */ }
   }
 
@@ -7489,9 +7697,14 @@ export default class SshOpsService extends TypertRemoteService {
     return true;
   }
 
-  /** Tell the owner a revocation it asked for has fully completed (0.6.4). */
+  /**
+   * Tell the owner a revocation it asked for has fully completed (0.6.4).
+   * Behind the same switch as the borrow-start reminder (v0.7.2, D4), but
+   * never deduplicated: every completed revocation is its own event.
+   */
   notifyOwnerOfBorrowEnd(connectionId, agentKey) {
     try {
+      if (this.borrowReminders === false) return;
       const label = this.shortConnectionLabel(connectionId);
       const borrower = this.shortAgentLabel(agentKey);
       this.injectOwnerNotice(connectionId, agentKey, t(`你对连接 ${label} 收回借用的操作已完成：在途操作已结束，${borrower} 不再持有这条连接的许可。`));
@@ -7983,11 +8196,20 @@ export default class SshOpsService extends TypertRemoteService {
    * context, so the operator picks from this list). Root agents first, then
    * sub-agents; running ones before idle ones.
    */
-  agentsList() {
+  async agentsList() {
     const rows = [];
     const agents = this.ctx?.agents;
-    if (agents !== undefined && agents !== null && typeof agents.entries === "function") {
-      for (const [agentKey, agent] of agents.entries()) {
+    // Host generations differ: DSH 0.3.0 exposes `list()` (agents carry their
+    // session id as `.id`), older hosts expose `entries()`. Before v0.7.2 only
+    // `entries()` was tried, so on 0.3.0 the picker and the borrow ledger
+    // silently got an empty agent list.
+    const listed = typeof agents?.list === "function"
+      ? agents.list().map((agent) => [agent?.id, agent])
+      : typeof agents?.entries === "function" ? [...agents.entries()] : [];
+    if (listed.length > 0) {
+      await this.refreshAgentTitles(listed.map(([agentKey]) => agentKey).filter((key) => isAgentKey(key)));
+      for (const [agentKey, agent] of listed) {
+        if (!isAgentKey(agentKey)) continue;
         const header = agent?.session?.header ?? {};
         const title = this.agentTitle(agentKey);
         rows.push({

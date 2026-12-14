@@ -11,7 +11,15 @@
  *   nothing said "somebody else just ran a command on this machine".
  * - The remote login shell turned out to be zsh only after two failed
  *   commands ("no matches found"): an unmatched glob is an error in zsh.
- *
+ * 
+ * Two noise rules ride on the same hook (v0.7.2, borrow-reminder noise
+ * reduction) — the hints must speak only when they say something new:
+ * - D1: on a SHARED connection (an approved borrower holds a live permission
+ *   on it) the peer-activity note stays off; see `shouldSuppressPeerActivity`.
+ * - D2: the remote-shell note is shown once per agent per connection. The
+ *   service remembers who was told on the connection record (`shellHintShownTo`),
+ *   so a disconnect resets it while a self-healed transport keeps it.
+ * 
  * Known limits, documented rather than hidden:
  * - The probe is POSIX sh. csh / tcsh / fish / PowerShell / cmd reject its
  *   syntax, so the command does not run, nothing is learned and NO hint is
@@ -127,4 +135,22 @@ export function shellSyntaxNoteKey(shell) {
   if (name === "csh" || name === "tcsh") return "csh";
   if (name === "pwsh" || name === "powershell") return "powershell";
   return null;
+}
+
+/**
+ * Whether the same-host peer-activity note stays off one result (v0.7.2, D1).
+ * `borrowerKeys` are the agents holding a live borrow permission on the very
+ * connection the command ran on; the service reads them from the permission
+ * table at decoration time (`agentScope().activeBorrowerKeysOf`). Such a
+ * connection is SHARED: everybody on it knows about everybody else, so the
+ * "another session ran a command here" line would fire on nearly every call
+ * and carry no information.
+ *
+ * Only the note is suppressed. The host activity is still recorded, so a
+ * third, unshared connection to the same machine keeps being told. An empty
+ * list — no borrower, or one whose grant lapsed or is being revoked — leaves
+ * the note exactly as it was.
+ */
+export function shouldSuppressPeerActivity(borrowerKeys) {
+  return Array.isArray(borrowerKeys) && borrowerKeys.length > 0;
 }

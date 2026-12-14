@@ -638,6 +638,9 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
   // Borrow flow switches (step two H): null = not loaded yet. The timeouts are
   // kept in MINUTES for editing and sent as milliseconds.
   const [allowBorrow, setAllowBorrow] = useState(null);
+  // Borrow reminders to the owner's session (v0.7.2): null = not loaded yet;
+  // the host default is ON, so an absent field reads as true.
+  const [borrowReminders, setBorrowReminders] = useState(null);
   const [borrowRequestMinutes, setBorrowRequestMinutes] = useState("5");
   const [queueMinutes, setQueueMinutes] = useState("10");
   const [leaseMinutes, setLeaseMinutes] = useState("10");
@@ -699,6 +702,7 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
           setPolicyCategories(settings.categories ?? []);
           setDefaultUsername(settings.defaultUsername ?? null);
           setAllowBorrow(settings.allowBorrow === true);
+          setBorrowReminders(settings.borrowReminders !== false);
           setBorrowRequestMinutes(String(Math.round((settings.borrowRequestTimeoutMs ?? 300_000) / 60_000)));
           setQueueMinutes(String(Math.round((settings.queueTimeoutMs ?? 600_000) / 60_000)));
           setLeaseMinutes(String(Math.round((settings.leaseTimeoutMs ?? 600_000) / 60_000)));
@@ -749,16 +753,22 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
   // Borrow settings (step two H): minutes in the form, milliseconds on the
   // wire. The host clamps to its own bounds, so the saved value round-trips
   // back into the fields instead of the form trusting its own input.
-  const saveBorrowSettings = async (nextAllowBorrow) => {
+  // `nextBorrowReminders` defaults to the loaded state, so the timeout fields
+  // and the save button never flip the reminder switch by accident; an
+  // unloaded state (null) is left out of the request and the host keeps the
+  // stored value.
+  const saveBorrowSettings = async (nextAllowBorrow, nextBorrowReminders = borrowReminders) => {
     setBorrowSaving(true);
     try {
       const saved = await api.agentSettingsSaveRequest({
         allowBorrow: nextAllowBorrow,
+        borrowReminders: nextBorrowReminders ?? undefined,
         borrowRequestTimeoutMs: Math.round(Number(borrowRequestMinutes) * 60_000) || undefined,
         queueTimeoutMs: Math.round(Number(queueMinutes) * 60_000) || undefined,
         leaseTimeoutMs: Math.round(Number(leaseMinutes) * 60_000) || undefined
       });
       setAllowBorrow(saved.allowBorrow === true);
+      setBorrowReminders(saved.borrowReminders !== false);
       setBorrowRequestMinutes(String(Math.round((saved.borrowRequestTimeoutMs ?? 300_000) / 60_000)));
       setQueueMinutes(String(Math.round((saved.queueTimeoutMs ?? 600_000) / 60_000)));
       setLeaseMinutes(String(Math.round((saved.leaseTimeoutMs ?? 600_000) / 60_000)));
@@ -1157,6 +1167,13 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
               <small style={styles.settingDetail}>{t("多个 Agent 共享一条登录会话（受限的单会话主机）。开启后 Agent 借用他人连接不再逐一征求面板同意；关闭立即温和收回全部借用许可。")}</small>
             </span>
             <input type="checkbox" checked={allowBorrow === true} disabled={allowBorrow === null || borrowSaving} onChange={(event) => { void saveBorrowSettings(event.target.checked); }} style={styles.settingCheck} />
+          </label>
+          <label style={{ ...styles.settingRow, padding: 0 }}>
+            <span>
+              <strong style={styles.sectionTitle}>{t("借用提醒")}</strong>
+              <small style={styles.settingDetail}>{t("其他 Agent 借用你的连接、以及你收回借用完成时，提醒你的会话（每个借用者对同一条连接只提醒首次，不唤醒会话）。关闭后这两类提醒不再投递；面板徽标与使用日志不受影响，单会话主机被挤下线的通知也不受影响。")}</small>
+            </span>
+            <input type="checkbox" checked={borrowReminders === true} disabled={borrowReminders === null || borrowSaving} onChange={(event) => { void saveBorrowSettings(allowBorrow === true, event.target.checked); }} style={styles.settingCheck} data-dsh-ssh-fleet-borrow-reminders />
           </label>
           <div style={styles.borrowSettingRow}>
             <label style={styles.borrowSettingItem}>

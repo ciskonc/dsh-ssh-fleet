@@ -2,14 +2,14 @@
 
 # dsh-ssh-fleet
 
-**A DeepSeek Harness plugin for SSH operations where every agent session keeps its own connection.**
+**A DeepSeek Harness plugin that lets several agents working at the same time each keep their own SSH connection to a server.**
 
-The right sidebar holds the terminal, files, tunnels, database and other pages; agents in the conversation operate servers through 51 tools.
+Without it, agents share one connection: whoever switches servers drags everyone else's next command along to that machine. On a server that allows only one login at a time, each new connection also squeezes out the one that was there first.
 
 <p align="center">
   <a href="LICENSE"><img alt="GitHub license" src="https://img.shields.io/github/license/ciskonc/dsh-ssh-fleet"></a>
-  <img alt="version" src="https://img.shields.io/badge/version-0.7.1-blue">
-  <img alt="GitHub last commit" src="https://img.shields.io/github/last-commit/ciskonc/dsh-ssh-fleet">
+  <img alt="version" src="https://img.shields.io/badge/version-0.7.2-blue">
+  <a href="https://github.com/ciskonc/dsh-ssh-fleet"><img alt="GitHub last commit" src="https://img.shields.io/github/last-commit/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/issues"><img alt="GitHub issues" src="https://img.shields.io/github/issues/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/graphs/contributors"><img alt="GitHub contributors" src="https://img.shields.io/github/contributors/ciskonc/dsh-ssh-fleet"></a>
 </p>
@@ -22,212 +22,213 @@ English | [中文](README.md)
 
 ## Introduction
 
-dsh-ssh-fleet is a DeepSeek Harness (DSH) plugin. Once installed, the right sidebar gains an "SSH Terminal" tab (called the panel below), which the **SSH** button at the top of the chat opens; agents in the conversation operate servers with tools such as `ssh_exec`, `sftp_*` and `db_*`, and the commands and their output appear in the terminal next to the chat.
+Once installed, the DSH right sidebar gains an "SSH Terminal" tab with pages for the terminal, files, port forwarding, databases and more. You say in the chat what needs doing; the agent runs it on the server for you, and the commands and their output show up line by line in the terminal on the right.
 
-When several agents share one "current connection", one agent switching targets sends every other agent's next command to a different machine. On a server that allows a single login session, agents that each open their own connection also squeeze one another's connections out.
+Without it, an agent that wants to reach a server has to use the ssh on your own computer, and the password or private key often ends up written into the chat, where it stays in the record. With several chats working at once it gets messier: the connection is shared, and no agent can tell which connection is whose.
 
-Using another agent's connection first needs the approval of the operator (that is you) in the panel, and agents share one connection on a single-session host. Deletions initiated by an agent go to the operator for confirmation first, and simple deletions and `DROP TABLE` are turned into recoverable forms. A step-by-step guide and recipes are in the [product guide](docs/product-guide.en.md).
+With it, you save the server under "SSH Resources" first. The password lives only in the DSH credential store, and the agent connects by name. Each agent has its own connection. It asks you before doing anything dangerous, and the files it deletes go to a trash folder, so you can get them back.
 
 ## Features
 
-- **Per-session connection ownership**: every agent session has its own default connection and terminal read position, and a tool called without `connection_id` acts on the caller's own connection. A connection an agent opens joins the panel as a new tab without switching the one you are watching.
-- **Borrowing needs the operator**: when an agent names another agent's connection, the call is suspended and the panel shows a borrow request card with a command digest. The call runs only after approval. The owner gets a reminder that does not interrupt what it is doing. `ssh_inspect` lets an agent check beforehand, read-only, who owns a connection and whether using it now is an automatic grant or needs the operator's approval.
-- **One connection for single-session hosts**: on a server that allows one login session, ticking "Single-session host" makes the second agent reuse the existing connection (still approved as a borrow) instead of squeezing the first agent's connection out. The plugin also detects such hosts, but the detection takes effect only after the operator confirms it.
-- **Dangerous commands go to the operator first**: when an agent command hits one of eight categories of irreversible operations, the whole call is suspended and handed to the operator for an in-session approval.
-- **Deletions can be recovered**: an approved simple `rm` actually moves the files to `~/.dsh-trash/` on the server; `DROP TABLE` is backed up first, then quarantined by renaming it.
-- **On-demand tool families**: six core tools stay visible; the Remote ops, Database and FTP file transfer families are released on demand, which keeps the tool list in each request small.
-- **Operations panel**: six pages — Terminal, Files, Tunnels, Database, Logs (session logs) and Snippets; the terminal supports themes and semantic highlighting, and the files page supports SFTP browsing, editing, upload, download and transfer tasks.
-- **Server resources**: groups, shared credentials, jump chains, host key verification, passphrase-encrypted export and import, and OpenSSH config import.
-- **Databases**: MySQL, PostgreSQL, openGauss, SQLite, ClickHouse, Redis and MongoDB; loopback addresses are tunnelled through SSH by default, three SSL modes, `db_query` admits read-only SQL only, and transactions roll back after five idle minutes.
-- **Batch execution**: `ssh_batch` only creates the task; you pick targets in the panel and confirm before anything runs in parallel.
+- **Each agent has its own connection**: run several agents at once and each one connects to its own server. Nobody's commands land on someone else's machine.
+- **Using someone else's connection asks you first**: when an agent wants another chat's connection, that command stops and a borrow request appears on the right. It runs only after you approve.
+- **Servers that allow only one login at a time stop squeezing each other out**: tick "Single-session host" on such a server and a later agent reuses the connection that is already open.
+- **Dangerous commands stop and ask you**: eight kinds of operation that cannot be undone, such as deleting files, dropping a database, formatting a disk or rebooting, never run on their own.
+- **Deleted things can be recovered**: a deletion you approve goes to a trash folder on the server, where it stays for 24 hours. A dropped table is renamed and kept first.
+- **The agent only sees the tools it needs**: 6 everyday tools are visible by default; the other 45 show up when they are needed.
+- **One panel for everyday work**: six pages for the terminal, files, port forwarding, databases, logs and snippets.
+- **7 databases, connected directly**: MySQL, PostgreSQL, openGauss, SQLite, ClickHouse, Redis and MongoDB, including internal databases behind a jump server.
+- **Run on several servers at once**: pick the targets and confirm, and up to 4 servers run in parallel.
+- **Servers in one place**: groups, one shared credential, jump chains of up to 8 hops, host key checks and encrypted export and import.
 
-## Screenshots
+## Screenshot
 
-While an agent checks the server's memory in the main conversation, the "SSH Terminal" on the right shows the commands it runs and their output.
+The agent checks the server's memory from the chat while the "SSH Terminal" on the right shows the commands it runs and their output.
 
-<p align="center"><img src="assets/screenshots/official-sidebar-terminal.png" alt="Agent checks server memory while the SSH Terminal on the right shows the output" width="720"></p>
-
-This is the "AI command execution policy" tab under **Settings → SSH Resources**, which holds the policy tiers and the AI auto-connect switch. The screenshot is from an earlier UI version; the current release also has the borrowing settings under this tab.
-
-<p align="center"><img src="assets/screenshots/ssh-resources-ai-policy.png" alt="AI command execution policy and auto-connect" width="720"></p>
+<p align="center"><img src="assets/screenshots/official-sidebar-terminal.png" alt="The agent checks server memory from the chat while the SSH Terminal shows the commands and output" width="720"></p>
 
 ## Installation
-
-After `--profile`, use the name of the profile you actually run; for a Web Profile that is `web`.
-
-<details>
-<summary>Install from npm with dsh plugin</summary>
 
 ```sh
 dsh plugin --profile web add dsh-ssh-fleet
 ```
 
-</details>
+After `--profile`, put the name of the profile you run; on the web version that is `web`. When the command finishes without an error, the plugin is installed.
+
+Then quit DSH completely and open it again. After the restart, an **SSH** button appears above the chat, an "SSH Terminal" tab appears in the right sidebar, and "SSH Resources" appears in settings. Your saved servers, host keys and passwords live in DSH's own data directory, so an upgrade does not remove them.
 
 <details>
-<summary>Install the source from GitHub</summary>
+<summary>How to install from the GitHub source, for people who need a change that is not released yet</summary>
 
 ```sh
 dsh plugin --profile web add github:ciskonc/dsh-ssh-fleet#vX.Y.Z
 ```
 
-Replace `X.Y.Z` with a version from [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases). The `prepare` hook builds `lib/` during installation. pnpm 10 and later block dependency build scripts by default. If the "SSH Terminal" tab is missing after a restart, run `npm install && npm run build` inside the package directory and restart again. Steps are in [INSTALL.md](INSTALL.md).
+Replace `X.Y.Z` with a version from [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases). The source is built during installation. pnpm 10 and later block dependency build scripts by default. If the "SSH Terminal" tab is missing after a restart, run `npm install && npm run build` inside the package directory and restart again. See [INSTALL.md](INSTALL.md).
 
 </details>
 
 <details>
-<summary>Install a release archive</summary>
+<summary>How to install a downloaded archive, for offline installs or pinning a version</summary>
 
-Download `dsh-ssh-fleet-X.Y.Z.tgz` from Releases, then:
+Download `dsh-ssh-fleet-X.Y.Z.tgz` from [Releases](https://github.com/ciskonc/dsh-ssh-fleet/releases), then:
 
 ```sh
 dsh plugin --profile web add /path/to/dsh-ssh-fleet-X.Y.Z.tgz
 ```
 
-The `.zip` on the same page is the full source archive: unpack it and run `npm install`; the build runs on its own.
+The `.zip` on the same page is the full source. Unpack it and run `npm install`; the build runs on its own.
 
 </details>
-
-After installing or upgrading, quit and restart the DSH profile completely; the plugin's UI code is loaded at startup. Servers, trusted host keys and credentials live in DSH's local storage, not in the plugin package, and a regular upgrade does not remove them.
 
 ## Usage
 
-Usage comes in two parts: the collapsible blocks are step-by-step guidance, and everything from "Agent tools" on is the tool reference.
+Each collapsed block below is one scenario. A longer step-by-step guide is in the [product guide](docs/product-guide.en.md).
 
 <details>
-<summary>First connection</summary>
+<summary>First use: start from zero and watch it run one command on a server</summary>
 
-1. Open **Settings → SSH Resources** and add a server. Passwords and private keys go to the DSH credential store only; the panel and the agents see references.
-2. Turn on "AI auto-connect", then name the server in the main conversation and ask for its memory usage. The agent calls `ssh_connect_profile`, opens its own connection, and the terminal appears on the right.
-3. With "AI auto-connect" off, connect by hand with `+` in the right panel, then click "Set default" on that connection to assign it to a conversation; calls that omit `connection_id` then land on it.
+1. Open **Settings → SSH Resources** and add a server. Fill in the address, the username and a password or private key, then save.
+2. On the same page, open the "AI command execution policy" tab and turn on "AI auto-connect". While this switch is off, the agent cannot connect to the servers you saved.
+3. Go back to the chat, say the server's name and then what you want, for example "Connect to web-1 and check memory usage".
+4. Click **SSH** above the chat. The "SSH Terminal" opens on the right, the server appears in it, and the commands and output show up line by line. In the chat, the agent reports the result.
 
-The first connection records the server's host key; a changed key is rejected from then on.
+The first time it connects, the plugin records the server's host key. If that key changes later, the connection is refused.
 
 </details>
 
 <details>
-<summary>Several agents at once</summary>
+<summary>The rules when several agents connect to one server</summary>
 
-- **Own connections**: on an ordinary server, agents connecting to the same machine each open their own connection and never share one.
-- **Borrowing another agent's connection**: with "Allow borrowing" off (the default), a call that names another agent's connection is suspended. The panel shows a borrow request card, worded "Agent … requests to borrow connection …"; the call runs only after you click "Approve".
-- **Automatic grants**: an agent derived from the same conversation is granted automatically while the root agent (the one that started the conversation) is idle. With "Allow borrowing" on, you are no longer asked in the panel for each request, and the owner is still reminded. Turning the switch off revokes every permission at once.
-- **Revocation**: after you click "Revoke", the calls the borrowing agent has in flight finish, and new calls are refused immediately.
-- **Durations**: "Borrow request wait" defaults to 5 minutes, "Queue timeout" and "Max lease hold" to 10 minutes, each settable from 1 to 60 minutes. On one connection, an agent's `ssh_exec` calls queue in order, `ssh_write` holds a write lease, and the owner has priority.
-- **Single-session hosts**: edit the server and tick "Single-session host" under Advanced. The second agent then reuses the existing connection and still needs your approval in the panel; a connection that was squeezed out is not reconnected automatically. The borrow request card spells out that the other agent can read the terminal's full output and run dangerous commands, and that the permission lasts until revoked.
-- **After a plugin reload**: connections an agent opened before the restart become unowned, the panel shows "Ownership pending confirmation", and the agent can bind that server again only after you confirm.
+On an ordinary server, each agent opens its own connection and they leave each other alone.
 
-</details>
+When an agent wants to use another chat's connection, the panel calls this a borrow. A borrow means one agent wants to use a connection that belongs to another chat. That command stops, a borrow request appears in the right panel, and it runs only after you click "Approve". The agent the connection belongs to gets a reminder, which does not interrupt whatever it is doing.
 
-<details>
-<summary>On-demand tool families</summary>
+An agent spawned inside the same chat does not need your approval while the agent that started the chat is idle. A request that sits unanswered for too long counts as rejected.
 
-- Only six core tools stay visible: the group marked "always visible" under Agent tools.
-- The three on-demand families: Remote ops (23 tools), Database (15 tools) and FTP file transfer (7 tools).
-- There are four ways to release a family:
-  - the session's first message hits a keyword;
-  - you mention it in the chat, for example by asking to load the remote ops tools or by writing the name of a hidden tool;
-  - the agent loads the `fleet-ops` skill, which releases all three;
-  - you click "Release" or "Rehide" in the on-demand tool bar at the bottom of the panel.
-- With "Auto-release on the first message" off, the first message only raises a "This session may need:" hint in that bar and you release by hand. With "On-demand tool families" off, every registered tool is visible directly.
-- Once the database family is released, hosts that support step-wise offering (DSH 0.2.x) start a new conversation with `db_connect` and `db_list_connections` only and offer the other database tools on the next step after either succeeds; on DSH 0.3.0-rc.1 there is no such second on-demand layer and the whole family is visible at once.
+With "Allow borrowing" on, no borrow needs your approval and the reminder still goes out. Turn it off and every existing borrow is revoked at once: the commands that agent has in flight finish, and new commands are refused immediately.
+
+On one connection, commands from several agents queue up, and the agent the connection belongs to goes first. An agent typing into the terminal may keep the connection to itself, but only until the time set under "Max lease hold" runs out.
+
+Some servers allow only one login at a time, so each new login squeezes out the previous one. Edit that server under "SSH Resources" and, under Advanced, tick "Single-session host". The second agent then reuses the connection that is already open, still with your approval, and the two stop squeezing each other out. The plugin can also recognise such servers by itself, but that takes effect only after you confirm it.
 
 </details>
 
 <details>
-<summary>Batch execution</summary>
+<summary>When the agent cannot find a tool, how to make that group of tools show up</summary>
 
-Ask for a batch run in the main conversation and give the command. The agent calls `ssh_batch`, which creates the task and runs nothing itself; the right panel opens a checklist with every saved server, connected or not. After you confirm, up to four servers run at a time, each connecting with its saved credentials, executing and disconnecting, and results are grouped by server.
+By default the agent sees only 6 always-visible tools: connect to a server, connect to a saved server by name, run a command, read terminal output, list connections, and check who a connection belongs to. The other 45 are hidden in three groups: 23 remote ops tools for file transfer, tunnels, batch runs and session logs; 15 database tools; and 7 FTP tools.
+
+There are four ways to make a group show up. The chat's first message mentions something relevant. You say "load the remote ops tools" in the chat, or name the tool you need. The agent loads the `fleet-ops` skill. You click "Release" in the row of switches at the bottom of the panel. In that same row, "Rehide" hides the group again, and turning off "On-demand tool families" shows the agent every tool at once.
+
+With "Auto-release on the first message" off, the first message only raises a "This session may need:" hint at the bottom of the panel, and you click "Release" yourself.
+
+Once the database group has shown up, agents on DSH 0.2.x first see only the two tools for connecting and listing connections; the rest appear after a connection succeeds. On DSH 0.3.0-rc.1 all 15 appear together.
 
 </details>
 
 <details>
-<summary>Bind a workspace to a server directory</summary>
+<summary>Send one command to several servers at once</summary>
 
-Under Advanced in the server editor of **Settings → SSH Resources**, a DSH workspace can be bound to "this server plus one absolute remote path". In that workspace the agent's `sftp_*` calls land in that directory by default and use the bound server by default. The binding can enable "Connect automatically for file operations", which is still subject to the "AI auto-connect" master switch. This is not a remote mount: DSH's own `read`, `write`, `glob` and `grep` and the local shell still run on your machine. Remote reads and writes go through `sftp_*` or `ssh_exec`.
+Say "batch run" in the chat and give the command. The agent only creates the task; nothing runs yet. A checklist opens in the right panel and lists every saved server, including the ones that are not connected.
+
+After you pick the targets and confirm, up to 4 servers run at the same time. Each one disconnects when it finishes, and the results are grouped by server.
 
 </details>
 
-### Agent tools
+<details>
+<summary>Pin a workspace to a directory on the server, so the agent drops files there by default</summary>
 
-With all feature switches on, 51 tools are registered. **Settings → SSH Resources → Features** can switch off the database, port forwarding and session log tool groups separately; the change takes effect after DSH restarts.
+Edit the server under "SSH Resources" and open Advanced. There you can bind a DSH workspace to "this server plus one absolute path". In that workspace, files the agent transfers land in that directory by default, and the bound server is the one it uses.
+
+You can tick "Connect automatically for file operations", but it only works while "AI auto-connect" is on.
+
+This does not mount the remote directory on your machine. DSH's own file tools and local commands still run on your computer. To change files on the server, have the agent use file transfer or remote execution.
+
+</details>
+
+<details>
+<summary>Look up all 51 tools: names, purposes and defaults</summary>
+
+With every feature switch on, 51 tools are provided. Under **Settings → SSH Resources → Features** you can switch off the database, port forwarding and session log tools separately; the change takes effect after DSH restarts.
 
 **SSH core (6, always visible)**
 
 | Tool | Purpose |
 | --- | --- |
-| `ssh_connect` | Opens a connection with a password or private key and makes it your default connection; the terminal opens on the right. Stops after one authentication failure and does not retry with other passwords |
-| `ssh_connect_profile` | Opens a saved server by name and makes it your default connection; requires "AI auto-connect". On a single-session host the existing connection is reused and the borrow needs panel approval |
-| `ssh_exec` | Runs one non-interactive command; without `connection_id` it uses your default connection. On Linux it starts in the verified working directory of one idle terminal shell, or in the login directory when no shell is detected; a busy shell, or an ambiguous or inaccessible directory, makes the call fail. May carry a remote shell syntax hint and a same-host concurrency warning |
-| `ssh_read` | Reads terminal output; the read position advances per agent. By default only output since the last read is returned, `mode: "tail"` reads the full capture |
-| `ssh_list` | Lists connections without credentials, one row per agent default connection; `detail: "full"` lists every open connection and, with "AI auto-connect" on, the saved servers |
-| `ssh_inspect` | Read-only diagnosis: who owns a connection, whether using it now is an automatic grant or needs the operator's approval, and the advised next step. Meant for any connection ID that came up in the conversation history, before it is used. Runs nothing and files no borrow request |
+| `ssh_connect` | Connects with a password or private key and makes it your default connection. Stops after one authentication failure; does not retry with other passwords |
+| `ssh_connect_profile` | Connects to a saved server by name; needs "AI auto-connect". On a server that allows only one login at a time, the open connection is shared and the borrow needs your approval in the panel |
+| `ssh_exec` | Runs one non-interactive command; without `connection_id` it uses your default connection. On Linux it starts in the verified working directory of one idle terminal shell, or in the login directory when no shell is detected; a busy shell, or an ambiguous or inaccessible directory, makes the call fail. The result may carry two notes: a remote shell syntax difference, and a warning that another session ran a command on this server seconds ago |
+| `ssh_read` | Reads terminal output; each agent keeps its own place. By default only output since the last read is returned, `mode: "tail"` reads everything |
+| `ssh_list` | Lists connections without passwords. By default one row per agent default connection, `detail: "full"` lists every open connection, and with "AI auto-connect" on the saved servers are included |
+| `ssh_inspect` | Read-only look at who a connection belongs to, whether using it now needs your approval, and what to do next. Run it on any connection that came up in the chat history before you use it. Runs nothing and files no borrow request |
 
-**Terminal interaction and context (5, Remote ops family)**
+**Terminal interaction and context (5, remote ops group)**
 
 | Tool | Purpose |
 | --- | --- |
-| `ssh_write` | Sends interactive input to the terminal; `press_enter` appends Enter by default |
-| `ssh_disconnect` | Closes your default or the named connection and its terminal sessions |
+| `ssh_write` | Types into the terminal; `press_enter` adds Enter by default |
+| `ssh_disconnect` | Closes your default or the named connection together with its terminal |
 | `ssh_shell_integration` | Enables OSC 133 markers in an idle bash / zsh interactive shell |
-| `ssh_terminal_sessions` | Lists terminals opened by the operator, with metadata and read cursors only |
-| `ssh_terminal_context` | Reads a bounded, redacted range of an operator terminal after approval; with shell integration enabled it includes the current directory, the last command's exit code and the prompt state |
+| `ssh_terminal_sessions` | Lists the terminals you opened by hand, with basic information and how far each has been read |
+| `ssh_terminal_context` | After your approval, reads a length-limited range of a terminal you opened by hand, with sensitive content masked. With shell integration on it also includes the current directory, the last command's exit code and the prompt state |
 
-**SFTP (9, Remote ops family)**
+**SFTP (9, remote ops group)**
 
 | Tool | Purpose |
 | --- | --- |
-| `sftp_list` | Lists remote directory entries with sizes and modification times |
+| `sftp_list` | Lists a remote directory with sizes and modification times |
 | `sftp_read` | Reads a remote file as base64, up to 4 MiB by default |
 | `sftp_write` | Creates or overwrites a remote file with text |
 | `sftp_mkdir` | Creates a remote directory |
-| `sftp_delete` | Deletes a remote file or directory after operator approval; a simple literal path is moved to the server trash, anything else is deleted permanently |
+| `sftp_delete` | Deletes a remote file or directory after your approval. A simple literal path is moved to the server trash; anything else is deleted permanently |
 | `sftp_rename` | Renames or moves a remote path |
-| `sftp_upload_file` | Uploads one local file; the destination is replaced only on completion. A failed or cancelled upload can be resumed by task ID once reconnected to the same server |
+| `sftp_upload_file` | Uploads one local file and replaces the destination only when the upload is complete. After a failure or cancellation it can be resumed by task ID once you are reconnected to the same server |
 | `sftp_upload_dir` | Uploads a directory tree; small files in parallel, large files one at a time, and one failed file does not stop the batch |
 | `sftp_download_dir` | Downloads a directory tree with the same scheduling as `sftp_upload_dir` |
 
-**SCP (2, Remote ops family)**
+**SCP (2, remote ops group)**
 
 | Tool | Purpose |
 | --- | --- |
-| `scp_upload` | Uploads one file over SCP, for servers without an SFTP subsystem |
+| `scp_upload` | Uploads one file over SCP, for servers without SFTP |
 | `scp_download` | Downloads one file over SCP; directories are refused |
 
-**Port forwarding (3, Remote ops family)**
+**Port forwarding (3, remote ops group)**
 
 | Tool | Purpose |
 | --- | --- |
-| `tunnel_start` | Starts a forward and returns a `tunnel_id`: `local` (default) maps a server-reachable target to a local port, `remote` makes the server listen on a port and forward to this machine, `dynamic` opens a local SOCKS5 proxy |
+| `tunnel_start` | Starts a forward and returns a `tunnel_id`. `local` is the default and maps an address the server can reach to a local port; `remote` makes the server open a port that forwards to your machine; `dynamic` opens a local SOCKS5 proxy |
 | `tunnel_list` | Lists the forwards on your default or the named connection |
 | `tunnel_stop` | Stops a forward by `tunnel_id` |
 
-**Batch execution (1, Remote ops family)**
+**Batch execution (1, remote ops group)**
 
 | Tool | Purpose |
 | --- | --- |
-| `ssh_batch` | Prepares one command for several saved servers. The tool only creates the task and returns; it runs after you pick and confirm targets in the right panel |
+| `ssh_batch` | Prepares one command for several saved servers. It only creates the task and returns; the command runs after you pick the targets and confirm |
 
-**Session logs (3, Remote ops family)**
+**Session logs (3, remote ops group)**
 
 | Tool | Purpose |
 | --- | --- |
 | `ssh_session_log_list` | Lists recorded SSH sessions |
-| `ssh_session_log_search` | Searches a redacted session log by substring |
-| `ssh_session_log_read` | Reads a bounded range of a redacted session log |
+| `ssh_session_log_search` | Searches a masked session log by substring |
+| `ssh_session_log_read` | Reads a masked, length-limited range of a session log starting at an offset |
 
-**Database (15, Database family)**
+**Database (15, database group)**
 
 | Tool | Purpose |
 | --- | --- |
-| `db_connect` | Connects to a database and returns its connection ID. Loopback addresses are tunnelled through the caller's default SSH connection by default (`via_ssh`: `auto` / `yes` / `no`), `ssh_connection_id` names the tunnel. SSL is `disabled` (default), `preferred` or `verify` |
+| `db_connect` | Connects to a database and returns its connection ID. Localhost-style addresses go through the agent's own default SSH connection by default; `via_ssh` can be `auto`, `yes` or `no`, and `ssh_connection_id` names the connection to use. SSL is `disabled` by default, or `preferred` or `verify` |
 | `db_list_connections` | Lists open database connections |
-| `db_query` | Runs read-only SQL; admits SELECT, SHOW, DESCRIBE, EXPLAIN and read-only WITH only. Returns at most 200 rows by default |
-| `db_execute` | Runs write statements. `DROP TABLE` backs up and then quarantines the table by renaming it; `DROP DATABASE`, `TRUNCATE` and `SHUTDOWN` are still not run after the backup |
+| `db_query` | Runs read-only SQL and allows only SELECT, SHOW, DESCRIBE, EXPLAIN and read-only WITH. Returns at most 200 rows by default |
+| `db_execute` | Runs write statements. A dropped table is backed up and renamed first; dropping a database, truncating a table and shutting down are still not run after the backup |
 | `db_list_tables` | Lists the tables of the current schema |
-| `db_describe_table` | Columns, indexes, foreign keys, estimated rows and size, plus the MySQL `CREATE TABLE` DDL |
-| `db_preview` | Samples table rows page by page, with a row-count estimate |
+| `db_describe_table` | Columns, indexes, foreign keys, estimated rows and size, plus the MySQL `CREATE TABLE` statement |
+| `db_preview` | Shows table rows page by page, with a row-count estimate |
 | `db_explain` | Returns the JSON execution plan for SELECT / WITH |
-| `db_export` | Exports read-only query rows to CSV or JSON; over an SSH connection the file is written on the server |
+| `db_export` | Exports read-only query rows to CSV or JSON. Over an SSH connection the file is written on the server |
 | `db_tx_begin` | Starts a transaction on a dedicated connection; it rolls back after five idle minutes |
 | `db_tx_execute` | Runs one statement inside the open transaction |
 | `db_tx_commit` | Commits the transaction |
@@ -235,82 +236,128 @@ With all feature switches on, 51 tools are registered. **Settings → SSH Resour
 | `db_run` | Runs Redis commands or MongoDB collection operations |
 | `db_disconnect` | Closes a database connection |
 
-**FTP (7, FTP family)**
+**FTP (7, FTP group)**
 
 | Tool | Purpose |
 | --- | --- |
-| `ftp_connect` | Opens an FTP or FTPS connection and returns its connection ID for the other `ftp_*` tools |
+| `ftp_connect` | Opens an FTP or FTPS connection and returns its connection ID, which the other `ftp_*` tools use |
 | `ftp_list` | Lists one directory |
 | `ftp_upload` | Uploads one local file |
 | `ftp_download` | Downloads one file to the local machine |
-| `ftp_delete` | Deletes one regular file; directories are not accepted |
-| `ftp_mkdir` | Creates a directory, including missing parents |
+| `ftp_delete` | Deletes one regular file; directories are not allowed |
+| `ftp_mkdir` | Creates a directory, including any missing parents |
 | `ftp_disconnect` | Closes the connection |
 
-## Security model
+</details>
 
-DSH's own permission handling stays in effect; the plugin adds three layers on top, and they apply to agent-initiated calls. Commands you type into the right-side terminal yourself are not intercepted.
+## Security
 
-1. **Deny list as approval**. The deny list covers eight categories of irreversible operations:
-   - deleting files or directories
-   - bulk file deletion
-   - deleting database data or objects
-   - formatting or rewriting disks
-   - deleting containers, images or volumes
-   - destroying deployed resources
-   - unrecoverably cleaning up the code workspace
-   - rebooting or shutting down the server
+When a command from an agent hits one of the eight kinds of operation below that cannot be undone, it does not run on its own. The whole command stops, the chat asks you, and it runs only if you approve, for that one time. If you are not there, it counts as rejected, and the agent does not try another way round.
 
-   When an agent command hits one of them, the whole tool call is suspended and the host's approval channel asks you. While waiting, the agent can neither retry nor work around it, no answer counts as a rejection, and an approval covers that one command only.
-2. **Deletion turned recoverable**. Approving a simple `rm`, `unlink` or `rmdir` actually moves the targets to `~/.dsh-trash/` on the server and records their original paths in that directory's `manifest.tsv`; entries older than 24 hours are purged the next time a new file lands in the trash. `sftp_delete` works the same way.
-3. **Dangerous SQL turned recoverable**. `DROP TABLE` backs up the affected table, then renames it to `<table>_to_be_dropped_<date>`. `DROP DATABASE`, `TRUNCATE` and `SHUTDOWN` are still blocked after the backup. For a database reached over SSH the backup is written to `/tmp/` on the server; for a direct connection it goes to a temporary directory on the host. The final drop of a quarantined table can only be started by a person in the database panel.
+- deleting files or directories
+- bulk file deletion
+- deleting database data or objects
+- formatting or rewriting disks
+- deleting containers, images or volumes
+- destroying deployed resources
+- unrecoverably cleaning up a code directory
+- rebooting or shutting down the server
 
-The policy is chosen under **Settings → SSH Resources → AI command execution policy** and has three tiers. **Standard** is the default. **Custom release**: tick the categories to release, or list commands that must match exactly, up to 32. **Allow all**: agents may run any command and deletions skip the trash. The tier can only be changed in the panel; an agent cannot change it.
+Commands you type into the right-side terminal yourself are not affected.
 
-Output masks private keys, bearer tokens, common password and API key assignments, credentials in connection strings, and `sk-` keys before it goes back to the model.
+A simple deletion you approve does not really delete. For a single `rm`, `unlink` or `rmdir` with a literal path, the files are moved to `~/.dsh-trash/` on the server; the `manifest.tsv` there records where they came from, and for 24 hours you can move them back. Files older than 24 hours are cleared the next time something new lands in the trash. Dropping a table works the same way: it is backed up first, then renamed to `<table>_to_be_dropped_<date>` and kept, and you delete it from the database panel once you are sure. Dropping a database, truncating a table and shutting down are still not run after the backup.
+
+Passwords and private keys are stored only in DSH's credential file on your machine (`~/.dsh/.credentials.yaml`). They never reach the browser, and the agent and the panel only get a reference, never the content. Save servers under "SSH Resources" before you connect; a password typed straight into the chat stays in the chat record. Session recording is on by default, and terminal content is written to `~/.dsh/ssh-fleet-logs`.
+
+"AI command execution policy" decides how strictly all of this is enforced, and it is one of three. **Standard** is the default: everything asks you first. **Custom release**: the categories you tick are no longer stopped, and neither are the commands you list, up to 32, as long as they match exactly. **Allow all** lets the agent run any command, and deletions skip the trash. Only you can change it, in the panel.
+
+Output sent back to the agent is masked first: private keys, bearer tokens, common password and API key assignments, credentials in connection strings, and `sk-` keys.
+
+## FAQ
+
+**I restarted after installing and there is no "SSH Terminal".**
+
+Click the **SSH** button above the chat first; it opens the "SSH Terminal" on the right. If it is still missing, you most likely installed from the GitHub source and pnpm 10 or later blocked the build scripts: run `npm install && npm run build` inside the package directory and restart again.
+
+**The agent says it has no connection, or cannot reach the server I want.**
+
+By default it cannot touch the servers you saved. Open **Settings → SSH Resources → AI command execution policy**, turn on "AI auto-connect", and say the server's name again. If you would rather not turn it on, connect by hand in the right panel, click "Set default" on that connection and pick a chat. From then on the agents in that chat use this connection.
+
+**The agent wants another chat's connection and has stopped.**
+
+Look at the right panel: a borrow request is waiting for you to click "Approve" or "Reject". By default it counts as rejected after 5 minutes; change that under "Borrow request wait".
+
+**After a plugin restart the agent no longer recognises its old connection.**
+
+Connections the agent opened before the restart belong to no chat now, and the panel shows "Ownership pending confirmation". Click it and confirm which chat the connection belongs to; only then can the agent keep using it.
+
+**I approved a deletion and now I want the file back.**
+
+The file is in `~/.dsh-trash/` on the server. `manifest.tsv` records its original location, so `mv` it back. To delete for good, delete that folder yourself on the server.
+
+**A table in my database was renamed to `<table>_to_be_dropped_<date>`.**
+
+That is the protection before a drop. Rename it back if you still need it; if you are sure, delete it from the database panel.
 
 ## Configuration
 
-Environment variables are set on the DSH host process and apply after a restart:
-
-| Variable | Effect | Default |
+| Field | Default | Description |
 | --- | --- | --- |
-| `DSH_SSH_FLEET_MAX_DB_ROWS` | Maximum rows returned by `db_query`, from 1 to 5000 | 200 |
-| `DSH_SSH_FLEET_DB_TOOLS_ON_DEMAND` | Offer database tools on demand: a new conversation starts with `db_connect` and `db_list_connections`, the rest follow after either succeeds. Applies only to hosts with this on-demand layer; on DSH 0.3.0-rc.1 the whole family is visible at once | On, `0` turns it off |
-| `DSH_SSH_FLEET_REGISTER_DB_TOOLS` | Whether database tools are registered for agents | On, `0` turns it off |
+| "AI auto-connect" | Off | When on, the agent can connect to your saved servers by name |
+| "Allow borrowing" | Off | When on, an agent using another chat's connection does not need your approval each time |
+| "Borrow request wait" | 5 minutes | How long a borrow request waits for your approval before it counts as rejected |
+| "Queue timeout" | 10 minutes | How long a command waits for another agent to finish with the connection |
+| "Max lease hold" | 10 minutes | How long one agent typing into the terminal may keep the connection to itself |
+| "AI command execution policy" | Standard | How dangerous commands are handled, one of three: "Standard", "Custom release", "Allow all" |
+| "On-demand tool families" | On | The row of switches at the bottom of the panel. When off, the agent sees every tool at once |
+| "Auto-release on the first message" | On | When the chat's first message mentions something relevant, that group of tools shows up by itself |
+| `autoApplySystemLanguage`, `language` | Follows DSH | To pin the UI to Chinese or English, change these two in `~/.dsh/storages/ssh_fleet_settings.json` while DSH is closed |
 
-The names from before the rename, `DSH_SSH_OPS_MAX_DB_ROWS`, `DSH_SSH_OPS_DB_TOOLS_ON_DEMAND` and `DSH_SSH_OPS_REGISTER_DB_TOOLS`, still work.
+The first six are on the **Settings → SSH Resources → AI command execution policy** tab, and the three durations can each be set from 1 to 60 minutes.
 
-- **UI language**: follows DSH by default. When DSH runs a language the plugin does not ship, it falls back to Chinese; to pin one, stop DSH, edit `~/.dsh/storages/ssh_fleet_settings.json`, set `"autoApplySystemLanguage": false` and `"language": "zh"` or `"en"` under `tables.settings.main`, then restart.
-- **Data locations**: servers, trusted host keys and settings are stored in the `ssh_fleet_*` domains of DSH's local storage; passwords and private keys are in the DSH credential store. Session recording is on by default and logs go to `~/.dsh/ssh-fleet-logs`.
+<details>
+<summary>See the 3 environment variables that control whether database tools are offered, how they show up, and how many rows come back</summary>
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `DSH_SSH_FLEET_MAX_DB_ROWS` | `200` | Maximum rows a database query returns, from 1 to 5000 |
+| `DSH_SSH_FLEET_DB_TOOLS_ON_DEMAND` | On | Database tools show up in two steps: connect and list first, the rest after a connection succeeds. Only on DSH 0.2.x; set `0` to turn off |
+| `DSH_SSH_FLEET_REGISTER_DB_TOOLS` | On | Set `0` to stop offering database tools to the agent |
+
+Environment variables are set on the DSH process itself and apply after a restart. The names from before the rename, `DSH_SSH_OPS_MAX_DB_ROWS`, `DSH_SSH_OPS_DB_TOOLS_ON_DEMAND` and `DSH_SSH_OPS_REGISTER_DB_TOOLS`, still work.
+
+</details>
 
 ## Compatibility
 
-| Plugin version | DSH version tested | Notes |
+| Plugin version | Tested on DSH | Notes |
 | --- | --- | --- |
-| 0.7.1 (2026-12-14) | 0.2.2-rc.5 (pinned in CI); 0.3.0-rc.1 (mechanical E2E passed: auth chain / live RPC / storage migration; browser UI regression not done) | Current version |
-| 0.7.0 | 0.2.2-rc.5 | Previous version |
-| 0.6.4 | 0.2.2-rc.5 | Earlier usable version |
-| 0.6.0–0.6.3 | — | Superseded: `ssh_read` failed on every call, and `ssh_list` failed as a whole whenever a connection was being borrowed |
+| 0.7.2 | 0.2.2-rc.5, 0.3.0-rc.1 | Current version |
+| 0.7.1 | 0.2.2-rc.5, 0.3.0-rc.1 | Previous version |
+| 0.6.4, 0.7.0 | 0.2.2-rc.5 | Earlier usable versions |
+| 0.6.0–0.6.3 | — | Do not use: reading terminal output failed on every call, and listing connections failed as a whole while a connection was borrowed |
 
-`engines.dsh` in `package.json` declares `>=0.2.0`; that is the declared floor, not a claim that every version was tested.
+The table lists the versions the automated tests ran on. The plugin declares support for DSH 0.2.0 and later (`engines.dsh` in `package.json`); versions not listed were not tested.
 
-- **Right sidebar**: the host must provide `sidebarRightTabs` and `sidebarRight`. "SSH Terminal" runs as a tab of the official right sidebar, with split, resize and fullscreen. On a host without these two services the agent tools still work, but there is no terminal UI.
-- **Runtime**: uses the Node.js bundled with DSH; no system `ssh`, `sftp` or Node is needed. The SQLite driver relies on the host's built-in `node:sqlite`.
-- **Upload and download routes**: the browser upload and download routes are registered only when a Web Profile provides both `webServer` and a request-origin check service; directory archive downloads always return `501 archive-unavailable`.
+The terminal UI needs the newer DSH right sidebar, which means both the `sidebarRightTabs` and the `sidebarRight` interfaces. On an older DSH without them the agent tools still work; there is just no terminal to look at. The plugin runs on the Node bundled with DSH, so you do not need `ssh`, `sftp` or Node on your computer; SQLite uses Node's built-in `node:sqlite`. The UI language follows DSH; Chinese and English are built in.
+
+Uploading and downloading large files in the browser only works when the web version of DSH provides both `webServer` and a request-origin check. Downloading a whole directory as one archive is always unavailable and returns `501 archive-unavailable`.
 
 ## Known limitations
 
-- There is no read isolation on a shared single-session host: both agents see the same terminal, and the sharing agent's first `ssh_read` returns the owner's earlier output.
-- A borrow permission lasts until you click "Revoke". A sub-agent whose borrow was approved in the panel gets no second confirmation for dangerous commands, while a sub-agent holding an automatically granted borrow (switch on, or an idle root agent in the same conversation) has dangerous commands refused outright.
-- Ownership is recorded per session: sessions produced by rewind, fork or resume do not inherit the connections named in their history, and an agent must run `ssh_inspect` first or its call enters the borrow flow.
-- DSH 0.3.0-rc.1 no longer records a parent session for manually forked sessions, so "an agent derived from the same conversation is granted automatically" does not apply to them; they always go through the borrow request card.
-- The deny list cannot be exhaustive; any script or pipeline can hide a deletion. The trash and the backups can only soften the consequences; they do not guarantee that a deletion is caught.
-- Revoking a borrow does not close the borrowing agent's database connections; FTP and database connections are not owned per agent.
-- The automatic decisions around ownership, borrowing and sharing rely on session headers and on error text returned by servers, so they can miss cases.
-- The same-host concurrency hint and the squeeze detection compare the literal "user@host:port" form, so the IP form and the domain form of one machine are not recognised as the same host.
+- When several agents share one connection, they all look at the same terminal screen. The agent that joined later reads what the earlier one left behind the first time it reads the output.
+- A borrow you approved stays valid until you click "Revoke".
+- An agent spawned from a chat to do a job is not asked again before running a dangerous command with a borrow you approved. With a borrow it got without your approval, its dangerous commands are refused outright.
+- Connections are recorded under the chat that opened them. A chat produced by rewind, fork or reopen does not recognise the connections in the old chat's history, and the agent has to check who a connection belongs to first or it ends up in a borrow request.
+- From DSH 0.3.0-rc.1 on, a manually forked chat no longer records which chat it was forked from. So "an agent spawned from the same chat does not need your approval" does not hold for them; they always go through a borrow request.
+- The block list cannot be complete; any script or pipeline can hide a deletion. The trash and the backups can only soften the consequences, not guarantee that a deletion is caught.
+- Revoking a borrow does not close the database connections that agent opened. FTP and database connections are not tied to an agent either.
+- Deciding who a connection belongs to, and whether a server allows only one login at a time, relies on chat records and on the error text a server returns, so it can be wrong. A server written as an IP and the same server written as a domain name are not recognised as one machine.
 
 ## Development
+
+<details>
+<summary>How to build, test and package locally, and what CI does on a release</summary>
 
 ```sh
 npm install
@@ -319,7 +366,9 @@ npm run build
 npm run pack:release
 ```
 
-`npm run build` produces `lib/` (the host and client bundles); `lib/` is not committed. Pushing a `vX.Y.Z` tag that matches the `package.json` version makes GitHub Actions test and build. The same tgz is published to npm and to a GitHub Release. The terminal appearance is documented in [terminal-display.md](docs/terminal-display.md) (in Chinese).
+`npm run build` produces `lib/`, the two bundles that DSH itself and the UI load; `lib/` is not committed. Pushing a `vX.Y.Z` tag that matches the `package.json` version makes GitHub Actions test and build. The same tgz is published to npm and to a GitHub Release. The terminal appearance is documented in [terminal-display.md](docs/terminal-display.md) (in Chinese).
+
+</details>
 
 ## Credits
 

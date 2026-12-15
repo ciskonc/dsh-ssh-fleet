@@ -18,6 +18,9 @@
 
 如需从第一步就提供全部数据库工具，在 DSH 宿主进程中设置 `DSH_SSH_FLEET_DB_TOOLS_ON_DEMAND=0`（旧名 `DSH_SSH_OPS_DB_TOOLS_ON_DEMAND` 仍兼容）并重启。移除环境变量并重启即可恢复按需模式。「功能开关」中的数据库工具开关仍决定 AI 能否使用这组工具，右侧数据库面板独立使用。
 
+<details>
+<summary>用压缩包手动安装、校验和卸载的旧步骤，只给还在用旧版环境的人对照</summary>
+
 ## 旧版安装步骤（仅供历史参考）
 
 以下内容记录的是旧版、特定环境的安装示例，不是当前 Desktop 的通用命令。示例中的 `web` profile、路径、包版本和命令选项均须按实际宿主重新确认；不要直接复制执行。
@@ -96,7 +99,10 @@ dsh plugin --profile web remove dsh-ssh-fleet
 
 （或手动：从 `profiles\web\package.json` 移除 `dsh-ssh-fleet` 依赖与 `bundles` 条目，然后重启 DSH Desktop。）
 
----
+</details>
+
+<details>
+<summary>上游 0.3.x 三个版本各改了什么，只供查历史</summary>
 
 ## 附：0.3.12 版本更新内容
 
@@ -118,6 +124,8 @@ dsh plugin --profile web remove dsh-ssh-fleet
 1. **兼容 DSH 0.1.6-alpha.2**：适配新宿主 typert 校验（schema 与 strict codec 携带 `create()` 工厂）与槽位注册新规则（拒绝同 id 重复注册），SSH 标签在官方侧边栏恢复正常。
 2. **修复 #20**：存储 schema 接受资源记录中 `null` 的默认远程项目目录，避免坏记录导致配置无法读取。
 3. **数据库驱动懒加载**：MySQL/PostgreSQL/Redis/MongoDB 驱动延迟到首次连接时加载，降低冷启动开销。
+
+</details>
 
 ## 附：本地模拟测试（无远端服务器时）
 

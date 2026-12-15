@@ -7,10 +7,13 @@ import assert from "node:assert/strict";
 import {
   adoptIntoView,
   anyViewShowsConnections,
+  bindViewSession,
   claimPendingOpens,
   closeInView,
+  foreignPaneConnections,
   forgetView,
   openInView,
+  paneForeignRevision,
   paneOpenRequestsRevision,
   reconcileViews,
   requestPaneOpen,
@@ -18,6 +21,7 @@ import {
   resolvePaneActiveConnection,
   revealInView,
   selectInView,
+  sessionKeyOfView,
   subscribePaneSessions,
   visiblePaneConnections,
   viewSession
@@ -208,4 +212,68 @@ assert.deepEqual(viewSession("tab-left").connectionIds, []);
   assert.equal(sshUiAnnounceAgentConnections([{ connectionId: "agent-1", agentRevealId: "request-2" }]), true, "a later request can reopen a closed pane");
   assert.deepEqual(claimPendingOpens(), [{ connectionId: "agent-1", select: false }]);
   resetPaneSessions();
+}
+
+// ── v0.7.3: read-only tabs for connections the pane is not a member of ──────
+// A conversation that owns nothing used to see "还没有连接" while other
+// conversations' connections existed: the agent announcement queue is claimed
+// by whichever pane renders first, and adoption only ever recovers a cold
+// registry. The pane now lists the rest as read-only tabs — minus whatever
+// ANOTHER pane of the same conversation shows, so a split's second pane still
+// starts empty (requirement 1) — and never takes a reference for them.
+{
+  resetPaneSessions();
+  const live = [
+    { connectionId: "mine", connected: true },
+    { connectionId: "theirs", connected: true },
+    { connectionId: "operator", connected: true },
+    { connectionId: "dead", connected: false }
+  ];
+  const ids = (list) => list.map((item) => item.connectionId);
+
+  // Without a session binding the rule cannot keep split panes clean → nothing.
+  assert.deepEqual(ids(foreignPaneConnections(live, "pane-b")), [], "an unbound pane shows no read-only tabs");
+  assert.equal(sessionKeyOfView("pane-b"), "");
+
+  // Conversation B (owns nothing) binds its session: everything live that it is
+  // not a member of becomes a read-only tab — including its own connection if
+  // another pane claimed it, the other conversation's, and the operator's.
+  bindViewSession("pane-b", "session-b");
+  const before = paneForeignRevision();
+  bindViewSession("pane-b", "session-b");
+  assert.equal(paneForeignRevision(), before, "re-binding the same session does not churn every pane");
+  bindViewSession("pane-b", "");
+  assert.ok(paneForeignRevision() > before, "a real change bumps the revision panes subscribe to");
+  bindViewSession("pane-b", "session-b");
+  assert.deepEqual(ids(foreignPaneConnections(live, "pane-b")), ["mine", "theirs", "operator"], "live, not a member; a dead transport is hidden");
+
+  // Becoming a member removes it from the read-only set; no reference was taken before.
+  openInView("pane-b", "theirs");
+  assert.deepEqual(ids(foreignPaneConnections(live, "pane-b")), ["mine", "operator"], "a connection the pane opened is no longer read-only");
+  assert.equal(closeInView("pane-b", "theirs"), true, "the pane that opened it is the last one showing it — read-only tabs never counted");
+  assert.deepEqual(ids(foreignPaneConnections(live, "pane-b")), ["mine", "theirs", "operator"], "and it is back to read-only after the close");
+
+  // A split of the SAME conversation: the first pane's servers must not shadow the second.
+  bindViewSession("pane-b", "session-b");
+  openInView("pane-b", "mine");
+  bindViewSession("pane-b2", "session-b");
+  assert.deepEqual(viewSession("pane-b2").connectionIds, [], "requirement 1 still holds: the second pane is empty");
+  assert.deepEqual(ids(foreignPaneConnections(live, "pane-b2")), ["theirs", "operator"], "and it does not shadow its sibling pane's server either");
+  assert.deepEqual(ids(foreignPaneConnections(live, "pane-b")), ["theirs", "operator"], "nor does the first pane shadow the second's (symmetric)");
+
+  // Another CONVERSATION's pane holding a server does not hide it — that is the whole point.
+  bindViewSession("pane-a", "session-a");
+  openInView("pane-a", "operator");
+  assert.deepEqual(ids(foreignPaneConnections(live, "pane-b")), ["theirs", "operator"], "a server shown by another conversation's pane stays visible here as read-only");
+  assert.deepEqual(ids(foreignPaneConnections(live, "pane-a")), ["mine", "theirs"], "and likewise from that side");
+
+  // Forgetting a pane drops its binding (and its membership), so nothing leaks across reloads.
+  forgetView("pane-a");
+  assert.equal(sessionKeyOfView("pane-a"), "");
+  assert.deepEqual(ids(foreignPaneConnections(live, "pane-b")), ["theirs", "operator"], "'operator' is read-only again for pane-b: pane-a no longer holds it");
+
+  // The list may change under the pane (a poll); the rule reads it fresh every call.
+  assert.deepEqual(ids(foreignPaneConnections([], "pane-b")), []);
+  resetPaneSessions();
+  assert.deepEqual(ids(foreignPaneConnections(live, "pane-b")), [], "reset clears every binding");
 }

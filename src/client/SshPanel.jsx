@@ -33,19 +33,22 @@ import { createTerminalPool } from "./terminal-pool.js";
 import { createTerminalThemeWatcher } from "./terminal-theme.js";
 import { clampFontSize, createWheelZoom, loadTerminalFontSize, saveTerminalFontSize } from "./terminal-zoom.js";
 import { pickDefaultTarget } from "./default-target.js";
+import { ownershipTone, ownershipThemeVariables } from "./ownership-tone.js";
 import { TIER_ORDER, execPolicyLabel, execPolicyLooseningDetail } from "./exec-policy-ui.js";
 import {
   DEFAULT_VIEW_ID,
   adoptIntoView,
+  bindViewSession,
   claimPendingOpens,
   closeInView,
+  foreignPaneConnections,
   forgetView,
   openInView,
+  paneForeignRevision,
   paneOpenRequestsRevision,
   reconcileViews,
   resolvePaneActiveConnection,
   revealInView,
-  selectInView,
   subscribePaneSessions,
   visiblePaneConnections,
   viewSession
@@ -206,6 +209,13 @@ function applyWorkspaceTheme(theme) {
     ? { bg: "#f7f8fa", surface: "#ffffff", input: "#ffffff", border: "#d9dee7", text: "#1d2128", muted: "#667085", tab: "#eef1f5" }
     : { bg: "#101418", surface: "#161b21", input: "#101418", border: "#3a414b", text: "#d7dbe2", muted: "#8b93a1", tab: "#1a1f26" };
   for (const [name, value] of Object.entries(colors)) document.documentElement.style.setProperty(`--dsh-ssh-fleet-${name}`, value);
+  // v0.7.3: the ownership variables ride the same switch — own's colours and
+  // other's badge stroke (see ownership-tone.js). Own's values are host
+  // static-blue steps with a literal fallback, so the panel follows the host
+  // palette without hard-coding a hex here.
+  for (const [name, value] of ownershipThemeVariables(light ? "light" : "dark")) {
+    document.documentElement.style.setProperty(name, value);
+  }
 }
 
 /** One xterm view bound to one host session via long-poll reads / stream push. */
@@ -1204,12 +1214,24 @@ function BatchDialog({ api, task, onDone }) {
   );
 }
 
-export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSignal }) {
+/**
+ * `chatSessionId` is the conversation the host injected into this Sidebar
+ * body (v0.7.3): it is what tells a tab "this conversation's own" from
+ * "another conversation's", and what keeps a split's panes from shadowing
+ * each other. Empty on a host that injects none — then no tab is coloured
+ * and no read-only tab appears (see ownership-tone.js / pane-selection.js).
+ * `openOwnerSession(sessionId)` asks the host to show that conversation;
+ * absent when the host has no navigation service, and the owner badge then
+ * answers a click with an on-screen note instead of a jump.
+ */
+export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSignal, chatSessionId = "", openOwnerSession }) {
   // Repaint on language change; child tabs re-render with this root.
   useLanguage();
   const ui = useSshUi();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [tab, setTab] = useState("terminal");
+  /** The read-only-tab note shown when the host cannot navigate (v0.7.3). */
+  const [ownerBubble, setOwnerBubble] = useState(null);
   const showDatabase = ui.features?.showDatabase !== false;
   const showTunnels = ui.features?.showTunnels !== false;
   const showSnippets = ui.features?.showSnippets !== false;
@@ -1335,6 +1357,17 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   const resolvedActiveConnectionId = resolvePaneActiveConnection(paneConnections, view.activeConnectionId);
   const active = paneConnections.find((c) => c.connectionId === resolvedActiveConnectionId);
 
+  // v0.7.3: which conversation this pane belongs to drives both the tab
+  // colouring and the read-only tabs. Bound on every change of either id;
+  // the binding itself lives in the pane store so other panes can ask it.
+  useEffect(() => {
+    bindViewSession(viewId, chatSessionId);
+  }, [viewId, chatSessionId]);
+  // Re-render when another pane's binding changes what this pane's
+  // read-only set is (our own view snapshot would not move).
+  useSyncExternalStore(subscribePaneSessions, paneForeignRevision);
+  const foreignConnections = foreignPaneConnections(ui.connections, viewId);
+
   useEffect(() => {
     reconcileViews(ui.connections);
   }, [ui.connections]);
@@ -1377,6 +1410,31 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
 
   const openConnectionInPane = (connectionId) => {
     openInView(viewId, connectionId);
+  };
+
+  /**
+   * v0.7.3: what a click on ANOTHER conversation's owner badge does. With the
+   * host's navigation service the badge is a button that shows that
+   * conversation; without one (an older host) it is still a button, but it
+   * answers with an on-screen note naming the conversation — never a silent
+   * no-op, and never a fake jump.
+   */
+  const ownerAction = typeof openOwnerSession === "function" ? "jump" : "note";
+  const ownerBubbleTimer = useRef(null);
+  useEffect(() => () => { if (ownerBubbleTimer.current !== null) clearTimeout(ownerBubbleTimer.current); }, []);
+  const openOwnerTab = (conn) => {
+    if (ownerAction === "jump") {
+      try {
+        openOwnerSession(conn.ownerRootKey ?? conn.ownerKey);
+      } catch (error) {
+        sshUiSetError(t(`跳转到对话失败：${error?.message ?? String(error)}`));
+      }
+      return;
+    }
+    const name = conn.ownerTitle ? t(`对话「${conn.ownerTitle}」`) : `${t("Agent")} ${conn.owner}`;
+    setOwnerBubble({ connectionId: conn.connectionId, text: t(`${name} 建立了此连接；当前宿主没有提供切换对话的接口，无法跳转。`) });
+    if (ownerBubbleTimer.current !== null) clearTimeout(ownerBubbleTimer.current);
+    ownerBubbleTimer.current = setTimeout(() => setOwnerBubble(null), 4000);
   };
 
   /**
@@ -1561,96 +1619,38 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
     <div style={panelStyles.workspace}>
       <div style={panelStyles.serverTabs}>
         {paneConnections.map((conn) => {
-          const isActive = conn.connectionId === resolvedActiveConnectionId;
-          // Multi-agent scoping: every agent has its own default connection, so
-          // there is no single "the agent's connection" any more. The badge
-          // marks a connection an AGENT opened (its owner); which terminal the
-          // operator is looking at is a separate thing and gets no badge.
-          const ownedByAgent = typeof conn.owner === "string" && conn.owner.length > 0;
-          // Step-two H: live borrow permissions show for their whole life
-          // (decision 6①) — "被 XX 借用中" while active, "等待借用者程序退出"
-          // while the gentle revocation drains. The exec FIFO shows the first
-          // three waiters plus an "and N more" count (decision 6⑧).
-          const borrowers = conn.borrowers ?? [];
-          const borrowerLabel = borrowers.length === 0
-            ? null
-            : borrowers.length === 1
-              ? (borrowers[0].title || borrowers[0].label)
-              : `${borrowers[0].title || borrowers[0].label} +${borrowers.length - 1}`;
-          const borrowerRevoking = borrowers.some((entry) => entry.revoking);
-          const queue = conn.queue ?? null;
           return (
-            <div key={conn.connectionId} style={{ ...panelStyles.serverTab, ...(isActive ? panelStyles.serverTabActive : {}), ...(ownedByAgent ? panelStyles.serverTabAgent : {}) }}>
-              <button
-                type="button"
-                style={panelStyles.serverTabLabel}
-                onClick={() => {
-                  selectInView(viewId, conn.connectionId);
-                  bindAgent(conn.connectionId);
-                }}
-                title={`${conn.username}@${conn.host}:${conn.port}${ownedByAgent ? t("（由 Agent 建立）") : ""}${conn.restrictedHost ? t("（单会话主机）") : ""}`}
-              >
-                {conn.name || `${conn.username}@${conn.host}`}
-              </button>
-              {ownedByAgent && (
-                <span
-                  style={panelStyles.agentBadge}
-                  data-dsh-ssh-fleet-agent-owner={conn.owner}
-                  role="img"
-                  title={conn.ownerTitle
-                    ? t(`由对话「${conn.ownerTitle}」建立，是其默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。`)
-                    : t(`由 Agent（${conn.owner}）建立，是其默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。`)}
-                  aria-label={conn.ownerTitle
-                    ? t(`由对话「${conn.ownerTitle}」建立`)
-                    : t(`由 Agent ${conn.owner} 建立`)}
-                >
-                  <IconRobot16 size={15} />
-                </span>
-              )}
-              {borrowerLabel !== null && (
-                <span
-                  style={{ ...panelStyles.borrowerBadge, ...(borrowerRevoking ? panelStyles.borrowerBadgeRevoking : {}) }}
-                  data-dsh-ssh-fleet-borrowers={borrowers.map((entry) => entry.agentKey).join(",")}
-                  title={borrowerRevoking
-                    ? t(`已发起收回，等待借用者（${borrowers.map((entry) => entry.label).join(t("、"))}）的在途程序退出后交还。`)
-                    : t(`正在被 ${borrowers.map((entry) => entry.label).join(t("、"))} 借用；许可可在下方借用区收回。`)}
-                >
-                  {borrowerRevoking ? t("收回中") : borrowerLabel}
-                </span>
-              )}
-              {queue !== null && (
-                <span
-                  style={panelStyles.queueBadge}
-                  // No nested t(): the inner "等 N 个" is appended after the
-                  // outer template so each entry anchors on its own literal
-                  // (a pre-translated tail would break the zh-template match).
-                  title={t(`等待写入/执行排队的 Agent（前 ${Math.min(3, queue.depth)} 个）：${queue.waiters.join(t("、"))}`) + (queue.depth > 3 ? t(`，等 ${queue.depth - 3} 个`) : "")}
-                >
-                  {t(`排队 ${queue.depth}`)}
-                </span>
-              )}
-              <button
-                type="button"
-                style={panelStyles.setDefaultBtn}
-                onClick={() => { void setAsDefaultConnection(conn.connectionId); }}
-                title={t("把当前对话的默认连接指向此服务器；指向别人建立的连接时，Agent 后续调用会走借用流程（操作者批准后生效）。")}
-                aria-label={t(`把 ${conn.name || conn.host} 设为默认连接`)}
-              >
-                {t("设默认")}
-              </button>
-              <button
-                type="button"
-                style={panelStyles.serverTabClose}
-                onClick={() => closePaneTab(conn.connectionId)}
-                title={t("关闭此栏标签（两栏都关闭后断开服务器）")}
-                aria-label={t(`关闭此栏的 ${conn.name || conn.host} 标签`)}
-              >
-                ×
-              </button>
-            </div>
+            <ServerTabRow
+              conn={conn}
+              isActive={conn.connectionId === resolvedActiveConnectionId}
+              tone={ownershipTone(conn, chatSessionId)}
+              ownerAction={ownerAction}
+              onSelect={openConnectionInPane}
+              onOwnerClick={openOwnerTab}
+              onSetDefault={(connectionId) => { void setAsDefaultConnection(connectionId); }}
+              onClose={closePaneTab}
+            />
           );
         })}
-        {paneConnections.length === 0 && <span style={panelStyles.connEmpty}>{t("还没有连接。")}</span>}
+        {foreignConnections.map((conn) => (
+          <ServerTabRow
+            key={`foreign:${conn.connectionId}`}
+            conn={conn}
+            isActive={false}
+            tone={ownershipTone(conn, chatSessionId)}
+            ownerAction={ownerAction}
+            foreign
+            onSelect={openConnectionInPane}
+            onOwnerClick={openOwnerTab}
+            onSetDefault={(connectionId) => { void setAsDefaultConnection(connectionId); }}
+          />
+        ))}
+        {paneConnections.length === 0 && foreignConnections.length === 0 && <span style={panelStyles.connEmpty}>{t("还没有连接。")}</span>}
+        {ownerBubble !== null && (
+          <span role="status" style={panelStyles.ownerBubble} data-dsh-ssh-fleet-owner-bubble={ownerBubble.connectionId}>
+            {ownerBubble.text}
+          </span>
+        )}
         <button
           type="button"
           className="dsh-ssh-fleet-add-btn"
@@ -2017,6 +2017,155 @@ function ExecPolicyPill({ api, connectionId }) {
   );
 }
 
+/**
+ * One server tab in the strip (v0.7.3, named export so the render test can
+ * mount it). The strip's member tabs and its read-only tabs share it: a
+ * read-only tab is a live connection this pane is NOT a member of — another
+ * conversation's, or this one's shown by a sibling pane — listed so that a
+ * conversation which owns nothing still sees what exists. It has no close
+ * button (it is not in this pane), and clicking it opens it here, which is
+ * when it becomes a member.
+ *
+ * Marks: `tone` is "own" (this conversation opened it), "other" (another
+ * conversation did) or null (the operator's own, or no session context —
+ * the pre-0.7.3 look). Own tabs are deep blue from the
+ * `--dsh-ssh-fleet-own-*` variables applyWorkspaceTheme writes per host
+ * theme (see ownership-tone.js for the contrast arithmetic). Other tabs are
+ * the native neutral tab plus two SHAPE marks (design G, the operator's
+ * pick): a dashed edge and a hollow dashed badge — no fill colour at all.
+ *
+ * The owner badge: on an "other" tab it is a BUTTON and hollow (a 1.5px
+ * dashed stroke in the muted colour; `data-dsh-ssh-fleet-owner-badge="hollow"`).
+ * With the host's
+ * navigation service it jumps to the owning conversation (`onOwnerClick`
+ * → uiWorkspace.openSession); without one the click still names the
+ * conversation in an on-screen note. On "own" tabs it stays a solid image —
+ * the owning conversation is the one being looked at.
+ */
+export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note", foreign = false, onSelect, onOwnerClick, onSetDefault, onClose }) {
+  // Multi-agent scoping: every agent has its own default connection, so
+  // there is no single "the agent's connection" any more. The badge
+  // marks a connection an AGENT opened (its owner); which terminal the
+  // operator is looking at is a separate thing and gets no badge.
+  const ownedByAgent = typeof conn.owner === "string" && conn.owner.length > 0;
+  // Step-two H: live borrow permissions show for their whole life
+  // (decision 6①) — "被 XX 借用中" while active, "等待借用者程序退出"
+  // while the gentle revocation drains. The exec FIFO shows the first
+  // three waiters plus an "and N more" count (decision 6⑧).
+  const borrowers = conn.borrowers ?? [];
+  const borrowerLabel = borrowers.length === 0
+    ? null
+    : borrowers.length === 1
+      ? (borrowers[0].title || borrowers[0].label)
+      : `${borrowers[0].title || borrowers[0].label} +${borrowers.length - 1}`;
+  const borrowerRevoking = borrowers.some((entry) => entry.revoking);
+  const queue = conn.queue ?? null;
+  // Tone styles come AFTER the active style so own's colour survives
+  // selection; only the active rule (the underline) changes with it. "other"
+  // has no active override: selected, it keeps the native accent rule.
+  const toneStyle = tone === "own" ? panelStyles.serverTabOwn : tone === "other" ? panelStyles.serverTabOther : null;
+  const toneActiveStyle = tone === "own" ? panelStyles.serverTabOwnActive : null;
+  const badgeStyle = tone === "own" ? panelStyles.agentBadgeOwn : tone === "other" ? panelStyles.agentBadgeOther : null;
+  // v0.7.3: the badge tooltip ends at "是其默认连接。" — the sentence about
+  // every agent using its own default moved out (the operator asked for a
+  // shorter tooltip; the "设默认" button keeps its own explanation).
+  const ownerTitle = conn.ownerTitle
+    ? t(`由对话「${conn.ownerTitle}」建立，是其默认连接。`)
+    : t(`由 Agent（${conn.owner}）建立，是其默认连接。`);
+  return (
+    <div
+      className={`dsh-ssh-fleet-tab${tone ? ` dsh-ssh-fleet-tab-${tone}` : ""}${foreign ? " dsh-ssh-fleet-tab-foreign" : ""}${isActive ? " dsh-ssh-fleet-tab-active" : ""}`}
+      // `server-tab`, not `tab`: the conversation strip's injected SSH button
+      // already owns `data-dsh-ssh-fleet-tab="true"` (index.jsx).
+      data-dsh-ssh-fleet-server-tab={conn.connectionId}
+      data-dsh-ssh-fleet-owner-tone={tone ?? undefined}
+      style={{ ...panelStyles.serverTab, ...(isActive ? panelStyles.serverTabActive : {}), ...(ownedByAgent && tone === null ? panelStyles.serverTabAgent : {}), ...(toneStyle ?? {}), ...(isActive ? toneActiveStyle ?? {} : {}), ...(foreign ? panelStyles.serverTabForeign : {}) }}
+    >
+      <button
+        type="button"
+        style={panelStyles.serverTabLabel}
+        onClick={() => onSelect?.(conn.connectionId)}
+        title={`${conn.username}@${conn.host}:${conn.port}${ownedByAgent ? t("（由 Agent 建立）") : ""}${conn.restrictedHost ? t("（单会话主机）") : ""}${foreign ? t("（未在此栏打开；点击在此栏查看）") : ""}`}
+      >
+        {conn.name || `${conn.username}@${conn.host}`}
+      </button>
+      {ownedByAgent && (
+        tone === "other" ? (
+          <button
+            type="button"
+            className="dsh-ssh-fleet-owner-badge"
+            style={{ ...panelStyles.agentBadge, ...(badgeStyle ?? {}) }}
+            data-dsh-ssh-fleet-agent-owner={conn.owner}
+            data-dsh-ssh-fleet-owner-action={ownerAction}
+            data-dsh-ssh-fleet-owner-badge="hollow"
+            title={ownerTitle}
+            aria-label={ownerAction === "jump" ? t("跳转到建立此连接的对话") : t("显示建立此连接的对话")}
+            onClick={(event) => { event.stopPropagation(); onOwnerClick?.(conn); }}
+          >
+            <IconRobot16 size={15} />
+          </button>
+        ) : (
+          <span
+            style={{ ...panelStyles.agentBadge, ...(badgeStyle ?? {}) }}
+            data-dsh-ssh-fleet-agent-owner={conn.owner}
+            role="img"
+            title={ownerTitle}
+            aria-label={conn.ownerTitle
+              ? t(`由对话「${conn.ownerTitle}」建立`)
+              : t(`由 Agent ${conn.owner} 建立`)}
+          >
+            <IconRobot16 size={15} />
+          </span>
+        )
+      )}
+      {borrowerLabel !== null && (
+        <span
+          style={{ ...panelStyles.borrowerBadge, ...(borrowerRevoking ? panelStyles.borrowerBadgeRevoking : {}) }}
+          data-dsh-ssh-fleet-borrowers={borrowers.map((entry) => entry.agentKey).join(",")}
+          title={borrowerRevoking
+            ? t(`已发起收回，等待借用者（${borrowers.map((entry) => entry.label).join(t("、"))}）的在途程序退出后交还。`)
+            : t(`正在被 ${borrowers.map((entry) => entry.label).join(t("、"))} 借用；许可可在下方借用区收回。`)}
+        >
+          {borrowerRevoking ? t("收回中") : borrowerLabel}
+        </span>
+      )}
+      {queue !== null && (
+        <span
+          style={panelStyles.queueBadge}
+          // No nested t(): the inner "等 N 个" is appended after the
+          // outer template so each entry anchors on its own literal
+          // (a pre-translated tail would break the zh-template match).
+          title={t(`等待写入/执行排队的 Agent（前 ${Math.min(3, queue.depth)} 个）：${queue.waiters.join(t("、"))}`) + (queue.depth > 3 ? t(`，等 ${queue.depth - 3} 个`) : "")}
+        >
+          {t(`排队 ${queue.depth}`)}
+        </span>
+      )}
+      {onSetDefault !== undefined && (
+        <button
+          type="button"
+          style={{ ...panelStyles.setDefaultBtn, ...(tone ? { color: "inherit", opacity: 0.85 } : {}) }}
+          onClick={() => onSetDefault(conn.connectionId)}
+          title={t("把当前对话的默认连接指向此服务器；指向别人建立的连接时，Agent 后续调用会走借用流程（操作者批准后生效）。")}
+          aria-label={t(`把 ${conn.name || conn.host} 设为默认连接`)}
+        >
+          {t("设默认")}
+        </button>
+      )}
+      {!foreign && (
+        <button
+          type="button"
+          style={panelStyles.serverTabClose}
+          onClick={() => onClose?.(conn.connectionId)}
+          title={t("关闭此栏标签（两栏都关闭后断开服务器）")}
+          aria-label={t(`关闭此栏的 ${conn.name || conn.host} 标签`)}
+        >
+          ×
+        </button>
+      )}
+    </div>
+  );
+}
+
 const panelStyles = {
   /** The workspace fill: fits the official Sidebar's tab body (block parent
    * with a definite height). */
@@ -2109,6 +2258,66 @@ const panelStyles = {
     border: "1px solid #3a5fcd",
     color: "#ffffff",
     cursor: "default"
+  },
+  /**
+   * v0.7.3 ownership marks (design G — the operator's pick after rejecting
+   * the colour-coded cut). Own keeps its blue: the variables are written
+   * per host theme by applyWorkspaceTheme from ownership-tone.js, where the
+   * contrast of every pair is asserted, and merged AFTER serverTabActive so
+   * the fill survives selection (only the active rule is swapped). Other is
+   * the native neutral tab plus two SHAPE marks: a dashed edge and a hollow
+   * dashed badge — no fill colour at all.
+   */
+  serverTabOwn: {
+    background: "var(--dsh-ssh-fleet-own-bg)",
+    color: "var(--dsh-ssh-fleet-own-fg)",
+    borderColor: "var(--dsh-ssh-fleet-own-border)",
+    boxShadow: "none"
+  },
+  serverTabOwnActive: {
+    borderBottomColor: "var(--dsh-ssh-fleet-own-line)"
+  },
+  serverTabOther: {
+    // Design G: the "other" tab keeps the native neutral fill, ink and edge
+    // colour — only its edge STYLE says "not yours". No fill/ink variables
+    // are written for "other" (see ownership-tone.js), so none are read here.
+    borderStyle: "dashed"
+  },
+  /** A read-only tab (not in this pane): dashed edge, same colours. */
+  serverTabForeign: {
+    borderStyle: "dashed"
+  },
+  agentBadgeOwn: {
+    background: "var(--dsh-ssh-fleet-own-badge-bg)",
+    borderColor: "var(--dsh-ssh-fleet-own-badge-bg)",
+    color: "var(--dsh-ssh-fleet-own-badge-fg)"
+  },
+  /**
+   * The "other" badge (design G): a button (jump / note) AND hollow — a
+   * 1.5px dashed stroke in the panel's muted colour, which is also the icon
+   * colour. Own's badge is solid white-on-blue; other's is an outline, so
+   * the two read apart without any fill colour on the tab.
+   */
+  agentBadgeOther: {
+    background: "transparent",
+    borderColor: "var(--dsh-ssh-fleet-other-badge-fg)",
+    color: "var(--dsh-ssh-fleet-other-badge-fg)",
+    borderStyle: "dashed",
+    borderWidth: 1.5,
+    cursor: "pointer"
+  },
+  /** The on-screen note a badge click shows when the host cannot navigate. */
+  ownerBubble: {
+    flex: "none",
+    marginRight: 2,
+    padding: "1px 6px",
+    borderRadius: 999,
+    fontSize: 11,
+    lineHeight: "16px",
+    background: "var(--dsh-ssh-fleet-surface, #161b21)",
+    border: "1px solid var(--dsh-ssh-fleet-border, #3a414b)",
+    color: "var(--dsh-ssh-fleet-text, #d7dbe2)",
+    whiteSpace: "nowrap"
   },
   /** Live borrow permission chip (step two H): amber while active, grey while
    * the gentle revocation drains — the badge shows for the permission's whole

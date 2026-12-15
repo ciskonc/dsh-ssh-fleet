@@ -131,6 +131,13 @@ export const connectionInfoSchema = z.object({
   // `ownerTitle` is the owning conversation's title when the host's
   // session-title service has one (operator panel only).
   owner: z.string().optional(),
+  // Panel-only (v0.7.3): the full owning agent key (= its session id) and the
+  // root conversation it belongs to, so the panel can colour "this
+  // conversation's own connection" versus "another conversation's". Agent
+  // views (ssh_list / ssh_inspect) project rows through their own output
+  // schema and never carry these (decision 51).
+  ownerKey: z.string().optional(),
+  ownerRootKey: z.string().optional(),
   ownerTitle: z.string().optional(),
   ownerWorking: z.boolean().nullable().optional(),
   restrictedHost: z.boolean().optional(),

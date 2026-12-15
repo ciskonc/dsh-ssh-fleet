@@ -59,7 +59,7 @@ try {
     },
     logLevel: "silent"
   });
-  const { OwnershipCard, DefaultTargetPickerDialog } = createRequire(import.meta.url)(bundle);
+  const { OwnershipCard, DefaultTargetPickerDialog, ServerTabRow } = createRequire(import.meta.url)(bundle);
   const { createRoot } = await import("react-dom/client");
 
   // ── 1. OwnershipCard ────────────────────────────────────────────────────────
@@ -159,7 +159,151 @@ try {
     root = undefined;
   }
 
-  console.log("panel render: OwnershipCard mount/confirm/dismiss and DefaultTargetPickerDialog title/pick/cancel all passed");
+  // ── 3. ServerTabRow (v0.7.3): ownership colour, badge, read-only tabs ──────
+  // The operator asked for three things: own tabs deep blue and other
+  // conversations' tabs told apart (design G: the native neutral tab marked
+  // by a hollow dashed badge and a dashed edge — the colour-coded cut was
+  // rejected); a shorter badge tooltip; and, in a
+  // conversation that owns nothing, the other conversations' tabs — with a
+  // click on the badge jumping to the owning conversation. What must hold:
+  //   - own/other is a class AND a data attribute (E2E anchors), and the
+  //     own fill comes from the theme variables, not a literal; the other
+  //     tab carries NO fill/ink/edge-colour variable at all (G's core
+  //     contract) and is dashed;
+  //   - the "other" badge is a real button that hands the row to the
+  //     panel's jump handler and never selects the tab by itself, and is the
+  //     HOLLOW variant (transparent, 1.5px dashed stroke, `data-owner-badge`);
+  //   - the "own" badge stays a solid image (its conversation is the one shown);
+  //   - the tooltip ends at "是其默认连接。" — the second sentence is gone;
+  //   - a read-only tab has no close button, and clicking it opens it here;
+  //   - selection recolours only the rule, never own's fill; a selected
+  //     other tab keeps the native accent rule and panel fill;
+  //   - without a tone the pre-0.7.3 look is untouched.
+  {
+    const ME = "session-aaaa0001-0000-4000-8000-000000000001";
+    const base = {
+      connectionId: "conn-owner01", username: "root", host: "10.0.0.5", port: 22, name: "e2e-owner",
+      owner: "agent-00000001", ownerKey: ME, ownerRootKey: ME, ownerTitle: "舆情分析"
+    };
+    const mount = async (props) => {
+      const calls = { select: [], owner: [], setDefault: [], close: [] };
+      await act(async () => {
+        root = createRoot(document.getElementById("root"));
+        root.render(React.createElement(ServerTabRow, {
+          onSelect: (id) => calls.select.push(id),
+          onOwnerClick: (conn) => calls.owner.push(conn),
+          onSetDefault: (id) => calls.setDefault.push(id),
+          onClose: (id) => calls.close.push(id),
+          ...props
+        }));
+      });
+      return { calls, row: document.querySelector("[data-dsh-ssh-fleet-server-tab]") };
+    };
+    const styleText = (el) => el.getAttribute("style") ?? "";
+    const buttons = (el) => [...el.querySelectorAll("button")];
+    const byLabel = (el, re) => buttons(el).find((b) => re.test(b.getAttribute("aria-label") ?? b.textContent ?? ""));
+
+    // own
+    {
+      const { row } = await mount({ conn: base, tone: "own", ownerAction: "jump" });
+      assert.ok(row.classList.contains("dsh-ssh-fleet-tab") && row.classList.contains("dsh-ssh-fleet-tab-own"), "own tab carries the own class");
+      assert.equal(row.getAttribute("data-dsh-ssh-fleet-owner-tone"), "own");
+      assert.match(styleText(row), /--dsh-ssh-fleet-own-bg/, "the fill is the theme variable, never a literal");
+      const badge = row.querySelector("[data-dsh-ssh-fleet-agent-owner='agent-00000001']");
+      assert.equal(badge.tagName, "SPAN", "the own badge stays an image — its conversation is the one being looked at");
+      assert.equal(badge.getAttribute("role"), "img");
+      assert.equal(badge.getAttribute("title"), "由对话「舆情分析」建立，是其默认连接。", "v0.7.3: the tooltip ends at 是其默认连接。");
+      assert.doesNotMatch(badge.getAttribute("title"), /每个 Agent|点击标签/, "the second sentence is gone (requirement 2)");
+      assert.match(styleText(badge), /--dsh-ssh-fleet-own-badge-bg/, "the own badge is recoloured from the theme too");
+      assert.equal(badge.getAttribute("data-dsh-ssh-fleet-owner-badge"), null, "the own badge is solid — the hollow marker belongs to other only");
+      assert.doesNotMatch(styleText(badge), /dashed/i, "own's badge has no dashed stroke");
+      assert.doesNotMatch(styleText(badge), /transparent/i, "and no transparent fill");
+      assert.doesNotMatch(styleText(row), /border-style: dashed/i, "own's tab edge is solid");
+      assert.ok(byLabel(row, /^关闭此栏的/), "a member tab has a close button");
+      assert.ok(byLabel(row, /设为默认连接$/), "and 设默认");
+      assert.equal(row.classList.contains("dsh-ssh-fleet-tab-foreign"), false);
+      await act(async () => root.unmount());
+    }
+    // other: the badge is a button that jumps (or notes) and never selects the tab
+    for (const ownerAction of ["jump", "note"]) {
+      const { row, calls } = await mount({ conn: { ...base, connectionId: "conn-other", owner: "agent-00000002", ownerRootKey: "session-bbbb0002" }, tone: "other", ownerAction });
+      assert.ok(row.classList.contains("dsh-ssh-fleet-tab-other") && !row.classList.contains("dsh-ssh-fleet-tab-own"), `${ownerAction}: other class`);
+      assert.equal(row.getAttribute("data-dsh-ssh-fleet-owner-tone"), "other");
+      // Design G: the other tab carries NO fill / ink / edge-colour override —
+      // only a dashed edge. The native panel values must show through.
+      assert.doesNotMatch(styleText(row), /--dsh-ssh-fleet-other-(bg|fg|border|line)\b/, `${ownerAction}: no fill/ink/edge variable on an other tab (the native neutral tab shows through)`);
+      assert.match(styleText(row), /border-style: dashed/i, `${ownerAction}: the other tab's edge is dashed — its shape mark`);
+      assert.match(styleText(row), /background: var\(--dsh-ssh-fleet-tab,/, `${ownerAction}: the native tab fill shows through`);
+      assert.match(styleText(row), /color: var\(--dsh-ssh-fleet-muted,/, `${ownerAction}: so does the native muted ink`);
+      const badge = row.querySelector("[data-dsh-ssh-fleet-agent-owner='agent-00000002']");
+      assert.equal(badge.tagName, "BUTTON", `${ownerAction}: the other badge is a real button (focusable, keyboard-clickable)`);
+      assert.equal(badge.getAttribute("type"), "button");
+      assert.equal(badge.getAttribute("data-dsh-ssh-fleet-owner-action"), ownerAction, "the anchor says which action the host allows");
+      assert.equal(badge.getAttribute("data-dsh-ssh-fleet-owner-badge"), "hollow", `${ownerAction}: the other badge is the hollow variant (shape channel, E2E anchor)`);
+      assert.match(badge.getAttribute("aria-label"), ownerAction === "jump" ? /^跳转到/ : /^显示/, "assistive tech hears the action");
+      await act(async () => badge.click());
+      assert.equal(calls.owner.length, 1, `${ownerAction}: one click, one owner handler call`);
+      assert.equal(calls.owner[0].connectionId, "conn-other", "the handler gets the whole row (it reads ownerRootKey to jump)");
+      assert.deepEqual(calls.select, [], `${ownerAction}: clicking the badge does not select the tab — the label does that`);
+      assert.match(styleText(badge), /background: transparent/i, "the hollow badge has no fill");
+      assert.match(styleText(badge), /border-style: dashed/i, "and is dashed — hollow + dashed is the shape mark");
+      assert.match(styleText(badge), /border-width: 1\.5px/i, "a 1.5px stroke reads at 15px");
+      assert.match(styleText(badge), /--dsh-ssh-fleet-other-badge-fg/, "the stroke and icon colour come from the theme");
+      assert.doesNotMatch(styleText(badge), /--dsh-ssh-fleet-other-badge-bg/, "no badge fill variable for other (it is hollow)");
+      assert.equal(row.querySelector("[data-dsh-ssh-fleet-owner-pill]"), null, "no pill — that was the rejected H design");
+      await act(async () => root.unmount());
+    }
+    // untitled owner: the fallback wording is shortened the same way
+    {
+      const { row } = await mount({ conn: { ...base, ownerTitle: undefined }, tone: "other", ownerAction: "note" });
+      assert.equal(row.querySelector("[data-dsh-ssh-fleet-agent-owner]").getAttribute("title"), "由 Agent（agent-00000001）建立，是其默认连接。", "the fallback tooltip is shortened too");
+      await act(async () => root.unmount());
+    }
+    // read-only tab: no close, opens here on click, keeps 设默认
+    {
+      const { row, calls } = await mount({ conn: { ...base, connectionId: "conn-foreign" }, tone: "other", ownerAction: "jump", foreign: true });
+      assert.ok(row.classList.contains("dsh-ssh-fleet-tab-foreign"), "read-only tabs carry their own class");
+      assert.equal(byLabel(row, /^关闭此栏的/), undefined, "a read-only tab is not in this pane, so it has no close button");
+      assert.ok(byLabel(row, /设为默认连接$/), "设默认 stays: pointing a default does not need pane membership");
+      await act(async () => row.querySelector("button").click());
+      assert.deepEqual(calls.select, ["conn-foreign"], "clicking the label opens it in this pane (that is when it becomes a member)");
+      assert.match(row.querySelector("button").getAttribute("title"), /未在此栏打开/, "and its tooltip says so");
+      await act(async () => root.unmount());
+    }
+    // selection recolours the rule only; the fill stays
+    {
+      const { row } = await mount({ conn: base, tone: "own", ownerAction: "jump", isActive: true });
+      assert.ok(row.classList.contains("dsh-ssh-fleet-tab-active"));
+      assert.match(styleText(row), /--dsh-ssh-fleet-own-bg/, "the active own tab keeps its deep-blue fill");
+      assert.match(styleText(row), /--dsh-ssh-fleet-own-line/, "and swaps only the active rule");
+      assert.doesNotMatch(styleText(row), /background: var\(--dsh-ssh-fleet-bg,/, "the panel-coloured active fill does not leak through");
+      await act(async () => root.unmount());
+    }
+    // a selected other tab (design G): native active look + the shape marks
+    {
+      const { row } = await mount({ conn: { ...base, connectionId: "conn-other", owner: "agent-00000002", ownerRootKey: "session-bbbb0002" }, tone: "other", ownerAction: "jump", isActive: true });
+      assert.ok(row.classList.contains("dsh-ssh-fleet-tab-active"));
+      assert.match(styleText(row), /background: var\(--dsh-ssh-fleet-bg,/, "a selected other tab takes the native panel fill (no override)");
+      assert.match(styleText(row), /color: var\(--dsh-ssh-fleet-text,/, "and the native text ink");
+      assert.match(styleText(row), /border-bottom: 2px solid (?:#2d6cdf|rgb\(45, 108, 223\))/i, "and keeps the native accent rule (no other-line override)");
+      assert.doesNotMatch(styleText(row), /--dsh-ssh-fleet-other-(bg|fg|border|line)\b/, "still no fill/ink/edge variable");
+      assert.match(styleText(row), /border-style: dashed/i, "the dashed edge survives selection");
+      const badge = row.querySelector("[data-dsh-ssh-fleet-agent-owner='agent-00000002']");
+      assert.equal(badge.getAttribute("data-dsh-ssh-fleet-owner-badge"), "hollow", "so does the hollow badge");
+      await act(async () => root.unmount());
+    }
+    // no tone: the pre-0.7.3 look (agent outline, panel-coloured when active)
+    {
+      const { row } = await mount({ conn: base, tone: null, isActive: true });
+      assert.equal(row.getAttribute("data-dsh-ssh-fleet-owner-tone"), null, "no tone, no anchor");
+      assert.equal(row.classList.contains("dsh-ssh-fleet-tab-own") || row.classList.contains("dsh-ssh-fleet-tab-other"), false);
+      assert.match(styleText(row), /background: var\(--dsh-ssh-fleet-bg,/, "an untoned active tab is panel-coloured as before");
+      assert.equal(row.querySelector("[data-dsh-ssh-fleet-agent-owner]").tagName, "SPAN", "and its badge is the old image");
+      await act(async () => root.unmount());
+    }
+  }
+
+  console.log("panel render: OwnershipCard mount/confirm/dismiss, DefaultTargetPickerDialog title/pick/cancel, ServerTabRow own/other(hollow)/foreign/active all passed");
 } finally {
   if (root) await act(async () => root.unmount());
   dom.window.close();

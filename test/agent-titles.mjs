@@ -43,18 +43,26 @@ function connection(id) {
  * `live` is what `ctx.sessionTitle.get(session)` knows, `log` is what the
  * log-backed `readTitle(id)` folds, `throwFor` makes readTitle throw.
  */
-function makeService({ live = {}, log = {}, throwFor = new Set(), registry = "list" } = {}) {
+function makeService({ live = {}, log = {}, throwFor = new Set(), registry = "list", parents = {}, withAgents = true } = {}) {
   const service = Object.create(SshOpsService.prototype);
   service.connections = new Map([[CONN, connection(CONN)]]);
   service.agentScope().setOwner(CONN, OWNER);
-  const known = [...new Set([...Object.keys(live), ...Object.keys(log)])].map((id) => ({ id, session: { id, header: {} }, status: "idle" }));
+  const known = [...new Set([...Object.keys(live), ...Object.keys(log), ...Object.keys(parents)])].map((id) => ({
+    id,
+    session: { id, header: typeof parents[id] === "string" ? { parentSession: parents[id] } : {} },
+    status: "idle"
+  }));
   const find = (id) => known.find((agent) => agent.id === id);
+  // `registry` picks the host shape: "list" = DSH 0.3.0 (`list()` + `get`),
+  // "entries" = older (`entries()` + `get`), "list-only" = `list()` without
+  // `get` (the root walk must index it itself), "none" = no registry at all.
   const agents = registry === "list"
     ? { list: () => known, get: find }
-    : { entries: () => known.map((agent) => [agent.id, agent]), get: find };
+    : registry === "entries" ? { entries: () => known.map((agent) => [agent.id, agent]), get: find }
+      : { list: () => known };
+  const services = withAgents ? { agents } : {};
   service.readTitleCalls = [];
-  const services = {
-    agents,
+  Object.assign(services, {
     sessionTitle: { get: (session) => (session && Object.hasOwn(live, session.id) ? { title: live[session.id] } : undefined) },
     sessionQuery: {
       async readTitle(id) {
@@ -63,7 +71,7 @@ function makeService({ live = {}, log = {}, throwFor = new Set(), registry = "li
         return Object.hasOwn(log, id) ? { title: log[id], source: "llm" } : undefined;
       }
     }
-  };
+  });
   // Like the real host: `agents` is injected (property access works); every
   // other service is reachable ONLY through `ctx.get(name)`.
   service.ctx = new Proxy(services, {
@@ -178,4 +186,67 @@ test("the inject guard is real: both title services are reached through ctx.get,
   assert.equal(/ctx\??\.\s*(sessionTitle|sessionQuery)\b/.test(code), false, "a property read throws on Cordis — use hostService(ctx, name)");
   assert.equal(/hostService\((?:ctx|this\.ctx), "sessionTitle"\)/.test(code), true, "the live projection goes through hostService");
   assert.equal(/hostService\((?:ctx|this\.ctx), "sessionQuery"\)/.test(code), true, "the log fold goes through hostService");
+});
+
+// ── v0.7.3: full owner key + root conversation on the panel row ─────────────
+// The panel receives `owner` as a tail-8 label (agent-xxxx) and cannot compare
+// it with the session id the host injects; `ownerKey` is the full key and
+// `ownerRootKey` the root conversation a sub-agent's connection belongs to.
+
+const SUB = "session-cccc0003-0000-4000-8000-000000000003";
+const GRANDCHILD = "session-dddd0004-0000-4000-8000-000000000004";
+
+test("v0.7.3: a root owner's row carries ownerKey = ownerRootKey = itself", () => {
+  const service = makeService({ parents: { [SUB]: OWNER } });
+  const fields = service.connectionScopeFields(CONN);
+  assert.equal(fields.ownerKey, OWNER, "the full key, not the tail-8 label");
+  assert.equal(fields.ownerRootKey, OWNER, "a root session is its own root");
+  assert.equal(fields.owner, "agent-00000001", "the short label is unchanged for the fallback wording");
+});
+
+test("v0.7.3: a sub-agent's connection reads as its root conversation's", () => {
+  const service = makeService({ parents: { [SUB]: OWNER } });
+  service.agentScope().setOwner(CONN, SUB);
+  const fields = service.connectionScopeFields(CONN);
+  assert.equal(fields.ownerKey, SUB, "the sub-agent stays the owner");
+  assert.equal(fields.ownerRootKey, OWNER, "but the root is the conversation it was spawned from");
+  const grandchild = makeService({ parents: { [SUB]: OWNER, [GRANDCHILD]: SUB } });
+  grandchild.agentScope().setOwner(CONN, GRANDCHILD);
+  assert.equal(grandchild.connectionScopeFields(CONN).ownerRootKey, OWNER, "two levels up still land on the root");
+});
+
+test("v0.7.3: every registry failure degrades to the owner itself, never to a guess", () => {
+  // No registry at all.
+  const none = makeService({ withAgents: false });
+  none.agentScope().setOwner(CONN, SUB);
+  assert.equal(none.connectionScopeFields(CONN).ownerRootKey, SUB, "without a registry the owner is its own root");
+  // A parent the registry does not know ends the walk.
+  const cut = makeService({ parents: { [SUB]: "session-zzzz0009-0000-4000-8000-000000000009" } });
+  cut.agentScope().setOwner(CONN, SUB);
+  assert.equal(cut.connectionScopeFields(CONN).ownerRootKey, "session-zzzz0009-0000-4000-8000-000000000009", "an unknown parent is still the last known ancestor — never a throw");
+  // A cycle terminates (bounded, ids remembered).
+  const cycle = makeService({ parents: { [OWNER]: BORROWER, [BORROWER]: OWNER } });
+  assert.equal(typeof cycle.rootAgentKeyOf(OWNER), "string", "a cyclic chain still answers with a string");
+  // The older `entries()` shape and a `list()` without `get` both work.
+  for (const registry of ["entries", "list-only"]) {
+    const service = makeService({ parents: { [SUB]: OWNER }, registry });
+    service.agentScope().setOwner(CONN, SUB);
+    assert.equal(service.connectionScopeFields(CONN).ownerRootKey, OWNER, `${registry}: the walk indexes whichever shape the host has`);
+  }
+  // A non-agent key passes through untouched (panel/system owns nothing).
+  assert.equal(makeService().rootAgentKeyOf(null), null);
+});
+
+test("v0.7.3 decision 51: the full owner key and root stay off the agent-facing view", async () => {
+  const service = makeService({ parents: { [SUB]: OWNER }, log: { [SUB]: "子任务" } });
+  service.agentScope().setOwner(CONN, SUB);
+  service.agentScope().requestPermission(BORROWER, CONN);
+  const view = service.inspectAgentView(BORROWER, CONN);
+  const json = JSON.stringify(view);
+  assert.equal(json.includes("ownerKey"), false, "ssh_inspect never names the panel-only ownerKey field");
+  assert.equal(json.includes("ownerRootKey"), false, "nor ownerRootKey");
+  assert.equal(json.includes("子任务"), false, "nor the owner's title (0.7.2 sentinel, unchanged)");
+  const list = await service.listAgentView(BORROWER);
+  // The default mode builds its own rows and never copies the panel fields.
+  assert.equal(JSON.stringify(list).includes("ownerKey"), false, "the default ssh_list rows carry neither");
 });

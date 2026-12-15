@@ -40,8 +40,9 @@ const payload = {
   disclosureAutoRelease: false,
   coreTools: ["ssh_connect"],
   packs: [
-    { id: "remote-ops", zhLabel: "远程运维", enLabel: "Remote ops", tools: ["sftp_list"], released: false },
-    { id: "db", zhLabel: "数据库", enLabel: "Database", tools: ["db_query"], released: false }
+    { id: "remote-ops", zhLabel: "远程运维", enLabel: "Remote ops", tools: ["ssh_write"], released: false },
+    { id: "db", zhLabel: "数据库", enLabel: "Database", tools: ["db_query"], released: false },
+    { id: "ftp", zhLabel: "文件传输", enLabel: "File transfer", tools: ["sftp_list", "scp_upload", "ftp_upload"], released: false }
   ],
   suggestion: []
 };
@@ -108,6 +109,16 @@ const payload = {
     const stateOf = (id) => document.querySelector(`[data-dsh-ssh-fleet-pack-state="${id}"]`);
     const releaseButton = document.querySelector('[data-dsh-ssh-fleet-pack="remote-ops"]');
     assert.ok(stateOf("remote-ops") && stateOf("db"), "every pack carries a status badge anchored by pack id");
+    // 0.7.3: the file-transfer family is the third chip and reads by its new name.
+    const transferButton = document.querySelector('[data-dsh-ssh-fleet-pack="ftp"]');
+    const transferChip = transferButton?.parentElement;
++    assert.ok(transferChip && stateOf("ftp"), "the file-transfer family renders its chip and status badge");
++    assert.match(transferChip.textContent, /文件传输/, "the chip carries the renamed label, not FTP 文件传输");
++    assert.doesNotMatch(transferChip.textContent, /FTP 文件传输/, "the old protocol-named label is gone");
++    assert.equal(stateOf("ftp").textContent, "未放行");
++    assert.equal(transferButton.textContent, "放行");
++    assert.equal(document.querySelectorAll("[data-dsh-ssh-fleet-pack-state]").length, 3, "three families render");
++    assert.match(transferButton.closest("[data-dsh-ssh-fleet-disclosure]").textContent, /远程运维[\s\S]*数据库[\s\S]*文件传输/, "the strip lists the families in pack order");
     assert.equal(stateOf("remote-ops").tagName, "SPAN", "the status is a badge, not a second button");
     assert.equal(stateOf("remote-ops").getAttribute("data-state"), "hidden", "the badge exposes the state mechanically");
     assert.equal(stateOf("remote-ops").textContent, "未放行", "a hidden family says so");

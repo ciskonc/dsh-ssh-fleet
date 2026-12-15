@@ -41,7 +41,11 @@ const NO_VIEW = Object.freeze({ connectionIds: [], activeConnectionId: null });
 const views = new Map();
 /** connectionId → Set<viewId> that currently show it. */
 const references = new Map();
+/** viewId → the chat session the pane belongs to ("" when the host gave none). */
+const viewSessions = new Map();
 const listeners = new Set();
+/** Bumped whenever a pane→session binding changes (see paneForeignRevision). */
+let foreignRevision = 0;
 
 function emit() {
   for (const listener of listeners) listener();
@@ -182,10 +186,73 @@ export function reconcileViews(connections) {
  */
 export function forgetView(viewId) {
   const view = views.get(viewId);
-  if (view === undefined) return;
+  viewSessions.delete(viewId);
+  foreignRevision += 1;
+  if (view === undefined) {
+    emit();
+    return;
+  }
   for (const connectionId of view.connectionIds) removeReference(viewId, connectionId);
   views.delete(viewId);
   emit();
+}
+
+/**
+ * Record which conversation a pane belongs to — the session id the host
+ * injects into the Sidebar body (v0.7.3). Read-only tabs (see
+ * `foreignPaneConnections`) use it to tell "another conversation's server"
+ * from "this conversation's server, shown in my other pane". A pane whose
+ * host gave no session id binds "" and shows no read-only tabs at all.
+ */
+export function bindViewSession(viewId, sessionKey) {
+  const next = typeof sessionKey === "string" ? sessionKey : "";
+  if (viewSessions.get(viewId) === next) return;
+  viewSessions.set(viewId, next);
+  foreignRevision += 1;
+  emit();
+}
+
+/** The session a pane is bound to, or "" while none is known. */
+export function sessionKeyOfView(viewId) {
+  return viewSessions.get(viewId) ?? "";
+}
+
+/** Whether another pane of the SAME conversation is a member of `connectionId`. */
+function heldBySameSession(connectionId, viewId, sessionKey) {
+  if (sessionKey === "") return false;
+  for (const otherViewId of references.get(connectionId) ?? []) {
+    if (otherViewId !== viewId && viewSessions.get(otherViewId) === sessionKey) return true;
+  }
+  return false;
+}
+
+/**
+ * Connections this pane shows as READ-ONLY tabs (v0.7.3): live connections
+ * it is not a member of, minus the ones another pane of the same
+ * conversation already shows (a split's second pane still starts empty —
+ * requirement 1 above). Nothing here takes a reference: a read-only tab
+ * never counts towards "the last view showing this server", so closing
+ * tabs and the final disconnect are untouched. Clicking one calls
+ * `openInView`, which is when it becomes a member. Empty while the pane's
+ * session is unknown: without it the rule could not keep split panes clean.
+ */
+export function foreignPaneConnections(connections, viewId) {
+  const sessionKey = sessionKeyOfView(viewId);
+  if (sessionKey === "") return [];
+  const view = viewSession(viewId);
+  return connections.filter((connection) =>
+    connection.connected !== false
+    && !view.connectionIds.includes(connection.connectionId)
+    && !heldBySameSession(connection.connectionId, viewId, sessionKey));
+}
+
+/**
+ * Revision of the pane→session bindings. A pane subscribes to it beside its
+ * own view snapshot, which is identity-stable and would not re-render when
+ * another pane's binding changes what this pane's read-only set is.
+ */
+export function paneForeignRevision() {
+  return foreignRevision;
 }
 
 /**
@@ -206,6 +273,8 @@ export function adoptIntoView(viewId, connections) {
 export function resetPaneSessions() {
   views.clear();
   references.clear();
+  viewSessions.clear();
+  foreignRevision = 0;
   pendingOpens.length = 0;
   emit();
 }

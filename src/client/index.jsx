@@ -141,6 +141,17 @@ export async function apply(ctx) {
       pluginNavigation = optionalCtx.pluginNavigation;
       return () => { pluginNavigation = undefined; };
     }));
+    // v0.7.3: the Workspace navigation service (`uiWorkspace`, from
+    // @deepseek-ai/dsh-client-ui-workspace) is what lets a server tab's owner
+    // badge jump to the conversation that opened it. Older hosts have none;
+    // the badge then answers a click with an on-screen note instead. Module
+    // level on purpose: the Sidebar registration may run synchronously inside
+    // its own inject (the reentrancy test's host does), so a closure const
+    // declared here would be read before initialization.
+    own(ctx.inject(["uiWorkspace"], (optionalCtx) => {
+      uiWorkspace = optionalCtx.uiWorkspace;
+      return () => { uiWorkspace = undefined; };
+    }));
 
     // SSH resources are a first-class settings section, beside General and
     // Models. Keeping them under Settings → Plugins made an operational
@@ -175,6 +186,28 @@ export async function apply(ctx) {
 
 function SettingsTerminalIcon({ size = 16 }) {
   return <IconTerminal16 size={size} color="currentColor" />;
+}
+
+/**
+ * v0.7.3: the host's Workspace navigation service (`uiWorkspace`, from
+ * @deepseek-ai/dsh-client-ui-workspace), reached through `ctx.inject` in the
+ * apply below. It is what lets a server tab's owner badge jump to the
+ * conversation that opened it. Module level on purpose: the Sidebar
+ * registration may run synchronously inside its own inject (the reentrancy
+ * test's host does), so a closure const declared after that call would be
+ * read before initialization.
+ */
+let uiWorkspace;
+
+/**
+ * The jump function the panel gets, or undefined while the host offers no
+ * navigation — never a half-bound function, so the panel can tell "cannot
+ * navigate" from "navigate" and answer the click with an on-screen note.
+ */
+function openOwnerSession() {
+  return typeof uiWorkspace?.openSession === "function"
+    ? (sessionId) => uiWorkspace.openSession(sessionId)
+    : undefined;
 }
 
 /** Official Sidebar registrations: both stages live under one disposable scope. */
@@ -215,7 +248,9 @@ function applySidebarRegistrations(ctx, { api, hostT }) {
           name: "sidebar.right.pane.tab",
           key: SSH_TAB_ID,
           locale: NS,
-          inject: () => ({ api, credentials: ctx.remote?.credentials })
+          // The inject factory runs per render, so openOwnerSession tracks the
+          // optional service's availability (same pattern as pluginManager).
+          inject: () => ({ api, credentials: ctx.remote?.credentials, openOwnerSession: openOwnerSession() })
         },
         SshSidebarBody
       )

@@ -64,7 +64,7 @@ const SECRET_TITLE = "机密：下季度预算复盘";
 const PEER_SECRET = "S3cret-e2e-password";
 
 /** Keys the panel channel puts on a connection row but the tool contract does not declare. */
-const PANEL_ONLY_ROW_KEYS = ["borrowers", "leaseRevoking", "leaseHeld", "queue", "terminalOpened", "ownerTitle"];
+const PANEL_ONLY_ROW_KEYS = ["borrowers", "leaseRevoking", "leaseHeld", "queue", "terminalOpened", "ownerTitle", "ownerKey", "ownerRootKey"];
 
 function connection(id, overrides = {}) {
   return { id, profileId: null, host: "10.0.0.5", port: 22, username: "root", dead: false, closing: false, sessions: new Set(), ...overrides };
@@ -133,11 +133,13 @@ const mustValidate = (tool, value, label) => assert.deepEqual(violations(tool, v
   const rawFull = (await service.listAgentView(OWNER, { detail: "full" })).value.connections;
   const ownerRow = rawDefault.find((row) => row.connectionId === CONN);
   assert.deepEqual(ownerRow.borrowers.map((entry) => entry.agentKey).sort(), [BORROWER, REVOKING].sort(), "one live and one revoking borrower are on the owner's connection");
-  for (const key of ["borrowers", "leaseRevoking", "leaseHeld", "queue", "ownerTitle"]) {
+  for (const key of ["borrowers", "leaseRevoking", "leaseHeld", "queue", "ownerTitle", "ownerKey", "ownerRootKey"]) {
     assert.ok(Object.hasOwn(ownerRow, key), `the service row carries ${key} in this state`);
   }
+  assert.equal(ownerRow.ownerKey, OWNER, "v0.7.3: the panel channel gets the FULL owner key (not the tail-8 label)");
+  assert.equal(ownerRow.ownerRootKey, OWNER, "v0.7.3: and the root conversation (a root owner is its own root)");
   const fullRow = rawFull.find((row) => row.connectionId === CONN);
-  for (const key of ["terminalOpened", "agentSession", "agentRevealId", "borrowers", "leaseRevoking", "queue"]) {
+  for (const key of ["terminalOpened", "agentSession", "agentRevealId", "borrowers", "leaseRevoking", "queue", "ownerKey", "ownerRootKey"]) {
     assert.ok(Object.hasOwn(fullRow, key), `the full-mode service row carries ${key} in this state`);
   }
   assert.equal(ownerRow.ownerTitle, SECRET_TITLE, "the panel channel does get the owner's conversation title");
@@ -156,7 +158,7 @@ const mustValidate = (tool, value, label) => assert.deepEqual(violations(tool, v
   // The unprojected service value is what the host refuses (the 0.6.3 failure, reproduced).
   const raw = { mode: "default", agentKey: OWNER, defaultConnections: (await service.listAgentView(OWNER)).value.defaultConnections, activeConnectionId: CONN };
   const rawViolations = violations(list, raw);
-  for (const key of ["borrowers", "leaseRevoking", "leaseHeld", "queue", "ownerTitle"]) {
+  for (const key of ["borrowers", "leaseRevoking", "leaseHeld", "queue", "ownerTitle", "ownerKey", "ownerRootKey"]) {
     assert.ok(rawViolations.some((line) => line.includes(`.${key}"`)), `the host rejects a row carrying ${key}`);
   }
 

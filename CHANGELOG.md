@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.7.3 - 2026-12-15
+
+- **面板标签按归属着色（多 Agent 场景）**：服务器标签原先只要是 Agent 建立的就一律同一圈蓝描边，操作者看不出哪一个是**当前对话自己**的连接、哪一个是**别的对话**开的。现在：当前对话（含其子 Agent）建立的连接标签 = **深蓝底白字**；其他对话建立的连接标签 = **淡蓝底深蓝字**；操作者自己开的连接（无主）维持原样。归属判断沿用连接行已有的 owner 数据，不新增接口：服务端 `connectionScopeFields` 在面板专用的连接行上补两个字段——`ownerKey`（完整拥有者键 = 会话 id；原 `owner` 是 tail-8 短标签，无法与宿主注入面板的会话 id 比对）与 `ownerRootKey`（沿 `parentSession` 链回溯到的根会话，子 Agent 建的连接归入其根对话，与借用「同对话后代自动授予」同口径；注册表缺失、链断、成环一律退化为拥有者本身——只会把子 Agent 的连接保守地读成「其他」，绝不会把别人的读成「自己的」）。面板在拿不到会话 id 时不给任何标签着色。
+  - **颜色走主题变量，明暗两套实算过对比度**：`applyWorkspaceTheme` 随宿主明暗写入 `--dsh-ssh-fleet-own-*` / `--dsh-ssh-fleet-other-*`，值引用宿主 design-platform 的静态蓝色阶 `--dsw-static-blue-{100,300,500,600,800,900,950}`（带字面量回退），源码不写死色值。暗主题：own 底 blue-600 白字 5.2:1，other 底 blue-300 深蓝字 8.2:1、与面板底 10.3:1；亮主题：own 不变（与面板底 4.9:1），other 底 blue-100 深蓝字 10.2:1，淡底与面板底只有 1.2:1，所以**边框用 blue-500**（3.5:1）保住标签边界；两底互比 2.9:1，加上字色相反（白 / 深蓝）与浮标反差（白底蓝图标 / 深蓝底白图标），own/other 一眼可分。选中态只换下划线色，底色不被面板色覆盖。新增锚点：标签 `data-dsh-ssh-fleet-server-tab`（不叫 `data-dsh-ssh-fleet-tab`——会话条上注入的 SSH 按钮已占用后者）/ `data-dsh-ssh-fleet-owner-tone="own|other"`，类 `dsh-ssh-fleet-tab-own` / `-other` / `-foreign` / `-active`。
+- **归属徽标提示精简**：悬浮提示从「由对话「X」建立，是其默认连接。每个 Agent 各用各的默认连接；点击标签只切换你正在看的终端，不会改变任何 Agent 的目标。」改为只保留「**由对话「X」建立，是其默认连接。**」（无标题时的「由 Agent（agent-xxxx）建立，是其默认连接。」同步精简）；中英双语同步。「设默认」按钮自己的说明不变。
+- **跨会话可见与跳转**：没有自己连接的对话，SSH 面板此前只有空态「还没有连接。」——Agent 建的连接由**第一个渲染的面板**认领，后台对话自己的面板挂载时不再采纳。现在面板把**本栏不是成员的全部可用连接**以只读标签列出（同样按归属着色），不再显示空态：
+  - 只读标签：虚线边、**没有关闭按钮**（它不在此栏）、保留「设默认」；点击标签 = 在此栏打开（此时才成为成员，引用计数与「最后一栏关闭才断开」的判定不受影响——只读标签从不计入引用）。
+  - **同会话分屏不影子化**：面板记住自己属于哪个会话（宿主注入的 `sessionId`），被**同一对话另一栏**持有的连接不列为只读标签——分屏第二栏仍然刻意为空（0.6.x 分屏契约不变）。宿主没给会话 id 的面板不显示只读标签（零回归）。
+  - **点击归属浮标跳转到建立该连接的对话**：其他对话的标签上，归属徽标（机器人浮标）改为真正的按钮；点击调用宿主 0.3.0-rc.1 的 `uiWorkspace.openSession(sessionId)`（`@deepseek-ai/dsh-client-ui-workspace` 的 Workspace 导航服务，子 Agent 会话自动解析到父会话内地址）。服务经 `ctx.inject(["uiWorkspace"])` 可选注入；**旧宿主没有该服务时不 hack**——浮标仍是按钮，点击改为在标签行显示一条提示「对话「X」建立了此连接；当前宿主没有提供切换对话的接口，无法跳转。」（4 秒后消失，`role="status"`）。锚点 `data-dsh-ssh-fleet-owner-action="jump|note"` 说明当前宿主允许哪种行为。
+  - **隐私边界不变**：面板是操作者面；Agent 可见面 `ssh_list` / `ssh_inspect` 由工具边界按输出 schema 投影，新增的 `ownerKey` / `ownerRootKey` 结构性不可能外泄（决策 51），哨兵断言同步扩展。
+- **实现落点**：`src/index.js` 的 `connectionScopeFields`（两键）与新增 `rootAgentKeyOf`；`src/schemas.js` 的 `connectionInfoSchema` 登记两键；新模块 `src/client/ownership-tone.js`（`ownershipTone` 纯函数、`OWNER_THEME` 明暗变量表、`ownershipThemeVariables`）；`src/client/pane-selection.js` 新增 `bindViewSession` / `sessionKeyOfView` / `foreignPaneConnections` / `paneForeignRevision`（`forgetView` / `resetPaneSessions` 同步清理）；`src/client/SshPanel.jsx` 的标签行抽为具名导出组件 `ServerTabRow`（成员标签与只读标签共用）、`applyWorkspaceTheme` 写入着色变量、`openOwnerTab`（跳转 / 提示气泡）；`src/client/SshSidebarBody.jsx` 把宿主注入的 `sessionId` 与 `openOwnerSession` 传给面板；`src/client/index.jsx` 可选注入 `uiWorkspace` 并经 slot inject 工件下发 `openOwnerSession`（服务缺席时为 `undefined`；服务句柄与取函数放在模块级——重入测试的替身宿主会在 `ctx.inject` 内同步执行 Sidebar 注册，闭包里的 `const` 会被提前读取）。i18n 词条改口径 2、新增 5。
+- **测试**：新增 `test/ownership-tone.mjs` 3 个用例（own / other / 子 Agent 归根 / 无主 / 无会话 id；明暗两组用 WCAG 相对亮度实算对比度阈值——字↔底 ≥ 4.5、浮标字↔浮标底 ≥ 4.5、浮标↔标签底 ≥ 3、下划线↔面板底 ≥ 3、标签边界↔面板底 ≥ 3（淡底不足时必须是边框达标）、own/other 两底 ≥ 2.5 且字色相反；变量表键齐全、全部 kebab-case、且 `SshPanel.jsx` 对每个变量都有 `var()` 引用——首版把 `badgeBg` 原样写进变量名，面板引用的 `badge-bg` 落空，真机上浮标底色退成透明，这条哨兵就是为此加的）。`test/panel-render.mjs` 新增 `ServerTabRow` 的 jsdom 挂载用例：own 类名 + 锚点 + 浮标仍为 `img` + 新 tooltip 且不含后半句；other 浮标为 `button`、点击交付整行且**不**选中标签、jump/note 两种 `data-owner-action`；只读标签无关闭按钮、点击在本栏打开；选中态只换下划线；无 tone 时旧观感不变。`test/agent-titles.mjs` 新增 4 个用例（根拥有者 / 子 Agent 与孙 Agent 归根 / 无注册表·链断·成环·`entries()`·无 `get` 的 `list()` 全部退化不抛 / 决策 51：`ssh_inspect` 与默认 `ssh_list` 行不含两键）。`test/tool-boundary.mjs` 的 `PANEL_ONLY_ROW_KEYS` 加入两键，陷阱哨兵要求最丰富归属状态的原始行必须带两键、宿主校验器必须拒绝、投影后 7 种调用方 × 2 种模式均不含。`test/pane-selection.mjs` 新增只读规则用例（无会话绑定为空 / 绑定后列出非成员 / 成员化后移出 / 同会话分屏互不影子 / 他会话持有不隐藏 / `forgetView` 与 reset 清理）。全量测试 490 个。
++- **真机 E2E**（隔离实例 `fleet-e2e`:3086，DSH 0.3.0-rc.1，模型 glm-5.4，playwright-cli 驱动；靶机 = 仓库自带 `test-sshd.mjs 2222`，Agent 用 `ssh_connect` 直连；全部通过）：
++  - 淡蓝标签可见：会话 A 的 Agent 连上靶机后，新建无连接的会话 B 并打开其 SSH 面板——空态「还没有连接」消失，出现 A 连接的只读标签：`data-owner-tone="other"`、类 `-other -foreign`、淡蓝底（亮 `#dbeafe` / 暗 `#93c5fd`）深蓝字、虚线边、浮标为 `button[data-owner-action="jump"]`、无关闭按钮、「设默认」仍在。
++  - 浮标跳转：在 B 面板点击该浮标，页面标题切为会话 A，面板变为 A 的 own 成员标签（深蓝、有关闭按钮）——宿主 `uiWorkspace.openSession` 在 0.3.0-rc.1 上可达且生效；降级路径（无该服务 → 提示气泡）以单测覆盖。
++  - 深蓝/淡蓝区分：A 面板 own 标签在亮、暗两主题下均为深蓝底白字（`#2563eb`），下划线分别 blue-800 / blue-300；B 面板 other 标签亮主题 `#dbeafe` + blue-500 边、暗主题 `#93c5fd`；浮标 own = 白底蓝图标、other = 深蓝底白图标。四张截图（明暗 × own/other）目视两色清晰、文字可读。
++  - tooltip：浮标 `title` = 「由对话「SSH连接测试靶机并列出结果」建立，是其默认连接。」，无后半句。
++  - 回归：点击 B 的只读标签后它成为 B 的成员标签（出现关闭按钮、仍淡蓝）；A 的 own 标签「设默认」/关闭齐全；A 面板分栏后的第二栏仍为空态、无影子标签（全页服务器标签数仍为 1）；浏览器控制台无本插件报错。
++  - 未在真机覆盖：子 Agent 建连后的归根着色（需真实子 Agent 回合，以 `rootAgentKeyOf` 单测说明）。
+
 ## 0.7.2 - 2026-12-14
 
 - **借用提醒降噪（多 Agent 场景）**：受限主机共用连接（0.7.0）落地后，共用场景成了提醒噪音的放大器——连接拥有者每次新借用都收一条提醒，共用连接上的每个 Agent 几乎每次 `ssh_exec` 都带两行提示（同主机并发提醒 + 远端 shell 提示）。本版在**不改变任何授权与安全语义**的前提下，把这些重复消息压到「有信息量才说」；许可表、面板批准卡、徽标、使用日志、`ssh_inspect` 的归属判定全部不变。

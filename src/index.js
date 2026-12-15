@@ -5086,6 +5086,45 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /**
+   * The root conversation an agent key belongs to (v0.7.3): walk the live
+   * `parentSession` chain through the host's agent registry, nearest first,
+   * until a session without a parent. A sub-agent's connection therefore
+   * reads as its root conversation's — the same "same conversation" reading
+   * the borrow rules use. Every failure degrades to the key itself: a missing
+   * registry, an unknown session, a cut chain, or a cycle (bounded walk, ids
+   * remembered). Degrading to the owner can only misread OWN as OTHER for a
+   * sub-agent, never another conversation's connection as this one's.
+   */
+  rootAgentKeyOf(agentKey) {
+    if (!isAgentKey(agentKey)) return agentKey;
+    const agents = this.ctx?.agents;
+    if (agents === undefined || agents === null) return agentKey;
+    let lookup;
+    if (typeof agents.get === "function") {
+      lookup = (id) => agents.get(id);
+    } else {
+      // Host generations differ (see agentsList): 0.3.0 exposes `list()`,
+      // older hosts `entries()`. Index whichever is there, once.
+      const listed = typeof agents.list === "function"
+        ? agents.list().map((agent) => [agent?.id, agent])
+        : typeof agents.entries === "function" ? [...agents.entries()] : [];
+      const index = new Map(listed);
+      lookup = (id) => index.get(id);
+    }
+    const seen = new Set([agentKey]);
+    let key = agentKey;
+    for (let depth = 0; depth < 32; depth += 1) {
+      let entry;
+      try { entry = lookup(key); } catch { break; }
+      const parent = entry?.session?.header?.parentSession;
+      if (typeof parent !== "string" || parent === "" || seen.has(parent)) break;
+      seen.add(parent);
+      key = parent;
+    }
+    return key;
+  }
+
+  /**
    * The conversation title behind an agent key for PANEL-facing lists, or
    * null when none is known. Synchronous by contract (connection rows are
    * assembled synchronously); the value comes from a small cache that
@@ -5187,6 +5226,15 @@ export default class SshOpsService extends TypertRemoteService {
     const fields = { restrictedHost: false };
     if (owner !== null) {
       fields.owner = this.shortConnectionLabel(owner).replace("#", "agent-");
+      // Panel-only keys (v0.7.3): the FULL owner key and the root
+      // conversation it belongs to, so the panel can tell "this conversation's
+      // own connection" from "another conversation's" against the session id
+      // the host injects into it. `owner` above is a tail-8 label and cannot
+      // be compared. Agent-facing views project rows through their own output
+      // schema (tools/ssh-session.js), so these never reach an agent
+      // (decision 51 — see test/tool-boundary.mjs).
+      fields.ownerKey = owner;
+      fields.ownerRootKey = this.rootAgentKeyOf(owner);
       const ownerTitle = this.agentTitle(owner);
       if (ownerTitle !== null) fields.ownerTitle = ownerTitle;
       fields.ownerWorking = this.agentWorkingState(owner);

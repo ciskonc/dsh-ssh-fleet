@@ -138,8 +138,11 @@ test("registerFtpTools exposes seven tools wired to the hub", async () => {
   hub.disposeAll();
 });
 
-test("ftp tools are gated inside their own disclosure pack", () => {
+test("ftp tools are gated inside the file-transfer disclosure pack (with sftp and scp, 0.7.3)", () => {
   const pack = DISCLOSURE_PACKS.find((entry) => entry.id === "ftp");
   assert.ok(pack, "the ftp pack exists");
-  assert.deepEqual([...pack.tools], ["ftp_connect", "ftp_list", "ftp_upload", "ftp_download", "ftp_delete", "ftp_mkdir", "ftp_disconnect"]);
+  assert.equal(pack.zhLabel, "文件传输");
+  assert.equal(pack.enLabel, "File transfer");
+  assert.deepEqual([...pack.tools].filter((name) => name.startsWith("ftp_")), ["ftp_connect", "ftp_list", "ftp_upload", "ftp_download", "ftp_delete", "ftp_mkdir", "ftp_disconnect"]);
+  assert.equal(pack.tools.length, 18, "the family is every file-moving tool: ftp 7 + sftp 9 + scp 2");
 });

@@ -22,6 +22,18 @@
   - 放大对比（供终审）：own 实心浮标 vs other 空心虚线浮标并排——1× 实际大小、3× 几何重渲染、浮标 8×，另附 1× 像素最近邻放大 6×（屏幕像素真值），浅 / 深各一组。已知事实：DPR 1 下 Chromium 把 1.5px 描边取整为 1px（与设计稿同值，HiDPI 屏上按 1.5px 比例呈现）；亮主题 other 的虚线边用原生边框色 `#d9dee7`，对面板底仅 1.27:1（面板既有值），远看主要靠空心浮标与 own 的深蓝底区分。
   - 控制台：整个会话（含页面刷新）控制台 0 条消息、0 错误（用探针消息验证捕获链路有效）。
   - 未在真机覆盖：子 Agent 建连后的归根标记（需真实子 Agent 回合，以 `rootAgentKeyOf` 单测说明）。
+- **工具族按权限重组：「文件传输」18 件 / 「远程运维」12 件**（用户在现网看到披露条后提出：既然要传文件就得放行「远程运维」，而 SFTP 明明也是传文件）：渐进式披露的三个族改为**按权限划分、不按协议划分**——凡是传文件的工具全部归一族，族名从「FTP 文件传输」改为「**文件传输**」（英文 "FTP file transfer" → "**File transfer**"）。
+  - **成员对照**：文件传输 = `sftp_*` 9 件 + `scp_upload` / `scp_download` 2 件 + `ftp_*` 7 件 = **18**；远程运维 = 终端交互 5（`ssh_write` / `ssh_disconnect` / `ssh_shell_integration` / `ssh_terminal_sessions` / `ssh_terminal_context`）+ 转发 3（`tunnel_*`）+ 批量 1（`ssh_batch`）+ 会话日志 3（`ssh_session_log_*`）= **12**（原 23）；数据库 15、核心 6 不变，总数 51 不变。内部族 id 保持 `remote-ops` / `db` / `ftp` **不改名**，锚点 `data-dsh-ssh-fleet-pack` / `data-dsh-ssh-fleet-pack-state` 与 `DisclosurePackState` 类型签名照旧。
+  - **行为变化（既有工作流注意）**：放行「文件传输」后 `sftp_list` / `sftp_upload_file` / `scp_upload` 等全部可用，**不再依赖**「远程运维」；放行「远程运维」**不再包含任何 sftp / scp 工具**。放行状态按会话持久化在存储域 `ssh_fleet_disclosure`（按族 id 记录）：升级前已放行「远程运维」的老对话，终端 / 隧道 / 日志工具照旧可用，但传文件工具要在面板上**再放行一次「文件传输」**；升级前已放行「FTP 文件传输」的老对话，升级后自动拥有 sftp / scp。首条消息关键词随之搬家：sftp / scp / 上传到 / 下载到 / 把文件传 / 从服务器下载 / upload / download 现在放行「文件传输」（原放行「远程运维」），「服务器」「部署」等仍放行「远程运维」，两者同时出现时两族都放行；聊天点名「文件传输」/ "file transfer" 或任一 sftp / scp / ftp 工具名放行本族。`fleet-ops` 技能文案与系统提示里的族说明同步改写。
+  - **实现落点**：`src/progressive-disclosure.js` 的 `DISCLOSURE_PACKS`（成员、关键词、`zhLabel` / `enLabel`）、`SKILL_CONTENT`、`FLEET_ON_DEMAND` 系统提示段、技能描述；披露条直接渲染服务端下发的 `zhLabel`，客户端零改动。README×2 的分组计数、组名与一段升级说明同步（product-guide×2 与 INSTALL.md 经 grep 无族名 / 计数表述，无需改）。
+  - **测试**：`test/progressive-disclosure.mjs` 新增 3 个用例——族成员契约（远程运维恰 12 / 文件传输恰 18 且 sftp·scp·ftp 顺序固定 / 数据库 15 / 核心 6 / 无工具跨族 / 合计 51 / id 与标签 / 存储域名不变）；放行「文件传输」恰释放 18 件且终端·隧道·数据库仍被门住、放行「远程运维」后 18 件仍全部被门住、持久化记录落在不变的 `ftp` id 下；已持久化 `remote-ops` 的会话升级后 sftp / scp 被门住、需再放行一次。规则匹配器新增 6 条（纯传文件措辞只放行文件传输；同时提到服务器时两族都放行）、点名匹配器新增 5 条（新标签中英 / `sftp_list` / `scp_upload` / 否定守卫）；既有用例按三族门住改为 3 条 restrict 断言，0.3.0-rc.1 的 `getAll` 用例断言 `sftp_read` 由文件传输族单独门住；`test/scp-tools.mjs` / `test/ftp-tools.mjs` 改为断言归入文件传输族且远程运维族不再含之；`test/disclosure-strip.mjs` 的替身载荷补第三族并断言披露条渲染「文件传输」而非「FTP 文件传输」、三族徽标齐全、顺序为远程运维 → 数据库 → 文件传输。
+  - **真机 E2E**（同一隔离实例重启到新构建，新会话，模型 glm-5.4；机械证据走插件自己的 RPC `disclosureGet` / `disclosureVisibleTools`——后者读的是活跃 Agent 的注册表视图，不靠模型自述）：
+    - 披露条：三枚芯片依次为「远程运维 · 未放行」「数据库 · 未放行」「**文件传输** · 未放行」，旧名「FTP 文件传输」不再出现；浅 / 深主题各一张红框标注截图。
+    - 放行前：`disclosureGet` 返回 remote-ops 12 / db 15 / ftp 18 均未放行；`disclosureVisibleTools` 共 39 件（核心 6 + 宿主 33），sftp / scp / ftp / 远程运维 / 数据库全部为 0。
+    - 只点「文件传输 · 放行」：可见集合变为 57 = 39 + **18**（sftp 9 + scp 2 + ftp 7 逐个点名），远程运维仍为 0、数据库仍为 0。随后让 Agent 在不点名任何受控工具 / 族名的前提下做四件事：列出远程根目录（`sftp_list` 成功）、上传本地文件（`sftp_upload_file` 成功，42 字节落盘）、再传一次（`scp_upload` 已可用并被调用，见下）、往终端输入（Agent 如实回答可用列表里没有 `ssh_write`）；回合后 RPC 复核远程运维仍未放行（点名 / 关键词路径没有被这条消息触发）。
+    - 再点「远程运维 · 放行」：可见集合 69 = 57 + 12，12 件恰为终端 5 + 转发 3 + 批量 1 + 日志 3，不含任何 sftp / scp；Agent 随后用 `ssh_write` 输入并 `ssh_read` 读回成功。
+    - 已知环境限制（与本次改动无关，记录备查）：`scp_upload` 对本机 test-sshd 靶机（node ssh2 仿真，exec 走 cmd.exe）传输失败——插件按 Windows 形状路径加的双引号在该靶机的 exec 垫片下未被剥离，直接复现为 `scp -t -- "C:/…"` 报 `scp: "C:/…": No such file or directory`，去掉引号即成功落盘；0.7.x 的引号逻辑是按真实 Windows OpenSSH sshd（cmd.exe + MSVC CRT 剥双引号）设计并修过的，仿真靶机在这点上不等价，门控本身的证明不受影响。
+    - 控制台：页面重载后 0 条消息；整段会话日志里的 30 条 `ERR_CONNECTION_REFUSED` 全部落在人为重启实例的窗口内，0 条来自插件。
 
 ## 0.7.2 - 2026-12-14
 

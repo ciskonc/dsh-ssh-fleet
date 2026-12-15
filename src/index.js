@@ -974,8 +974,9 @@ export default class SshOpsService extends TypertRemoteService {
     this.remoteWorkspaces = new RemoteWorkspaceStore(this.remoteWorkspaceTable);
     this.ctx.effect(() => () => workspaceDomain.close(), "ssh-fleet: remote workspace domain close");
     this.registerTools(this.ctx);
-    // Progressive tool disclosure (goal ⑤): core five stay visible, the
-    // remote-ops and database families hide until a release path fires.
+    // Progressive tool disclosure (goal ⑤): core six stay visible, the
+    // remote-ops, file-transfer and database families hide until a release
+    // path fires.
     // Wired after registerTools so pack lists can honour the operator's
     // tunnel/db family switches. Graceful when the host lacks the agents or
     // skills service: the gate simply stays off.

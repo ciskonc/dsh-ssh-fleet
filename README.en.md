@@ -117,9 +117,11 @@ Some servers allow only one login at a time, so each new login squeezes out the 
 <details>
 <summary>When the agent cannot find a tool, how to make that group of tools show up</summary>
 
-By default the agent sees only 6 always-visible tools: connect to a server, connect to a saved server by name, run a command, read terminal output, list connections, and check who a connection belongs to. The other 45 are hidden in three groups: 23 remote ops tools for file transfer, tunnels, batch runs and session logs; 15 database tools; and 7 FTP tools.
+By default the agent sees only 6 always-visible tools: connect to a server, connect to a saved server by name, run a command, read terminal output, list connections, and check who a connection belongs to. The other 45 are hidden in three groups, split by permission rather than by protocol: 18 file-transfer tools covering every tool that moves files (SFTP, SCP and FTP alike); 12 remote ops tools for terminal interaction, tunnels, batch runs and session logs; and 15 database tools.
 
-There are four ways to make a group show up. The chat's first message mentions something relevant. You say "load the remote ops tools" in the chat, or name the tool you need. The agent loads the `fleet-ops` skill. You click "Release" in the row of switches at the bottom of the panel. In that same row, "Rehide" hides the group again, and turning off "On-demand tool families" shows the agent every tool at once.
+There are four ways to make a group show up. The chat's first message mentions something relevant. You say "load the file transfer tools" or "load the remote ops tools" in the chat, or name the tool you need. The agent loads the `fleet-ops` skill. You click "Release" in the row of switches at the bottom of the panel. In that same row, "Rehide" hides the group again, and turning off "On-demand tool families" shows the agent every tool at once.
+
+To move files, release "File transfer"; you no longer need "Remote ops" for that. Before 0.7.3 SFTP and SCP sat in the remote ops group, so an older conversation that had already released "Remote ops" keeps its terminal and tunnel tools but has to release "File transfer" once from the panel.
 
 With "Auto-release on the first message" off, the first message only raises a "This session may need:" hint at the bottom of the panel, and you click "Release" yourself.
 
@@ -173,7 +175,7 @@ With every feature switch on, 51 tools are provided. Under **Settings → SSH Re
 | `ssh_terminal_sessions` | Lists the terminals you opened by hand, with basic information and how far each has been read |
 | `ssh_terminal_context` | After your approval, reads a length-limited range of a terminal you opened by hand, with sensitive content masked. With shell integration on it also includes the current directory, the last command's exit code and the prompt state |
 
-**SFTP (9, remote ops group)**
+**SFTP (9, file transfer group)**
 
 | Tool | Purpose |
 | --- | --- |
@@ -187,7 +189,7 @@ With every feature switch on, 51 tools are provided. Under **Settings → SSH Re
 | `sftp_upload_dir` | Uploads a directory tree; small files in parallel, large files one at a time, and one failed file does not stop the batch |
 | `sftp_download_dir` | Downloads a directory tree with the same scheduling as `sftp_upload_dir` |
 
-**SCP (2, remote ops group)**
+**SCP (2, file transfer group)**
 
 | Tool | Purpose |
 | --- | --- |
@@ -236,7 +238,7 @@ With every feature switch on, 51 tools are provided. Under **Settings → SSH Re
 | `db_run` | Runs Redis commands or MongoDB collection operations |
 | `db_disconnect` | Closes a database connection |
 
-**FTP (7, FTP group)**
+**FTP (7, file transfer group)**
 
 | Tool | Purpose |
 | --- | --- |

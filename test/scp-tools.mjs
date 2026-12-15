@@ -194,8 +194,10 @@ test("scp_upload tool surfaces ownership errors and wires the service result", a
   );
 });
 
-test("scp tools are gated inside the remote-ops disclosure pack", () => {
-  const pack = DISCLOSURE_PACKS.find((entry) => entry.id === "remote-ops");
+test("scp tools are gated inside the file-transfer disclosure pack (0.7.3), not remote ops", () => {
+  const pack = DISCLOSURE_PACKS.find((entry) => entry.id === "ftp");
+  assert.equal(pack.zhLabel, "文件传输");
   assert.ok(pack.tools.includes("scp_upload"));
   assert.ok(pack.tools.includes("scp_download"));
+  assert.equal(DISCLOSURE_PACKS.find((entry) => entry.id === "remote-ops").tools.includes("scp_upload"), false);
 });

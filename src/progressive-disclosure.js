@@ -1,7 +1,8 @@
 /**
  * Progressive tool disclosure (goal ⑤): keep the core SSH tools (the set in
  * CORE_TOOLS — six since 0.6.4 added ssh_inspect) always
- * visible and gate the advanced families ("remote ops", "database", "FTP")
+ * visible and gate the advanced families ("remote ops", "file transfer",
+ * "database")
  * behind explicit release paths, so a session's first prompt stays lean
  * without hiding the tools an operator actually needs (skillmcp-gate
  * progressive-disclosure design v0.2, adapted to fleet-internal enforcement).
@@ -15,7 +16,7 @@
  * Release paths (all host-internal, never an agent tool — an agent that could
  * release its own gate would be self-escalation):
  *   1. first user message rule match + auto-release switch,
- *   2. user chat mention ("帮我加载远程运维工具" / naming a gated tool), // i18n-ignore
+ *   2. user chat mention ("帮我加载文件传输工具" / naming a gated tool), // i18n-ignore
  *   3. loading the bundled `fleet-ops` skill,
  *   4. the panel RPCs (disclosureGet / disclosureSet).
  *
@@ -53,6 +54,14 @@ export const CORE_TOOLS = Object.freeze([
  * before calling restrict, so a family that an operator switched off
  * (configuredToolGroups) or that this build does not register simply
  * contributes no names.
+ *
+ * Family = what the operator releases as one permission, not a protocol:
+ * everything that moves files (SFTP, SCP and FTP alike) sits in the
+ * `ftp` pack, shown as "文件传输" / "File transfer" (0.7.3). The pack id
+ * stays `ftp` because released families are persisted per session by id
+ * (`ssh_fleet_disclosure`); a session that had released the old remote-ops
+ * family therefore keeps terminal/tunnel/log tools released and has to
+ * release file transfer once more — see the CHANGELOG.
  */
 export const DISCLOSURE_PACKS = Object.freeze([
   {
@@ -62,32 +71,21 @@ export const DISCLOSURE_PACKS = Object.freeze([
     tools: Object.freeze([
       "ssh_write",
       "ssh_disconnect",
-      "ssh_batch",
       "ssh_shell_integration",
       "ssh_terminal_sessions",
       "ssh_terminal_context",
-      "ssh_session_log_list",
-      "ssh_session_log_search",
-      "ssh_session_log_read",
-      "sftp_list",
-      "sftp_read",
-      "sftp_write",
-      "sftp_mkdir",
-      "sftp_delete",
-      "sftp_rename",
-      "sftp_upload_file",
-      "sftp_upload_dir",
-      "sftp_download_dir",
-      "scp_upload",
-      "scp_download",
       "tunnel_start",
       "tunnel_list",
-      "tunnel_stop"
+      "tunnel_stop",
+      "ssh_batch",
+      "ssh_session_log_list",
+      "ssh_session_log_search",
+      "ssh_session_log_read"
     ]),
     keywords: Object.freeze([
       "服务器", "部署", "上线", "生产环境", "vps", "跳板", "systemd", "journalctl", // i18n-ignore
-      "nginx", "docker", "运维", "隧道", "远程主机", "sftp", "scp", "上传到", "下载到", // i18n-ignore
-      "把文件传", "从服务器下载", "server", "deploy", "production", "ops", "upload", "download" // i18n-ignore
+      "nginx", "docker", "运维", "隧道", "远程主机", // i18n-ignore
+      "server", "deploy", "production", "ops" // i18n-ignore
     ])
   },
   {
@@ -118,9 +116,20 @@ export const DISCLOSURE_PACKS = Object.freeze([
   },
   {
     id: "ftp",
-    zhLabel: "FTP 文件传输", // i18n-ignore
-    enLabel: "FTP file transfer",
+    zhLabel: "文件传输", // i18n-ignore
+    enLabel: "File transfer",
     tools: Object.freeze([
+      "sftp_list",
+      "sftp_read",
+      "sftp_write",
+      "sftp_mkdir",
+      "sftp_delete",
+      "sftp_rename",
+      "sftp_upload_file",
+      "sftp_upload_dir",
+      "sftp_download_dir",
+      "scp_upload",
+      "scp_download",
       "ftp_connect",
       "ftp_list",
       "ftp_upload",
@@ -130,7 +139,9 @@ export const DISCLOSURE_PACKS = Object.freeze([
       "ftp_disconnect"
     ]),
     keywords: Object.freeze([
-      "ftp", "ftps", "文件服务器", "匿名ftp" // i18n-ignore
+      "ftp", "ftps", "文件服务器", "匿名ftp", // i18n-ignore
+      "sftp", "scp", "上传到", "下载到", "把文件传", "从服务器下载", "文件传输", "传文件", // i18n-ignore
+      "upload", "download", "file transfer" // i18n-ignore
     ])
   }
 ]);
@@ -250,18 +261,18 @@ const SKILL_NAME = "fleet-ops";
 const SKILL_CONTENT = [
   "# fleet-ops — Fleet 高级工具族解锁", // i18n-ignore
   "",
-  "加载本技能会解锁 dsh-ssh-fleet 的三个按需工具族（本会话立即生效）：", // i18n-ignore
+  "加载本技能会解锁 dsh-ssh-fleet 的三个按需工具族（本会话立即生效；按权限划分，不按协议）：", // i18n-ignore
   "",
-  "- **远程运维**：ssh_write / ssh_disconnect / ssh_batch / ssh_shell_integration /", // i18n-ignore
+  "- **文件传输**（SFTP / SCP / FTP 全部传文件工具）：sftp_list / sftp_read / sftp_write /", // i18n-ignore
+  "  sftp_mkdir / sftp_delete / sftp_rename / sftp_upload_file / sftp_upload_dir /",
+  "  sftp_download_dir / scp_upload / scp_download / ftp_connect / ftp_list /",
+  "  ftp_upload / ftp_download / ftp_delete / ftp_mkdir / ftp_disconnect",
+  "- **远程运维**：ssh_write / ssh_disconnect / ssh_shell_integration /", // i18n-ignore
   "  ssh_terminal_sessions / ssh_terminal_context / ssh_session_log_* /",
-  "  sftp_list / sftp_read / sftp_write / sftp_mkdir / sftp_delete / sftp_rename /",
-  "  sftp_upload_file / sftp_upload_dir / sftp_download_dir / scp_upload /",
-  "  scp_download / tunnel_*",
+  "  ssh_batch / tunnel_*",
   "- **数据库**：db_connect / db_list_connections / db_query / db_execute /", // i18n-ignore
   "  db_list_tables / db_describe_table / db_preview / db_explain / db_export /",
   "  db_tx_* / db_run / db_disconnect",
-  "- **FTP 文件传输**：ftp_connect / ftp_list / ftp_upload / ftp_download /", // i18n-ignore
-  "  ftp_delete / ftp_mkdir / ftp_disconnect（独立 FTP/FTPS 服务器用，非 SSH）", // i18n-ignore
   "",
   "核心 SSH 工具（ssh_exec / ssh_connect / ssh_connect_profile / ssh_read /", // i18n-ignore
   "ssh_list / ssh_inspect）不受本技能影响，始终可用。", // i18n-ignore
@@ -427,7 +438,7 @@ export function initDisclosure({ ctx, service, table }) {
         const text = [
           "### On-demand Fleet tool families",
           "",
-          "This session may keep dsh-ssh-fleet's advanced tool families (sftp/transfer/tunnel/audit \"remote ops\"; \"database\" db_*) hidden to keep the prompt lean. Core SSH tools (ssh_exec, ssh_connect, ssh_connect_profile, ssh_read, ssh_list, ssh_inspect) are always available. If a needed tool seems missing, load the `fleet-ops` skill to unlock both families, or tell the operator to enable them in the Fleet panel."
+          "This session may keep dsh-ssh-fleet's advanced tool families hidden to keep the prompt lean: \"file transfer\" (sftp_*, scp_*, ftp_*), \"remote ops\" (terminal, tunnel, batch and session-log tools) and \"database\" (db_*). Core SSH tools (ssh_exec, ssh_connect, ssh_connect_profile, ssh_read, ssh_list, ssh_inspect) are always available. If a needed tool seems missing, load the `fleet-ops` skill to unlock every family, or tell the operator to enable them in the Fleet panel."
         ].join("\n");
         try { sp.section({ name: "FLEET_ON_DEMAND", order, interpolate: false, text }); } catch { /* hint is best-effort */ }
       });
@@ -662,7 +673,7 @@ export function registerFleetOpsSkill(ctx) {
       list: async () => {
         return [{
         name: SKILL_NAME,
-        description: "解锁 dsh-ssh-fleet 的高级工具族（远程运维 / 数据库）。Unlock Fleet's advanced tool families.", // i18n-ignore
+        description: "解锁 dsh-ssh-fleet 的高级工具族（文件传输 / 远程运维 / 数据库）。Unlock Fleet's advanced tool families.", // i18n-ignore
         invocation: { modelInvocable: true, userInvocable: true },
         source: "custom",
         provider: "dsh-ssh-fleet",
@@ -674,7 +685,7 @@ export function registerFleetOpsSkill(ctx) {
         if (candidate?.name !== SKILL_NAME) return undefined;
         return {
             name: SKILL_NAME,
-            description: "解锁 dsh-ssh-fleet 的高级工具族（远程运维 / 数据库）。Unlock Fleet's advanced tool families.", // i18n-ignore
+            description: "解锁 dsh-ssh-fleet 的高级工具族（文件传输 / 远程运维 / 数据库）。Unlock Fleet's advanced tool families.", // i18n-ignore
             invocation: { modelInvocable: true, userInvocable: true },
             source: "custom",
             provider: "dsh-ssh-fleet",

@@ -6,17 +6,29 @@
  * wore the same royal-blue outline — and a conversation that owned nothing
  * saw an empty panel while other conversations' connections existed.
  *
+ * The colour-coded cut ("own deep blue / other pale blue") was rejected:
+ * one hue, lightness only, so the two tabs had to be compared one by one.
+ * The operator's pick is design "G": own keeps its blue, other goes back to
+ * the NATIVE neutral tab and is marked by SHAPE alone — a hollow dashed
+ * badge and a dashed edge.
+ *
  * What must hold:
  * - `ownershipTone` answers own / other from the row's `ownerRootKey` (the
  *   root conversation behind the owner) against the pane's injected session
  *   id; an unowned row or a pane without a session id gets null, so nothing
- *   is ever coloured on a guess — reading another conversation's connection
- *   as "mine" is the one mistake that must not happen;
- * - both themes clear WCAG contrast with real arithmetic: ink on tab ≥ 4.5:1,
- *   badge ink on badge ≥ 4.5:1, tab/badge/active-rule against the panel
- *   ≥ 3:1 (a light-blue tab on a light panel carries a darker border), and
- *   the own and other backgrounds are apart far enough to tell apart;
- * - the variable table names every key the panel reads, for both themes.
+ *   is ever marked on a guess — reading another conversation's connection
+ *   as "mine" is the one mistake that must never happen;
+ * - "other" writes NO fill and NO ink: only `badgeFg` (the dashed stroke),
+ *   so the native tab shows through — that is the whole point of G and the
+ *   test pins it;
+ * - own is byte-for-byte the first cut (blue-600 / white / solid white badge);
+ * - contrast with real arithmetic: own ink ≥ 4.5, own badge ink ≥ 4.5 and
+ *   fill ≥ 3 off the tab, own's fill ≥ 3 off the native tab (the two tabs
+ *   still tell apart by fill), other's dashed stroke ≥ 3 off the tab (a UI
+ *   boundary, not text) and ≥ 4 (legible), every rule ≥ 3 off the panel;
+ * - the variable table names exactly what the panel reads, kebab-cased, and
+ *   the panel references each name — in BOTH directions (a stale var() on
+ *   either side must break here).
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -40,6 +52,9 @@ function contrast(a, b) {
   return (high + 0.05) / (low + 0.05);
 }
 
+const resolve = (entry) => Object.fromEntries(Object.entries(entry).map(([key, value]) => [key, fallbackHex(value)]));
+const ratio = (a, b) => contrast(a, b).toFixed(2);
+
 test("T1: own / other / sub-agent-via-root / unowned / no session", () => {
   assert.equal(ownershipTone({ ownerKey: ME, ownerRootKey: ME }, ME), "own");
   assert.equal(ownershipTone({ ownerKey: OTHER, ownerRootKey: OTHER }, ME), "other");
@@ -50,58 +65,71 @@ test("T1: own / other / sub-agent-via-root / unowned / no session", () => {
   assert.equal(ownershipTone({ ownerKey: OTHER }, ME), "other");
   // Never a guess.
   assert.equal(ownershipTone({ username: "root" }, ME), null, "an unowned (operator) connection stays neutral");
-  assert.equal(ownershipTone({ ownerKey: ME, ownerRootKey: ME }, ""), null, "a pane without a session id colours nothing");
+  assert.equal(ownershipTone({ ownerKey: ME, ownerRootKey: ME }, ""), null, "a pane without a session id marks nothing");
   assert.equal(ownershipTone({ ownerKey: ME, ownerRootKey: ME }, undefined), null);
   assert.equal(ownershipTone(undefined, ME), null);
   assert.equal(ownershipTone({ owner: "agent-00000001" }, ME), null, "the tail-8 label alone is never compared — it could collide");
 });
 
-test("T2: both themes clear the contrast thresholds with real arithmetic", () => {
+test("T2: both themes clear the contrast thresholds with real arithmetic; other carries no fill (design G)", () => {
   for (const [theme, entry] of Object.entries(OWNER_THEME)) {
-    const panel = entry.panel.bg;
-    for (const tone of ["own", "other"]) {
-      const c = Object.fromEntries(Object.entries(entry[tone]).map(([key, value]) => [key, fallbackHex(value)]));
-      assert.ok(contrast(c.fg, c.bg) >= 4.5, `${theme}/${tone}: tab ink ${c.fg} on ${c.bg} = ${contrast(c.fg, c.bg).toFixed(2)} (≥ 4.5)`);
-      assert.ok(contrast(c.badgeFg, c.badgeBg) >= 4.5, `${theme}/${tone}: badge ink on badge = ${contrast(c.badgeFg, c.badgeBg).toFixed(2)} (≥ 4.5)`);
-      assert.ok(contrast(c.badgeBg, c.bg) >= 3, `${theme}/${tone}: badge ${c.badgeBg} stands off the tab ${c.bg} = ${contrast(c.badgeBg, c.bg).toFixed(2)} (≥ 3)`);
-      assert.ok(contrast(c.line, panel) >= 3, `${theme}/${tone}: active rule ${c.line} against the panel = ${contrast(c.line, panel).toFixed(2)} (≥ 3)`);
-      // The tab's edge against the panel: its fill, or its border when the fill is too close.
-      const edge = contrast(c.bg, panel) >= 3 ? c.bg : c.border;
-      assert.ok(edge !== undefined && contrast(edge, panel) >= 3, `${theme}/${tone}: the tab's edge (${edge}) is visible against the panel ${panel} = ${edge ? contrast(edge, panel).toFixed(2) : "none"} (≥ 3)`);
+    const { bg: panel, tab } = entry.panel;
+    const own = resolve(entry.own);
+    // own: unchanged first cut.
+    assert.ok(contrast(own.fg, own.bg) >= 4.5, `${theme}/own: tab ink ${own.fg} on ${own.bg} = ${ratio(own.fg, own.bg)} (≥ 4.5)`);
+    assert.ok(contrast(own.badgeFg, own.badgeBg) >= 4.5, `${theme}/own: solid badge ink on badge = ${ratio(own.badgeFg, own.badgeBg)} (≥ 4.5)`);
+    assert.ok(contrast(own.badgeBg, own.bg) >= 3, `${theme}/own: badge ${own.badgeBg} stands off the tab ${own.bg} = ${ratio(own.badgeBg, own.bg)} (≥ 3)`);
+    assert.ok(contrast(own.line, panel) >= 3, `${theme}/own: active rule ${own.line} against the panel = ${ratio(own.line, panel)} (≥ 3)`);
+    assert.ok(contrast(own.bg, panel) >= 3, `${theme}/own: the fill stands off the panel ${panel} = ${ratio(own.bg, panel)} (≥ 3)`);
+    // own's deep blue against the native tab an "other" tab wears: the two
+    // still tell apart by fill, which is what makes the shape marks a second
+    // channel rather than the only one.
+    assert.ok(contrast(own.bg, tab) >= 3, `${theme}: own ${own.bg} against the native tab ${tab} = ${ratio(own.bg, tab)} (≥ 3)`);
+    // other: design G — NO fill, NO ink, NO edge colour variables at all.
+    for (const key of ["bg", "fg", "border", "line", "badgeBg"]) {
+      assert.equal(entry.other[key], undefined, `${theme}/other: no ${key} — the native neutral tab must show through (design G)`);
     }
-    const own = Object.fromEntries(Object.entries(entry.own).map(([key, value]) => [key, fallbackHex(value)]));
-    const other = Object.fromEntries(Object.entries(entry.other).map(([key, value]) => [key, fallbackHex(value)]));
-    assert.ok(contrast(own.bg, other.bg) >= 2.5, `${theme}: own ${own.bg} and other ${other.bg} backgrounds tell apart = ${contrast(own.bg, other.bg).toFixed(2)} (≥ 2.5)`);
-    assert.notEqual(own.fg, other.fg, `${theme}: the inks are opposite, which is what makes the two tabs unmistakable`);
-    assert.notEqual(own.badgeBg, other.badgeBg, `${theme}: so are the badges`);
+    const other = resolve(entry.other);
+    // Its hollow badge's dashed stroke is the mark: ≥ 3:1 off the tab (UI boundary)…
+    assert.ok(contrast(other.badgeFg, tab) >= 3, `${theme}/other: dashed stroke ${other.badgeFg} against the tab ${tab} = ${ratio(other.badgeFg, tab)} (≥ 3, UI boundary)`);
+    // …and legible: it is the panel's own muted value (light is the pre-existing 12px boundary, not introduced here).
+    assert.ok(contrast(other.badgeFg, tab) >= 4, `${theme}/other: muted ${other.badgeFg} on tab ${tab} = ${ratio(other.badgeFg, tab)} stays legible (≥ 4)`);
   }
-  // The light theme's pale-blue tab is close to the panel on purpose and
-  // must carry the darker border — pin that so a table edit cannot drop it.
-  const lightOther = Object.fromEntries(Object.entries(OWNER_THEME.light.other).map(([key, value]) => [key, fallbackHex(value)]));
-  assert.ok(contrast(lightOther.bg, OWNER_THEME.light.panel.bg) < 3, "light/other fill alone would not stand off the panel");
-  assert.ok(contrast(lightOther.border, OWNER_THEME.light.panel.bg) >= 3, "its border does");
 });
 
-test("T3: the variable table names every key the panel reads, for both themes", () => {
-  for (const theme of ["dark", "light"]) {
-    for (const tone of ["own", "other"]) {
-      for (const key of TONE_KEYS) assert.equal(typeof OWNER_THEME[theme][tone][key], "string", `${theme}/${tone}/${key} is a colour`);
-    }
-  }
+test("T3: the variable table names exactly what the panel reads, both directions; own is pinned", () => {
   const pairs = ownershipThemeVariables("light");
   const names = pairs.map(([name]) => name);
   // Variable names are kebab-cased; the panel's inline styles read exactly these.
   const kebab = (key) => key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+  // own: every key; other: only the badge stroke.
   assert.deepEqual(names.slice(0, TONE_KEYS.length), TONE_KEYS.map((key) => `--dsh-ssh-fleet-own-${kebab(key)}`));
-  assert.deepEqual(names.slice(TONE_KEYS.length), TONE_KEYS.map((key) => `--dsh-ssh-fleet-other-${kebab(key)}`));
-  assert.ok(names.includes("--dsh-ssh-fleet-own-badge-bg") && names.includes("--dsh-ssh-fleet-other-badge-bg"), "the badge variables are kebab-cased (a camelCase name would silently resolve to nothing)");
+  assert.deepEqual(names.slice(TONE_KEYS.length), ["--dsh-ssh-fleet-other-badge-fg"], "other writes only the stroke — no fill, no ink, no edge colour (design G)");
+  assert.ok(names.includes("--dsh-ssh-fleet-own-badge-bg"), "the badge variables are kebab-cased (a camelCase name would silently resolve to nothing)");
   assert.equal(names.some((name) => /[A-Z]/.test(name)), false, "no CSS variable carries an upper-case letter");
-  // And the panel really reads these names (source sentinel: a rename on either side must break here).
-  const panel = readFileSync(new URL("../src/client/SshPanel.jsx", import.meta.url), "utf8");
-  for (const [name] of pairs) {
-    assert.ok(panel.includes(`var(${name})`), `SshPanel.jsx references ${name}`);
-  }
+  for (const theme of ["dark", "light"]) assert.deepEqual(ownershipThemeVariables(theme).map(([name]) => name), names, `${theme}: same variable set as light`);
   for (const [, value] of pairs) assert.match(value, /^(#|var\(--dsw-static-blue-)/, `${value} is a host token or a literal`);
+  // Both directions against the panel source: every variable written is read,
+  // and every var(--dsh-ssh-fleet-own-*/other-*) read is written (a stale
+  // reference after a table edit must fail here, not resolve to nothing).
+  const panel = readFileSync(new URL("../src/client/SshPanel.jsx", import.meta.url), "utf8");
+  for (const [name] of pairs) assert.ok(panel.includes(`var(${name})`), `SshPanel.jsx references ${name}`);
+  const read = [...panel.matchAll(/var\((--dsh-ssh-fleet-(?:own|other)-[a-z-]+)\)/g)].map((match) => match[1]);
+  assert.ok(read.length > 0, "the panel reads at least one ownership variable");
+  for (const name of new Set(read)) assert.ok(names.includes(name), `SshPanel.jsx reads ${name} but the table never writes it`);
+  // The stroke is the panel's muted colour (design G: `var(--muted)`), which
+  // applyWorkspaceTheme writes beside the tab colour — pin both to the same literal.
+  for (const [theme, entry] of Object.entries(OWNER_THEME)) {
+    assert.match(panel, new RegExp(`muted: "${entry.other.badgeFg}"[^\\n]*\\btab: "${entry.panel.tab}"`), `${theme}: the stroke ${entry.other.badgeFg} is the panel's muted, beside the tab colour ${entry.panel.tab}`);
+  }
+  // own is byte-for-byte the first cut.
+  for (const theme of ["dark", "light"]) {
+    const own = resolve(OWNER_THEME[theme].own);
+    assert.equal(own.bg, "#2563eb", `${theme}: own stays blue-600`);
+    assert.equal(own.fg, "#ffffff", `${theme}: own stays white ink`);
+    assert.equal(own.badgeBg, "#ffffff", `${theme}: own's badge stays solid white`);
+    assert.equal(own.border, "#2563eb", `${theme}: own's edge stays its fill`);
+  }
   assert.equal(ownershipThemeVariables("unknown-theme")[0][1], ownershipThemeVariables("dark")[0][1], "an unknown theme falls back to dark, never to undefined");
   assert.equal(fallbackHex("var(--dsw-static-blue-600, #2563eb)"), "#2563eb");
   assert.equal(fallbackHex("#FFFFFF"), "#ffffff");

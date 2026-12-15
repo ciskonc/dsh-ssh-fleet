@@ -209,9 +209,10 @@ function applyWorkspaceTheme(theme) {
     ? { bg: "#f7f8fa", surface: "#ffffff", input: "#ffffff", border: "#d9dee7", text: "#1d2128", muted: "#667085", tab: "#eef1f5" }
     : { bg: "#101418", surface: "#161b21", input: "#101418", border: "#3a414b", text: "#d7dbe2", muted: "#8b93a1", tab: "#1a1f26" };
   for (const [name, value] of Object.entries(colors)) document.documentElement.style.setProperty(`--dsh-ssh-fleet-${name}`, value);
-  // v0.7.3: the own/other tab colours ride the same switch. Each value is a
-  // host static-blue step with a literal fallback (see ownership-tone.js),
-  // so the panel follows the host palette without hard-coding a hex here.
+  // v0.7.3: the ownership variables ride the same switch — own's colours and
+  // other's badge stroke (see ownership-tone.js). Own's values are host
+  // static-blue steps with a literal fallback, so the panel follows the host
+  // palette without hard-coding a hex here.
   for (const [name, value] of ownershipThemeVariables(light ? "light" : "dark")) {
     document.documentElement.style.setProperty(name, value);
   }
@@ -2025,17 +2026,21 @@ function ExecPolicyPill({ api, connectionId }) {
  * button (it is not in this pane), and clicking it opens it here, which is
  * when it becomes a member.
  *
- * Colour: `tone` is "own" (this conversation opened it), "other" (another
+ * Marks: `tone` is "own" (this conversation opened it), "other" (another
  * conversation did) or null (the operator's own, or no session context —
- * the pre-0.7.3 look). Own tabs are deep blue, other tabs pale blue, both
- * from the `--dsh-ssh-fleet-{own,other}-*` variables applyWorkspaceTheme
- * writes per host theme; see ownership-tone.js for the contrast arithmetic.
+ * the pre-0.7.3 look). Own tabs are deep blue from the
+ * `--dsh-ssh-fleet-own-*` variables applyWorkspaceTheme writes per host
+ * theme (see ownership-tone.js for the contrast arithmetic). Other tabs are
+ * the native neutral tab plus two SHAPE marks (design G, the operator's
+ * pick): a dashed edge and a hollow dashed badge — no fill colour at all.
  *
- * The owner badge: on an "other" tab it is a BUTTON. With the host's
+ * The owner badge: on an "other" tab it is a BUTTON and hollow (a 1.5px
+ * dashed stroke in the muted colour; `data-dsh-ssh-fleet-owner-badge="hollow"`).
+ * With the host's
  * navigation service it jumps to the owning conversation (`onOwnerClick`
  * → uiWorkspace.openSession); without one the click still names the
- * conversation in an on-screen note. On "own" tabs it stays an image — the
- * owning conversation is the one being looked at.
+ * conversation in an on-screen note. On "own" tabs it stays a solid image —
+ * the owning conversation is the one being looked at.
  */
 export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note", foreign = false, onSelect, onOwnerClick, onSetDefault, onClose }) {
   // Multi-agent scoping: every agent has its own default connection, so
@@ -2055,10 +2060,11 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
       : `${borrowers[0].title || borrowers[0].label} +${borrowers.length - 1}`;
   const borrowerRevoking = borrowers.some((entry) => entry.revoking);
   const queue = conn.queue ?? null;
-  // Tone styles come AFTER the active style so the colour survives selection;
-  // only the active rule (the underline) changes with it.
+  // Tone styles come AFTER the active style so own's colour survives
+  // selection; only the active rule (the underline) changes with it. "other"
+  // has no active override: selected, it keeps the native accent rule.
   const toneStyle = tone === "own" ? panelStyles.serverTabOwn : tone === "other" ? panelStyles.serverTabOther : null;
-  const toneActiveStyle = tone === "own" ? panelStyles.serverTabOwnActive : tone === "other" ? panelStyles.serverTabOtherActive : null;
+  const toneActiveStyle = tone === "own" ? panelStyles.serverTabOwnActive : null;
   const badgeStyle = tone === "own" ? panelStyles.agentBadgeOwn : tone === "other" ? panelStyles.agentBadgeOther : null;
   // v0.7.3: the badge tooltip ends at "是其默认连接。" — the sentence about
   // every agent using its own default moved out (the operator asked for a
@@ -2091,6 +2097,7 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
             style={{ ...panelStyles.agentBadge, ...(badgeStyle ?? {}) }}
             data-dsh-ssh-fleet-agent-owner={conn.owner}
             data-dsh-ssh-fleet-owner-action={ownerAction}
+            data-dsh-ssh-fleet-owner-badge="hollow"
             title={ownerTitle}
             aria-label={ownerAction === "jump" ? t("跳转到建立此连接的对话") : t("显示建立此连接的对话")}
             onClick={(event) => { event.stopPropagation(); onOwnerClick?.(conn); }}
@@ -2253,12 +2260,13 @@ const panelStyles = {
     cursor: "default"
   },
   /**
-   * v0.7.3 ownership colours. The variables are written per host theme by
-   * applyWorkspaceTheme from ownership-tone.js, where the contrast of every
-   * pair is asserted: own = deep blue with white ink, other = pale blue with
-   * deep ink (plus a darker border on the light theme, where the pale fill
-   * alone would not stand off the panel). Merged AFTER serverTabActive so
-   * the fill survives selection; only the active rule is swapped.
+   * v0.7.3 ownership marks (design G — the operator's pick after rejecting
+   * the colour-coded cut). Own keeps its blue: the variables are written
+   * per host theme by applyWorkspaceTheme from ownership-tone.js, where the
+   * contrast of every pair is asserted, and merged AFTER serverTabActive so
+   * the fill survives selection (only the active rule is swapped). Other is
+   * the native neutral tab plus two SHAPE marks: a dashed edge and a hollow
+   * dashed badge — no fill colour at all.
    */
   serverTabOwn: {
     background: "var(--dsh-ssh-fleet-own-bg)",
@@ -2270,13 +2278,10 @@ const panelStyles = {
     borderBottomColor: "var(--dsh-ssh-fleet-own-line)"
   },
   serverTabOther: {
-    background: "var(--dsh-ssh-fleet-other-bg)",
-    color: "var(--dsh-ssh-fleet-other-fg)",
-    borderColor: "var(--dsh-ssh-fleet-other-border)",
-    boxShadow: "none"
-  },
-  serverTabOtherActive: {
-    borderBottomColor: "var(--dsh-ssh-fleet-other-line)"
+    // Design G: the "other" tab keeps the native neutral fill, ink and edge
+    // colour — only its edge STYLE says "not yours". No fill/ink variables
+    // are written for "other" (see ownership-tone.js), so none are read here.
+    borderStyle: "dashed"
   },
   /** A read-only tab (not in this pane): dashed edge, same colours. */
   serverTabForeign: {
@@ -2287,11 +2292,18 @@ const panelStyles = {
     borderColor: "var(--dsh-ssh-fleet-own-badge-bg)",
     color: "var(--dsh-ssh-fleet-own-badge-fg)"
   },
-  /** The "other" badge is a button (jump / note), so it reads as one. */
+  /**
+   * The "other" badge (design G): a button (jump / note) AND hollow — a
+   * 1.5px dashed stroke in the panel's muted colour, which is also the icon
+   * colour. Own's badge is solid white-on-blue; other's is an outline, so
+   * the two read apart without any fill colour on the tab.
+   */
   agentBadgeOther: {
-    background: "var(--dsh-ssh-fleet-other-badge-bg)",
-    borderColor: "var(--dsh-ssh-fleet-other-badge-bg)",
+    background: "transparent",
+    borderColor: "var(--dsh-ssh-fleet-other-badge-fg)",
     color: "var(--dsh-ssh-fleet-other-badge-fg)",
+    borderStyle: "dashed",
+    borderWidth: 1.5,
     cursor: "pointer"
   },
   /** The on-screen note a badge click shows when the host cannot navigate. */

@@ -33,37 +33,44 @@ export function ownershipTone(connection, chatSessionId) {
 const blue = (step, hex) => `var(--dsw-static-blue-${step}, ${hex})`;
 
 const OWN_BG = blue(600, "#2563eb");
-const OTHER_INK = blue(950, "#172554");
 
 /**
  * Tab colours per theme. Keys map onto `--dsh-ssh-fleet-own-*` /
- * `--dsh-ssh-fleet-other-*`; `fallback` is the literal the CSS variable
- * carries so tests can compute contrast without a DOM.
+ * `--dsh-ssh-fleet-other-*`; the literal inside each `var(…, #hex)` is what
+ * the unit test computes contrast with (no DOM there).
  *
- * Reading of the steps (WCAG 2.x relative luminance, see the test):
- *   dark  — own bg blue-600 with white ink 5.2:1; other bg blue-300 with
- *           blue-950 ink 8.2:1 and 10.3:1 against the panel; active rules
- *           (line) ≥ 3:1 against the panel.
- *   light — own unchanged (4.9:1 against the panel); other bg blue-100 is
- *           only 1.2:1 against the panel, so its border is blue-500
- *           (3.5:1) to keep the tab's edge visible.
- * The two backgrounds sit 2.9:1 apart; the inks are opposite (white vs deep
- * blue) and so are the badges, which is what makes own/other unmistakable.
+ * The operator's pick is design "G" (out/design-demos) after rejecting the
+ * colour-coded cut (deep blue / pale blue: one hue, lightness only — the two
+ * tabs had to be compared one by one). What separates an "other" tab from a
+ * plain one is SHAPE, not colour:
+ *   own   — blue-600 with white ink (5.2:1), SOLID white badge, active rule
+ *           as before. Unchanged since the first cut.
+ *   other — the native neutral tab (no fill, no ink override, no edge
+ *           colour: the panel's own muted text on the tab colour, the native
+ *           accent rule when selected) plus two shape marks — a HOLLOW badge
+ *           with a 1.5px dashed stroke in the muted colour, and a dashed edge.
+ *           Muted on the tab colour is 5.4:1 (dark) / 4.4:1 (light — the
+ *           panel's pre-existing 12px value, not introduced here); the dashed
+ *           stroke is ≥ 3:1 against the tab in both themes (a UI boundary,
+ *           not text).
+ * "other" carries only `badgeFg` (the stroke); every other key is
+ * deliberately absent so the panel writes no fill/ink variable for it and
+ * the native look shows through.
  */
 export const OWNER_THEME = Object.freeze({
   dark: {
     own: { bg: OWN_BG, fg: "#ffffff", line: blue(300, "#93c5fd"), border: OWN_BG, badgeBg: "#ffffff", badgeFg: OWN_BG },
-    other: { bg: blue(300, "#93c5fd"), fg: OTHER_INK, line: OWN_BG, border: blue(300, "#93c5fd"), badgeBg: OTHER_INK, badgeFg: "#ffffff" },
+    other: { badgeFg: "#8b93a1" },
     panel: { bg: "#101418", tab: "#1a1f26" }
   },
   light: {
     own: { bg: OWN_BG, fg: "#ffffff", line: blue(800, "#1e40af"), border: OWN_BG, badgeBg: "#ffffff", badgeFg: OWN_BG },
-    other: { bg: blue(100, "#dbeafe"), fg: blue(900, "#0e3074"), line: OWN_BG, border: blue(500, "#3b82f6"), badgeBg: blue(900, "#0e3074"), badgeFg: "#ffffff" },
+    other: { badgeFg: "#667085" },
     panel: { bg: "#f7f8fa", tab: "#eef1f5" }
   }
 });
 
-/** Keys of a tone entry; the panel reads exactly these as CSS variables. */
+/** Keys of the `own` entry; the panel reads exactly these as CSS variables. `other` names a subset. */
 export const TONE_KEYS = Object.freeze(["bg", "fg", "line", "border", "badgeBg", "badgeFg"]);
 
 /** The literal `#rrggbb` a `var(--…, #hex)` value falls back to. */
@@ -77,13 +84,17 @@ const cssName = (key) => key.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCas
 
 /**
  * `[name, value]` pairs for `document.documentElement.style.setProperty`:
- * `--dsh-ssh-fleet-own-bg`, `--dsh-ssh-fleet-other-badge-bg`, … for one theme.
+ * `--dsh-ssh-fleet-own-bg`, …, `--dsh-ssh-fleet-other-badge-fg` for one theme.
  */
 export function ownershipThemeVariables(theme) {
   const entry = OWNER_THEME[theme] ?? OWNER_THEME.dark;
   const pairs = [];
   for (const tone of ["own", "other"]) {
-    for (const key of TONE_KEYS) pairs.push([`--dsh-ssh-fleet-${tone}-${cssName(key)}`, entry[tone][key]]);
+    // "other" carries only the keys it has (design G): an absent key writes
+    // no variable, so the native neutral tab shows through.
+    for (const key of TONE_KEYS) {
+      if (entry[tone][key] !== undefined) pairs.push([`--dsh-ssh-fleet-${tone}-${cssName(key)}`, entry[tone][key]]);
+    }
   }
   return pairs;
 }

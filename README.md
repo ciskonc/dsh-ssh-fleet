@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="GitHub license" src="https://img.shields.io/github/license/ciskonc/dsh-ssh-fleet"></a>
- <img alt="version" src="https://img.shields.io/badge/version-0.7.3-blue">
+ <img alt="version" src="https://img.shields.io/badge/version-0.7.4-blue">
   <a href="https://github.com/ciskonc/dsh-ssh-fleet"><img alt="GitHub last commit" src="https://img.shields.io/github/last-commit/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/issues"><img alt="GitHub issues" src="https://img.shields.io/github/issues/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/graphs/contributors"><img alt="GitHub contributors" src="https://img.shields.io/github/contributors/ciskonc/dsh-ssh-fleet"></a>
@@ -334,8 +334,8 @@ Agent 发出的命令碰到下面 8 类收不回来的操作时不会直接跑�
 
 | 插件版本 | 实测 DSH 版本 | 说明 |
 | --- | --- | --- |
-| 0.7.3 | 0.2.2-rc.5、0.3.0-rc.1 | 当前版本 |
-| 0.7.2、0.7.1 | 0.2.2-rc.5、0.3.0-rc.1 | 上一版本 |
+| 0.7.4 | 0.2.2-rc.5、0.3.0-rc.1 | 当前版本 |
+| 0.7.3、0.7.2 | 0.2.2-rc.5、0.3.0-rc.1 | 上一版本 |
 | 0.6.4、0.7.0 | 0.2.2-rc.5 | 更早的可用版本 |
 | 0.6.0–0.6.3 | — | 别用：读终端输出每次都失败，连接被借用时列连接也整次失败 |
 
@@ -355,6 +355,7 @@ Agent 发出的命令碰到下面 8 类收不回来的操作时不会直接跑�
 - 拦截清单列不全，任何脚本或管道里都可能藏着删除。回收站和备份只能减轻后果，不能保证拦得住。
 - 收回借用时，不会关掉那个 Agent 打开的数据库连接。FTP 和数据库连接也不分是谁的。
 - 自动判断连接是谁的、服务器是不是只允许同时登录一个，靠的是对话的记录和服务器返回的错误文字，可能判错。同一台服务器写成 IP 和写成域名时，不会被认成同一台。
+- 不经对话发起的工具调用（宿主 API 层）不受会话放行约束；可以用「仅对话内可调用」开关限制按需工具族。设置页与全局工具清单会列出全部工具，那是目录口径；对话里实际能用哪些，以本会话的放行为准。
 
 ## 开发
 

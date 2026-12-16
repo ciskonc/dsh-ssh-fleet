@@ -641,6 +641,11 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
   // Borrow reminders to the owner's session (v0.7.2): null = not loaded yet;
   // the host default is ON, so an absent field reads as true.
   const [borrowReminders, setBorrowReminders] = useState(null);
+  // v0.7.4: "chat-only tool calls" — lives in the same settings section as
+  // the borrow reminders (design §6.1), but writes through disclosureSet
+  // (the strip's RPC), NOT agentSettingsSave: the save-request schema
+  // deliberately omits the key so the two entries can never double-write.
+  const [strictStandalone, setStrictStandalone] = useState(null);
   const [borrowRequestMinutes, setBorrowRequestMinutes] = useState("5");
   const [queueMinutes, setQueueMinutes] = useState("10");
   const [leaseMinutes, setLeaseMinutes] = useState("10");
@@ -703,6 +708,9 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
           setDefaultUsername(settings.defaultUsername ?? null);
           setAllowBorrow(settings.allowBorrow === true);
           setBorrowReminders(settings.borrowReminders !== false);
+          // v0.7.4: read-back only (the result schema declares it; the save
+          // request does not). Default OFF, so an absent field reads as off.
+          setStrictStandalone(settings.disclosureStrictStandalone === true);
           setBorrowRequestMinutes(String(Math.round((settings.borrowRequestTimeoutMs ?? 300_000) / 60_000)));
           setQueueMinutes(String(Math.round((settings.queueTimeoutMs ?? 600_000) / 60_000)));
           setLeaseMinutes(String(Math.round((settings.leaseTimeoutMs ?? 600_000) / 60_000)));
@@ -777,6 +785,27 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
       setError(cause?.message ?? String(cause));
     } finally {
       setBorrowSaving(false);
+    }
+  };
+
+  // v0.7.4: the strict switch writes through disclosureSet — the same RPC
+  // the disclosure strip uses. agentSettingsSave would silently drop the key
+  // (the save-request schema omits it on purpose), so this is the only path.
+  const [strictSaving, setStrictSaving] = useState(false);
+  const saveStrictStandalone = async (next) => {
+    setStrictSaving(true);
+    try {
+      const saved = await api.disclosureSet({ disclosureStrictStandalone: next });
+      if (saved && typeof saved === "object" && Array.isArray(saved.packs)) {
+        setStrictStandalone(saved.disclosureStrictStandalone === true);
+      } else {
+        setStrictStandalone(next);
+      }
+      setError(null);
+    } catch (cause) {
+      setError(cause?.message ?? String(cause));
+    } finally {
+      setStrictSaving(false);
     }
   };
 
@@ -1191,6 +1220,16 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
             <button type="button" style={styles.secondary} disabled={borrowSaving} onClick={() => { void saveBorrowSettings(allowBorrow === true); }}>{borrowSaving ? t("保存中…") : t("保存")}</button>
           </div>
           <div style={styles.settingDetail}>{t("数值在保存时自动收敛到插件允许的范围（各 1–60 分钟）。借用与排队不设数量上限；面板始终显示前 3 个等待者。")}</div>
+        </section>
+        <section style={styles.groupPanel}>
+          <label style={{ ...styles.settingRow, padding: 0 }}>
+            <span>
+              <strong style={styles.sectionTitle}>{t("仅对话内可调用")}</strong>
+              <small style={styles.settingDetail}>{t("开启后，按需工具族（文件传输 / 远程运维 / 数据库）只接受对话内 Agent 的调用；不经对话的调用会被拒绝并记入使用日志。核心 SSH 工具（含 ssh_exec）不受影响。")}</small>
+              <small style={styles.settingDetail}>{t("关闭「工具族按需加载」总开关会同时撤除该复核：全部工具族对所有对话可见，且限制挂载失败时不再有第二道门。")}</small>
+            </span>
+            <input type="checkbox" checked={strictStandalone === true} disabled={strictStandalone === null || strictSaving} onChange={(event) => { void saveStrictStandalone(event.target.checked); }} style={styles.settingCheck} data-dsh-ssh-fleet-disclosure-strict-standalone />
+          </label>
         </section>
       </div>}
       {setupTab === "groups" && <div style={styles.sectionStack}>

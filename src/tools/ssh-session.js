@@ -3,11 +3,12 @@
  * write, disconnect. All of them drive the same connections/sessions the
  * right-side panel shows; `service` is the SshOpsService instance.
  */
-import { defineTool } from "@deepseek-ai/dsh-tools";
+import { defineTool } from "./define.js";
 import { assessShellCommand, CATEGORY_DELETE_FILES } from "../safety.js";
 import { parseSimpleDeleteCommand } from "../trash.js";
 import { agentKeyOf, isAgentKey } from "../agent-scope.js";
 import { t } from "../i18n/core.js";
+import { toolHiddenForCaller, guardVerdict, recordHiddenToolProbe } from "./approval-gate.js";
 
 /** Human name for an execution-policy tier, for agent-facing notices. */
 export function execPolicyLabel(mode) {
@@ -164,6 +165,17 @@ export function registerSshSessionTools(ctx, service) {
   // No approval channel at all degrades to deny, never to execute.
   if (typeof ctx.on === "function") ctx.on("tools/pre-execute", (execution, next) => {
     const proceed = () => (typeof next === "function" ? next() : undefined);
+    // v0.7.4: a call the host already refuses for this agent (restricted or
+    // unregistered tool) must not register a borrow entry nor reach the
+    // danger gate — pass it straight through to the host's neutral
+    // UNKNOWN_TOOL. ssh_exec is a CORE tool and is never hidden by fleet,
+    // so this check only ever fires for other plugins' tools riding this
+    // listener; no guard pre-check here on purpose (the core family never
+    // triggers the guard).
+    if (toolHiddenForCaller(ctx, execution)) {
+      recordHiddenToolProbe(service, execution);
+      return proceed();
+    }
     // In-flight registry for gentle revocation (0.6.4): every plugin tool
     // call that rides on a borrowed connection is registered before its body
     // starts (own connections and unrelated tools are ignored by the service)
@@ -294,7 +306,23 @@ export function registerSshSessionTools(ctx, service) {
   }));
 
   if (typeof ctx.on === "function") ctx.on("tools/pre-execute", (execution, next) => {
-    if (execution?.name !== "ssh_terminal_context") return typeof next === "function" ? next() : undefined;
+    const proceed = () => (typeof next === "function" ? next() : undefined);
+    if (execution?.name !== "ssh_terminal_context") return proceed();
+    // v0.7.4 two-stage verdict (design §6.1, fixed order):
+    // ① pass-through — the host already refuses this call for this agent:
+    //    audit the probe and let the host answer with its neutral
+    //    UNKNOWN_TOOL instead of popping a card whose "allow" goes nowhere.
+    if (toolHiddenForCaller(ctx, execution)) {
+      recordHiddenToolProbe(service, execution);
+      return proceed();
+    }
+    // ② guard pre-check — when the disclosure guard refuses this call
+    //    anyway (restriction-mount failure window), deny directly: the host
+    //    resolves `ask` BEFORE its guards run, so asking here would make the
+    //    operator approve a doomed call. Same function, same reason as the
+    //    T_guard guard (B5b).
+    const denial = guardVerdict(service, execution);
+    if (denial !== undefined) return { kind: "deny", reason: denial };
     return { kind: "ask", reason: "Agent requests recent manual SSH terminal activity, which may contain sensitive output." };
   });
 

@@ -4,10 +4,11 @@
  * context reads — operator approval plus redaction — because a recorded
  * session may contain anything the operator typed or saw.
  */
-import { defineTool } from "@deepseek-ai/dsh-tools";
+import { defineTool } from "./define.js";
 import { redactForModel } from "../redact.js";
 import { toReadableText } from "../terminal-text.js";
 import { t } from "../i18n/core.js";
+import { toolHiddenForCaller, guardVerdict, recordHiddenToolProbe } from "./approval-gate.js";
 
 const MAX_READ_BYTES = 48 * 1024;
 const MAX_MODEL_LOG_BYTES = 8 * 1024 * 1024;
@@ -132,9 +133,20 @@ export function registerSessionLogTools(ctx, service) {
   // Reading recorded session content is the same trust boundary as reading a
   // live terminal: the operator approves each attempt.
   if (typeof ctx.on === "function") ctx.on("tools/pre-execute", (execution, next) => {
+    const proceed = () => (typeof next === "function" ? next() : undefined);
     if (execution?.name !== "ssh_session_log_read" && execution?.name !== "ssh_session_log_search") {
-      return typeof next === "function" ? next() : undefined;
+      return proceed();
     }
+    // v0.7.4 two-stage verdict (design §6.1, fixed order):
+    // ① the host already refuses this call for this agent → audit + pass
+    //    through to the neutral UNKNOWN_TOOL, no card;
+    // ② the disclosure guard refuses it anyway → deny directly, no card.
+    if (toolHiddenForCaller(ctx, execution)) {
+      recordHiddenToolProbe(service, execution);
+      return proceed();
+    }
+    const denial = guardVerdict(service, execution);
+    if (denial !== undefined) return { kind: "deny", reason: denial };
     return { kind: "ask", reason: "Agent requests recorded SSH session content, which may contain sensitive output." };
   });
 }

@@ -64,7 +64,8 @@ const stripStyles = {
     background: "transparent",
     color: "inherit"
   },
-  suggestion: { color: "#e8c268" }
+  suggestion: { color: "#e8c268" },
+  catalogueNote: { flexBasis: "100%", color: "var(--dsh-ssh-fleet-text-muted, #9aa4b2)", fontSize: 11 }
 };
 
 export function DisclosureStrip({ api, chatSessionId }) {
@@ -125,6 +126,18 @@ export function DisclosureStrip({ api, chatSessionId }) {
           {t("首条消息自动放行")}
         </label>
       )}
+      {enabled && (
+        <label style={stripStyles.label} title={t("开启后，按需工具族（文件传输 / 远程运维 / 数据库）只接受对话内 Agent 的调用；不经对话的调用会被拒绝并记入使用日志。核心 SSH 工具（含 ssh_exec）不受影响。")}>
+          <input
+            type="checkbox"
+            data-dsh-ssh-fleet-disclosure-strict-standalone="true"
+            checked={state.disclosureStrictStandalone === true}
+            disabled={busy}
+            onChange={(event) => apply({ disclosureStrictStandalone: event.target.checked })}
+          />
+          {t("仅对话内可调用")}
+        </label>
+      )}
       {enabled && packs.map((pack) => (
         <span key={pack.id} style={{ ...stripStyles.chip, ...(pack.released ? stripStyles.chipOn : {}) }}>
           {pack.zhLabel}
@@ -149,6 +162,14 @@ export function DisclosureStrip({ api, chatSessionId }) {
       ))}
       {enabled && suggestion.length > 0 && !packs.some((pack) => suggestion.includes(pack.id) && pack.released) && (
         <span style={stripStyles.suggestion}>{t("本次会话可能需要：")} {suggestion.join(" / ")}</span>
+      )}
+      {/* v0.7.4 catalogue-calibre note (design C-S3 draft 5): the settings
+          page and global tool lists show EVERY tool; what a conversation can
+          actually use follows the families released for it. */}
+      {enabled && (
+        <span style={stripStyles.catalogueNote} data-dsh-ssh-fleet-disclosure-catalogue-note="true">
+          {t("设置页与全局工具清单会列出全部工具，那是目录口径；对话里实际能用哪些，以本会话的放行为准。")}
+        </span>
       )}
     </div>
   );

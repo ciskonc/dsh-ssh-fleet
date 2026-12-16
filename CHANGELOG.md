@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.7.4 - 2026-12-16
+
+- **工具族全局投影与按需披露联动（执行层守卫）**：渐进式披露的 51 件工具全部注册在宿主全局层，无作用域视图（设置页、全局目录、无 Agent 的独立调用）天然看不到任何 per-agent 限制。本版加一道**执行层复核**：当某个对话的工具族放行状态与实际可见性不一致时（典型是限制挂载失败），调用会被拒绝并提示联系操作者；三处审批闸（`ssh_terminal_context` / `sftp_delete` / `ssh_session_log_read`·`search`）对宿主已拒绝的调用不再弹审批卡。**渐进式披露的定位不变——它是让首轮提示词保持精简的机制，不是针对 Agent 的安全边界**（`fleet-ops` 技能可由模型自行加载）。守卫提供的是「未放行不可执行」的一致性复核，不是防越权保证。
+  - **迁移感知（skillmcp 归组修复）**：构建产物改为单一桶模块导入 `defineTool`、数据库 13 件工具改逐件字面量注册后，skillmcp 的归属扫描从只认出 11 件提升到 **51 件全部可归属**。skillmcp 设置页 / 会话面板的 fleet 小节条目数从 **12 → 52**（51 工具 + 1 技能）；「内置工具」组不再含任何 fleet 工具；**组头整包禁用的作用范围从 12 项扩大到全部 51 件工具 + 1 个技能**——按旧习惯点组头会禁掉更多工具，请知悉。此前在「内置工具」组逐件禁用过的 fleet 工具，条目移到「插件」组，禁用状态本身不变（skillmcp 按工具名存储）。
+  - **审批卡消失说明**：被隐藏的 `ssh_session_log_read` / `ssh_session_log_search` / `ssh_terminal_context` / `sftp_delete` 不再因误点名而弹审批卡（此前弹卡的「允许」最终仍以 `UNKNOWN_TOOL` 失败，纯属噪音并暴露工具存在）。可见工具的审批照常；使用日志新增 `hidden-tool-probe` 事件留痕。
+  - **新开关「仅对话内可调用」**（默认关，设置 → SSH 资源 → 借用分组旁；披露条同步）：开启后按需工具族（文件传输 / 远程运维 / 数据库）只接受对话内 Agent 的调用，不经对话的调用被拒绝并记入使用日志（`standalone-denied`）；核心 SSH 工具（含 `ssh_exec`）不受影响。默认关时不经对话的调用放行并审计（`standalone`）。**关闭「工具族按需加载」总开关会同时撤除该复核**：全部工具族对所有对话可见，且限制挂载失败时不再有第二道门。
+  - **已知限制**：不经对话发起的工具调用（宿主 API 层）不受会话放行约束——可用「仅对话内可调用」开关限制；设置页与全局工具清单显示全部工具属目录口径，对话里实际能用哪些以本会话放行为准。
+- **实现落点**：`src/progressive-disclosure.js` 新增 `guardDecision`（判定序：disposed 短路 → 总开关 → 族过滤 → 无 Agent 独立调用 → 宿主可见性 → gate 在则放行状态真源 + 自愈 → gate 缺则内存∥读库兜底）、`installGuard`（整体 try/catch，disposer 独立变量，`dispose()` 显式卸载）、`restrictForAgent` 失败计 `gateFailures`（按会话键）并经 `describe()` 带出、rehide 顺序改「删状态 → 同步重挂 → 再写盘」；新模块 `src/tools/approval-gate.js`（`toolHiddenForCaller` / `guardVerdict` / `recordHiddenToolProbe`）与 `src/tools/define.js`（桶模块）；三处审批闸两段判定 + `ssh_exec` 危险命令闸直通；`src/index.js` / `src/schemas.js` / `src/typert.js` 落 `disclosureStrictStandalone` 全部字段与 wire 同步；披露条与设置页新增开关与目录口径提示句。
+- **测试**：新增 `test/disclosure-guard.mjs`（19 用例，T1–T9c）、`test/approval-gates.mjs`（6 用例，T10/T10b/T10c/T10d/T10e + ssh_exec 直通）、`test/build-ownership.mjs`（T12，skillmcp 等价扫描 51/51）；`test/disclosure-strip.mjs` 扩 T11。全量测试 519 个；5 轮变异验证全部按预期变红并恢复。
+- **真机 E2E**（隔离实例 `fleet-e2e`:3086，DSH 0.3.0-rc.1，模型 glm-5.4，playwright-cli 驱动；靶机 = 仓库自带 `test-sshd.mjs 2222`）：E1 目录层隐藏（三族未放行时目录 39 件不含按需族）、E1b 限制失效异常态（4 工具守卫拒绝 + 无审批卡 + 理由逐字一致 + `gateFailures`=15）、E2 技能放行后可调、E3 重新隐藏同向拒绝、E4 无 Agent 独立调用（关：审计放行 / 开：chat-only 拒绝 + denied 审计 / 核心族不受限）、E5 归组（修复后 fleet 小节 52/52、内置组仅 4 件 team_task；修复前 11/51 对照存证）、E6 升级保持（重启后已放行族保持放行）、E7 插件重载（`gateFailures`=0、单守卫无重复拒绝）。**探针设计红线（实施期实证）**：探针点名某族工具或族标签 = 放行该族（`mentionedPacksForText` 既有特性），与验证该族未放行行为互斥——验证未放行只能靠目录核对（无探针）或夹具异常态。
+
 ## 0.7.3 - 2026-12-15
 
 - **面板标签按归属标记（多 Agent 场景）**：服务器标签原先只要是 Agent 建立的就一律同一圈蓝描边，操作者看不出哪一个是**当前对话自己**的连接、哪一个是**别的对话**开的。现在：当前对话（含其子 Agent）建立的连接标签 = **深蓝底白字 + 实心浮标**；其他对话建立的连接标签 = **原生中性底色 + 空心虚线浮标 + 虚线边**；操作者自己开的连接（无主）维持原样。归属判断沿用连接行已有的 owner 数据，不新增接口：服务端 `connectionScopeFields` 在面板专用的连接行上补两个字段——`ownerKey`（完整拥有者键 = 会话 id；原 `owner` 是 tail-8 短标签，无法与宿主注入面板的会话 id 比对）与 `ownerRootKey`（沿 `parentSession` 链回溯到的根会话，子 Agent 建的连接归入其根对话，与借用「同对话后代自动授予」同口径；注册表缺失、链断、成环一律退化为拥有者本身——只会把子 Agent 的连接保守地读成「其他」，绝不会把别人的读成「自己的」）。面板在拿不到会话 id 时不给任何标签标记。

@@ -302,9 +302,139 @@ export function initDisclosure({ ctx, service, table }) {
   const suggestionsBySession = new Map();
   const sectionsDone = new WeakSet();
   let disposed = false;
+  // v0.7.4: restriction-mount failures, counted PER SESSION KEY (a WeakMap
+  // cannot be iterated, so the count lives in its own Map). Surfaced through
+  // describe() so a fail-open restriction is visible to the operator instead
+  // of silent.
+  const gateFailures = new Map();
 
   const enabled = () => service?.disclosureEnabled !== false;
   const autoRelease = () => service?.disclosureAutoRelease !== false;
+  const strictStandalone = () => service?.disclosureStrictStandalone === true;
+
+  const noteGateFailure = (sessionKey) => {
+    gateFailures.set(sessionKey, (gateFailures.get(sessionKey) ?? 0) + 1);
+  };
+
+  /**
+   * v0.7.4 guard vocabulary — the three fixed-English refusal reasons. They
+   * are model-facing text (same register as the FLEET_ON_DEMAND prompt
+   * section), so they NEVER go through t() and never enter the i18n
+   * dictionary. Hard constraints (design §5.1.1): no "Error" prefix (the
+   * host adds one), no "security policy" / "do not retry" wording, and no
+   * `fleet-ops` self-unlock hint — in every scenario the guard speaks, that
+   * hint is either useless (a broken restriction) or has no subject (a
+   * standalone call). Family names render lowercase in quotes, matching the
+   * FLEET_ON_DEMAND section.
+   */
+  const GUARD_REASON_CHAT_ONLY = "This tool belongs to an on-demand family and can only be called from a conversation (chat-only tool calls).";
+  const guardReasonUnavailable = (pack) => `The "${pack.enLabel.toLowerCase()}" tool family is not enabled for this conversation, and its availability check did not complete. Contact the operator in the Fleet panel.`;
+  const GUARD_REASON_LOADING = "Tool family availability for this conversation is still loading; try again shortly.";
+
+  /**
+   * v0.7.4: tool name → owning pack, built once from DISCLOSURE_PACKS and
+   * filtered against what THIS build registered (service.registeredToolGroups):
+   * a family the operator switched off contributes no names, so its tools can
+   * never produce a misleading refusal reason. Core tools and unregistered
+   * names map to null — the guard never speaks for them.
+   */
+  const packByTool = new Map();
+  {
+    const registered = typeof service?.registeredToolGroups === "object" && service.registeredToolGroups !== null ? service.registeredToolGroups : {};
+    for (const pack of DISCLOSURE_PACKS) {
+      if (pack.id === "db" && registered.dbTools === false) continue;
+      for (const name of pack.tools) packByTool.set(name, pack);
+    }
+  }
+  const toolPackOf = (name) => (typeof name === "string" ? packByTool.get(name) ?? null : null);
+
+  /** Best-effort audit through the service's usage log; never throws. */
+  const recordGuardEvent = (kind, agentKey, command) => {
+    try {
+      void service?.usageLog?.record({ kind, agentKey: agentKey ?? null, connectionId: null, source: "guard", command });
+    } catch { /* the log is a decoration */ }
+  };
+
+  /**
+   * v0.7.4 execution-layer guard decision (design §6.1). Synchronous and
+   * NEVER throws: any internal failure warns and returns undefined, leaving
+   * the first door (the per-agent restriction) to decide alone. Returns a
+   * refusal reason string when the call must be denied, undefined otherwise.
+   * The decision order is fixed:
+   *   disposed → master switch → pack filter → standalone → host visibility
+   *   → gate present (session release state is the source of truth)
+   *   → gate absent (memory first, persisted read as fallback).
+   */
+  const guardDecision = (execution) => {
+    try {
+      if (disposed) return undefined;
+      if (!enabled()) return undefined;
+      const name = execution?.name;
+      const pack = toolPackOf(name);
+      if (pack === null) return undefined;
+      const agent = execution?.agent ?? null;
+      if (agent === null || agent === undefined) {
+        // No Agent: the host resolves an unscoped view and reaches the tool
+        // body. Default posture is allow + audit; the operator's strict
+        // switch ("chat-only tool calls") refuses on-demand families only —
+        // core tools are never restricted by it (B4-c).
+        if (!strictStandalone()) {
+          recordGuardEvent("standalone", null, name);
+          return undefined;
+        }
+        recordGuardEvent("standalone-denied", null, name);
+        return GUARD_REASON_CHAT_ONLY;
+      }
+      // The host already refuses this call for this agent (restricted or
+      // unregistered): stay silent so the model sees the neutral UNKNOWN_TOOL
+      // exactly as before (B1-a). `get` missing or throwing degrades to
+      // "not refused here" — the state checks below still apply.
+      if (typeof ctx?.tools?.get === "function") {
+        try {
+          if (ctx.tools.get(name, agent) === undefined) return undefined;
+        } catch { /* registry unavailable: fall through to the state check */ }
+      }
+      const sessionKey = normalizeDisclosureSessionId(agent.id);
+      if (sessionKey === "") return undefined;
+      if (agentGates.has(agent)) {
+        // Gate present: the SESSION RELEASE STATE is the decision source,
+        // not the disposer set (a missing disposer means released OR mount
+        // failure — only the state tells them apart).
+        const state = stateFor(sessionKey);
+        if (state.released.has(pack.id)) return undefined;
+        // Self-heal: re-mount whatever is still missing. NEVER enforceForAgent
+        // here — it returns early for an agent that already has a gate. The
+        // heal itself counts the failure when restrict throws again (B6), so
+        // no separate count is needed on this path.
+        restrictMissingForAgent(agent, sessionKey);
+        return guardReasonUnavailable(pack);
+      }
+      // Gate absent (plugin-reload window): memory first, persisted read as
+      // fallback. A read failure counts as "not released" (fail-closed).
+      let released = stateFor(sessionKey).released.has(pack.id);
+      if (!released) {
+        try {
+          const record = table.get(sessionKey);
+          released = Array.isArray(record?.released) && record.released.includes(pack.id);
+        } catch { /* read failure: treated as not released */ }
+      }
+      if (released) {
+        restrictMissingForAgent(agent, sessionKey);
+        return undefined;
+      }
+      // Not released anywhere: refuse with the loading reason and trigger a
+      // full enforce so the next call finds a gate. The enforce's own mount
+      // failures are counted there (B6).
+      void enforceForAgent(agent).catch(() => {});
+      return GUARD_REASON_LOADING;
+    } catch {
+      // never-throw: an internal error must not take the call down with it.
+      // The count has no session key to attach to here, so it goes through
+      // the service log only (describe() stays per-session).
+      try { console.warn("[dsh-ssh-fleet] disclosure: guard decision threw; leaving the call to the first door"); } catch { /* best-effort */ }
+      return undefined;
+    }
+  };
 
   const releasedFromStore = async (sessionKey) => {
     try {
@@ -353,16 +483,21 @@ export function initDisclosure({ ctx, service, table }) {
     }
   };
 
-  const restrictForAgent = (agent, names) => {
+  const restrictForAgent = (agent, names, sessionKey) => {
     const tools = agent?.ctx?.tools;
     if (tools === undefined || typeof tools.restrict !== "function") {
       console.warn("[dsh-ssh-fleet] disclosure: agent.ctx.tools missing or restrict unavailable"); // i18n-ignore
+      if (typeof sessionKey === "string" && sessionKey !== "") noteGateFailure(sessionKey);
       return null;
     }
     try {
       const disposer = tools.restrict({ deny: names });
             return typeof disposer === "function" ? disposer : null;
     } catch (error) {
+        // v0.7.4 (B6): a failed mount is no longer silent — count it per
+        // session key and warn, so describe() can surface the fail-open.
+        console.warn(`[dsh-ssh-fleet] disclosure: restrict threw for session ${sessionKey || "?"}: ${error instanceof Error ? error.message : String(error)}`); // i18n-ignore
+        if (typeof sessionKey === "string" && sessionKey !== "") noteGateFailure(sessionKey);
         return null;
     }
   };
@@ -389,7 +524,7 @@ export function initDisclosure({ ctx, service, table }) {
       if (state.released.has(pack.id) || gate.disposers.has(pack.id)) continue;
       const names = packDenyNames(agent, pack);
       if (names.length === 0) continue;
-      const disposer = restrictForAgent(agent, names);
+      const disposer = restrictForAgent(agent, names, sessionKey);
       if (disposer !== null) gate.disposers.set(pack.id, disposer);
     }
   };
@@ -415,7 +550,7 @@ export function initDisclosure({ ctx, service, table }) {
       if (state.released.has(pack.id)) continue;
       const names = packDenyNames(agent, pack);
       if (names.length === 0) continue;
-      const disposer = restrictForAgent(agent, names);
+      const disposer = restrictForAgent(agent, names, sessionKey);
       if (disposer !== null) gate.disposers.set(pack.id, disposer);
     }
     const persisted = await releasedFromStore(sessionKey);
@@ -563,11 +698,45 @@ export function initDisclosure({ ctx, service, table }) {
     } catch { /* best-effort */ }
   })();
 
+  /**
+   * v0.7.4: install the guard on the ROOT ctx (the plugin's own context —
+   * `ctx.tools.guard` registers a monotonic guard there, after pre-execute
+   * and approval, before dispatch). Installed LAST so every function it
+   * closes over is initialized. The whole installation is wrapped in
+   * try/catch: a failure here must never take the first door (restrict) down
+   * with it. Hosts without `tools.guard` fall back to a tools/pre-execute
+   * listener — NOTE that fallback is NOT monotonic (a later waterfall
+   * listener could flip the deny back); 0.3.0-rc.1 takes the guard() path.
+   */
+  let offGuard = null;
+  let offGuardFallback = null;
+  try {
+    if (typeof ctx?.tools?.guard === "function") {
+      const disposer = ctx.tools.guard((exec) => guardDecision(exec));
+      offGuard = typeof disposer === "function" ? disposer : null;
+    } else if (typeof ctx?.on === "function") {
+      const disposer = ctx.on("tools/pre-execute", (execution, next) => {
+        const denial = guardDecision(execution);
+        return denial === undefined
+          ? (typeof next === "function" ? next() : undefined)
+          : { kind: "deny", reason: denial };
+      });
+      offGuardFallback = typeof disposer === "function" ? disposer : null;
+    }
+  } catch (error) {
+    console.warn(`[dsh-ssh-fleet] disclosure: guard installation threw: ${error instanceof Error ? error.message : String(error)}`); // i18n-ignore
+    try { service?.usageLog?.record({ kind: "guard-install-failed", agentKey: null, connectionId: null, source: "guard" }); } catch { /* best-effort */ }
+  }
+
   return {
     SKILL_NAME,
     // The service re-arms a disposed controller when the master switch comes
     // back on (disclosureSet), instead of waiting for a plugin reload.
     get isDisposed() { return disposed; },
+    // v0.7.4: the guard decision, exposed read-only so the three approval
+    // gates can run the SAME function before they ask (B5b) — an operator
+    // must never approve a call the guard is about to refuse.
+    guardDecision,
     /** Panel read: gate state for one session (agent live or persisted only). */
     async describe(sessionId) {
       const sessionKey = normalizeDisclosureSessionId(sessionId);
@@ -578,6 +747,9 @@ export function initDisclosure({ ctx, service, table }) {
         autoRelease: autoRelease(),
         coreTools: [...CORE_TOOLS],
         suggestion: suggestionsBySession.get(sessionId) ?? [],
+        // v0.7.4 (B6): restriction-mount failures for this session, so a
+        // fail-open restriction is visible instead of silent.
+        gateFailures: gateFailures.get(sessionKey) ?? 0,
         packs: DISCLOSURE_PACKS.map((pack) => ({
           id: pack.id,
           zhLabel: pack.zhLabel,
@@ -624,6 +796,12 @@ export function initDisclosure({ ctx, service, table }) {
       } else if (action === "rehide") {
         const state = stateFor(sessionKey);
         for (const id of wanted) state.released.delete(id);
+        // v0.7.4 (B11): order matters — drop the state, re-mount the
+        // restrictions SYNCHRONOUSLY, and only then persist. The old order
+        // (persist first) left a window where the restriction was already
+        // lifted but the guard still read the stale released set and let the
+        // call through: both doors open at once.
+        for (const agent of agents) restrictMissingForAgent(agent, sessionKey);
         // Persist the narrowed set (full replace, not merge).
         try {
           const previous = table.get(sessionKey);
@@ -633,9 +811,6 @@ export function initDisclosure({ ctx, service, table }) {
             updatedAt: new Date().toISOString()
           });
         } catch { /* best-effort */ }
-        // Every live agent of the session needs the restriction re-applied
-        // (a boot-restored stale twin must not shadow the active one).
-        for (const agent of agents) restrictMissingForAgent(agent, sessionKey);
       } else {
         return { ok: false, error: "invalid-action" };
       }
@@ -643,6 +818,12 @@ export function initDisclosure({ ctx, service, table }) {
     },
     dispose() {
       if (disposed) return;
+      // v0.7.4 (B10): first line — the guard short-circuits on `disposed`
+      // even if a call is already in flight, and the explicit uninstalls
+      // below stop the guard from surviving this controller. Cordis does not
+      // dispose things held at controller level: without these two lines a
+      // master-switch off→on cycle would leave the OLD guard live with an
+      // empty agentGates, triggering ghost enforce runs (R11).
       disposed = true;
       for (const gate of liveGates) {
         for (const disposer of gate.disposers.values()) {
@@ -653,6 +834,12 @@ export function initDisclosure({ ctx, service, table }) {
       liveGates.clear();
       stateBySession.clear();
       suggestionsBySession.clear();
+      const staleGuard = offGuard;
+      const staleFallback = offGuardFallback;
+      offGuard = null;
+      offGuardFallback = null;
+      try { staleGuard?.(); } catch { /* ignore */ }
+      try { staleFallback?.(); } catch { /* ignore */ }
       try { offAgentCreated?.(); } catch { /* ignore */ }
       try { offSessionEvent?.(); } catch { /* ignore */ }
       try { offToolResult?.(); } catch { /* ignore */ }

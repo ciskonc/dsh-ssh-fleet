@@ -412,6 +412,11 @@ export const settingsRecordSchema = z.object({
   // the core-five/advanced-family split is the default posture of 0.5.0+.
   disclosureEnabled: z.boolean().optional(),
   disclosureAutoRelease: z.boolean().optional(),
+  // v0.7.4: "chat-only tool calls" (design §5.3). Absent means OFF — a
+  // record that predates the field keeps the pre-0.7.4 posture (standalone
+  // calls allowed + audited). The disclosure strip is the only write entry;
+  // agentSettingsSaveRequestSchema deliberately does not declare it.
+  disclosureStrictStandalone: z.boolean().optional(),
   // Borrowing (step two). allowBorrow defaults OFF (decision 32: 关). When it
   // flips off, every live borrow permission is gently revoked. The request
   // timeout bounds how long a borrower's call stays suspended on the panel's
@@ -522,6 +527,9 @@ export function loadSettingsRecord(record = {}) {
     defaultUsername: normalizeDefaultUsername(record.defaultUsername),
     disclosureEnabled: record.disclosureEnabled !== false,
     disclosureAutoRelease: record.disclosureAutoRelease !== false,
+    // v0.7.4: default OFF — the opposite direction of the two above on
+    // purpose (a pre-0.7.4 record must keep standalone calls allowed).
+    disclosureStrictStandalone: record.disclosureStrictStandalone === true,
     // v0.7.2: borrow reminders default ON. Like the disclosure switches this
     // reads `!== false`, NOT the `=== true` of allowBorrow below (which
     // defaults off): a record that predates the field, or a non-boolean,
@@ -946,6 +954,8 @@ export default class SshOpsService extends TypertRemoteService {
       // Progressive disclosure switches (goal ⑤): default enabled.
       this.disclosureEnabled = loaded.disclosureEnabled;
       this.disclosureAutoRelease = loaded.disclosureAutoRelease;
+      // v0.7.4: "chat-only tool calls", default off (see loadSettingsRecord).
+      this.disclosureStrictStandalone = loaded.disclosureStrictStandalone;
       // Borrowing switches (step two): OFF by default; the request timeout
       // bounds a borrower's suspension on the panel card.
       this.allowBorrow = loaded.allowBorrow;
@@ -3183,6 +3193,10 @@ export default class SshOpsService extends TypertRemoteService {
         // Progressive disclosure switches (goal ⑤); the panel mirrors them.
         disclosureEnabled: this.disclosureEnabled !== false,
         disclosureAutoRelease: this.disclosureAutoRelease !== false,
+        // v0.7.4: read-back only — the settings page does not render the
+        // switch (the disclosure strip owns it), but the reply declares it
+        // so the wire contract stays in sync (design §5.3).
+        disclosureStrictStandalone: this.disclosureStrictStandalone === true,
         // Borrowing switches (step two); the panel mirrors them.
         allowBorrow: this.allowBorrow === true,
         // v0.7.2: borrow reminders (default on) — `!== false`, see loadSettingsRecord.
@@ -3248,6 +3262,11 @@ export default class SshOpsService extends TypertRemoteService {
         defaultUsername: request.defaultUsername === undefined ? (previous.defaultUsername ?? defaultUsername ?? undefined) : (defaultUsername ?? undefined),
         disclosureEnabled: request.disclosureEnabled === undefined ? (previous.disclosureEnabled ?? true) : request.disclosureEnabled === true,
         disclosureAutoRelease: request.disclosureAutoRelease === undefined ? (previous.disclosureAutoRelease ?? true) : request.disclosureAutoRelease === true,
+        // v0.7.4: the save-request schema does NOT declare this key (the wire
+        // boundary strips undeclared request keys), so `request` never carries
+        // it here — the `...previous` spread above is what keeps the stored
+        // value alive across a settings-page save. The disclosure strip writes
+        // it through disclosureSet instead.
         // Absent keeps whatever is stored: a panel built before v0.7.2 never sends it.
         borrowReminders: request.borrowReminders === undefined ? (previous.borrowReminders ?? true) : request.borrowReminders === true,
         allowBorrow,
@@ -3268,6 +3287,10 @@ export default class SshOpsService extends TypertRemoteService {
     this.defaultUsername = loaded.defaultUsername;
     this.disclosureEnabled = loaded.disclosureEnabled;
     this.disclosureAutoRelease = loaded.disclosureAutoRelease;
+    // v0.7.4: the save request never carries the key (schema trade-off), but
+    // the reload re-reads the stored row — keeps the runtime field honest if
+    // the strip changed it in another window.
+    this.disclosureStrictStandalone = loaded.disclosureStrictStandalone;
     this.borrowReminders = loaded.borrowReminders;
     this.allowBorrow = loaded.allowBorrow;
     this.borrowRequestTimeoutMs = loaded.borrowRequestTimeoutMs;
@@ -3290,9 +3313,10 @@ export default class SshOpsService extends TypertRemoteService {
     const sessionId = typeof request.sessionId === "string" ? request.sessionId : "";
     let packs = [];
     let suggestion = [];
+    let described = null;
     if (controller !== undefined && controller !== null && sessionId !== "") {
       try {
-        const described = await controller.describe(sessionId);
+        described = await controller.describe(sessionId);
         packs = described.packs;
         suggestion = described.suggestion;
       } catch { /* storage hiccup: report switches only */ }
@@ -3302,6 +3326,9 @@ export default class SshOpsService extends TypertRemoteService {
       value: {
         disclosureEnabled: this.disclosureEnabled !== false,
         disclosureAutoRelease: this.disclosureAutoRelease !== false,
+        // v0.7.4: the strip mirrors both new fields (design §5.3).
+        disclosureStrictStandalone: this.disclosureStrictStandalone === true,
+        gateFailures: typeof described?.gateFailures === "number" ? described.gateFailures : 0,
         coreTools: [...CORE_TOOLS],
         packs,
         suggestion
@@ -3336,12 +3363,16 @@ export default class SshOpsService extends TypertRemoteService {
     const patch = {};
     if (request.disclosureEnabled !== undefined) patch.disclosureEnabled = request.disclosureEnabled === true;
     if (request.disclosureAutoRelease !== undefined) patch.disclosureAutoRelease = request.disclosureAutoRelease === true;
+    // v0.7.4: the disclosure strip is the ONLY write entry for the strict
+    // switch (agentSettingsSaveRequestSchema deliberately omits it).
+    if (request.disclosureStrictStandalone !== undefined) patch.disclosureStrictStandalone = request.disclosureStrictStandalone === true;
     if (Object.keys(patch).length > 0) {
       try {
         const saved = await this.patchSettingsRecord((previous) => ({ ...previous, ...patch, updatedAt: new Date().toISOString() }));
         const loaded = loadSettingsRecord(saved);
         this.disclosureEnabled = loaded.disclosureEnabled;
         this.disclosureAutoRelease = loaded.disclosureAutoRelease;
+        this.disclosureStrictStandalone = loaded.disclosureStrictStandalone;
       } catch (error) {
         return { ok: false, error: fail("disclosure-save-failed", error.message) };
       }

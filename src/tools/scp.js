@@ -4,7 +4,7 @@
  * routing as every other fleet tool (explicit connection_id, the caller's own
  * default, or a pinned one); a foreign connection answers borrow-required.
  */
-import { defineTool } from "@deepseek-ai/dsh-tools";
+import { defineTool } from "./define.js";
 import { agentKeyOf } from "../agent-scope.js";
 
 const SSH_TARGET_DESCRIPTION = "SSH ID. In a bound workspace, use its server (your own connection). Otherwise defaults to your own default connection (each agent has its own).";

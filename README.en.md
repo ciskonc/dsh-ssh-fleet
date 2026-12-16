@@ -8,7 +8,7 @@ Without it, agents share one connection: whoever switches servers drags everyone
 
 <p align="center">
   <a href="LICENSE"><img alt="GitHub license" src="https://img.shields.io/github/license/ciskonc/dsh-ssh-fleet"></a>
- <img alt="version" src="https://img.shields.io/badge/version-0.7.3-blue">
+ <img alt="version" src="https://img.shields.io/badge/version-0.7.4-blue">
   <a href="https://github.com/ciskonc/dsh-ssh-fleet"><img alt="GitHub last commit" src="https://img.shields.io/github/last-commit/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/issues"><img alt="GitHub issues" src="https://img.shields.io/github/issues/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/graphs/contributors"><img alt="GitHub contributors" src="https://img.shields.io/github/contributors/ciskonc/dsh-ssh-fleet"></a>
@@ -334,8 +334,8 @@ Environment variables are set on the DSH process itself and apply after a restar
 
 | Plugin version | Tested on DSH | Notes |
 | --- | --- | --- |
-| 0.7.3 | 0.2.2-rc.5, 0.3.0-rc.1 | Current version |
-| 0.7.2, 0.7.1 | 0.2.2-rc.5, 0.3.0-rc.1 | Previous version |
+| 0.7.4 | 0.2.2-rc.5, 0.3.0-rc.1 | Current version |
+| 0.7.3, 0.7.2 | 0.2.2-rc.5, 0.3.0-rc.1 | Previous version |
 | 0.6.4, 0.7.0 | 0.2.2-rc.5 | Earlier usable versions |
 | 0.6.0–0.6.3 | — | Do not use: reading terminal output failed on every call, and listing connections failed as a whole while a connection was borrowed |
 
@@ -355,6 +355,7 @@ Uploading and downloading large files in the browser only works when the web ver
 - The block list cannot be complete; any script or pipeline can hide a deletion. The trash and the backups can only soften the consequences, not guarantee that a deletion is caught.
 - Revoking a borrow does not close the database connections that agent opened. FTP and database connections are not tied to an agent either.
 - Deciding who a connection belongs to, and whether a server allows only one login at a time, relies on chat records and on the error text a server returns, so it can be wrong. A server written as an IP and the same server written as a domain name are not recognised as one machine.
+- Tool calls that do not come from a conversation (the host API layer) are not bound by the session's released families; use the "Chat-only tool calls" switch to restrict the on-demand families. Settings pages and global tool lists show every tool as a catalogue; what a conversation can actually use follows the families released for that conversation.
 
 ## Development
 

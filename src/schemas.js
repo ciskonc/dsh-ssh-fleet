@@ -196,6 +196,9 @@ export const agentSettingsResultSchema = resultSchema(z.object({
   // Progressive disclosure switches (goal ⑤); absent = older host build.
   disclosureEnabled: z.boolean().optional(),
   disclosureAutoRelease: z.boolean().optional(),
+  // v0.7.4: "chat-only tool calls" — read-back only here (the settings page
+  // does not render the switch; the disclosure strip owns the write path).
+  disclosureStrictStandalone: z.boolean().optional(),
   // Runtime-only read-backs (allowBorrow, borrowReminders, the three
   // timeouts, borrowPermissions, borrowRequests) are deliberately NOT declared
   // here: the host gateway passes results through unstripped, and a panel from
@@ -243,6 +246,11 @@ export const disclosureGetRequestSchema = z.object({
 export const disclosureGetResultSchema = resultSchema(z.object({
   disclosureEnabled: z.boolean(),
   disclosureAutoRelease: z.boolean(),
+  // v0.7.4: the "chat-only tool calls" switch and this session's count of
+  // restriction-mount failures (fail-visible, design B6). Both optional so
+  // an older panel keeps parsing a newer host's reply.
+  disclosureStrictStandalone: z.boolean().optional(),
+  gateFailures: z.number().int().nonnegative().optional(),
   coreTools: z.array(z.string()),
   packs: z.array(disclosurePackStateSchema),
   // Rule suggestions that were NOT auto-released (switch off): the panel
@@ -252,6 +260,10 @@ export const disclosureGetResultSchema = resultSchema(z.object({
 export const disclosureSetRequestSchema = z.object({
   disclosureEnabled: z.boolean().optional(),
   disclosureAutoRelease: z.boolean().optional(),
+  // v0.7.4: the disclosure strip is the ONLY write entry for this switch —
+  // agentSettingsSaveRequestSchema deliberately does NOT declare it, so a
+  // settings-page save can never double-write (design §5.3 schema trade-off).
+  disclosureStrictStandalone: z.boolean().optional(),
   sessionId: z.string().optional(),
   packs: z.array(z.string()).optional(),
   action: z.enum(["release", "rehide"]).optional()

@@ -1,7 +1,7 @@
 /**
  * Agent tools for SSH port forwarding.
  */
-import { defineTool } from "@deepseek-ai/dsh-tools";
+import { defineTool } from "./define.js";
 import { agentKeyOf } from "../agent-scope.js";
 
 const CONNECTION_ID_DESCRIPTION = "SSH ID from ssh_connect. Default: your own default connection (each agent has its own).";

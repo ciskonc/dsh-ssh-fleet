@@ -4,13 +4,14 @@
  * and only an operator "allow" lets the body run — as a reversible move to the
  * server trash (see src/trash.js) whenever the path is a simple literal.
  */
-import { defineTool } from "@deepseek-ai/dsh-tools";
+import { defineTool } from "./define.js";
 import { shellQuote } from "../safety.js";
 import { buildTrashCommand, parseSimpleDeleteCommand } from "../trash.js";
 import { agentKeyOf } from "../agent-scope.js";
 import { t } from "../i18n/core.js";
 import { posixLoginShell } from "../exec-cwd.js";
 import { askOperatorApproval } from "./ssh-session.js";
+import { toolHiddenForCaller, guardVerdict, recordHiddenToolProbe } from "./approval-gate.js";
 
 const SSH_TARGET_DESCRIPTION = "SSH ID. In a bound workspace, use its server (your own connection). Otherwise defaults to your own default connection (each agent has its own).";
 
@@ -33,7 +34,18 @@ export function registerSftpTools(ctx, service) {
   // hosts without an approval channel degrade to a structured blocked result,
   // never to a deletion.
   if (typeof ctx.on === "function") ctx.on("tools/pre-execute", (execution, next) => {
-    if (execution?.name !== "sftp_delete") return typeof next === "function" ? next() : undefined;
+    const proceed = () => (typeof next === "function" ? next() : undefined);
+    if (execution?.name !== "sftp_delete") return proceed();
+    // v0.7.4 two-stage verdict BEFORE any preview resolution (design §6.1):
+    // ① the host already refuses this call for this agent → audit + pass
+    //    through to the neutral UNKNOWN_TOOL, no card;
+    // ② the disclosure guard refuses it anyway → deny directly, no card.
+    if (toolHiddenForCaller(ctx, execution)) {
+      recordHiddenToolProbe(service, execution);
+      return proceed();
+    }
+    const denial = guardVerdict(service, execution);
+    if (denial !== undefined) return { kind: "deny", reason: denial };
     return (async () => {
       const agentKey = agentKeyOf(execution);
       let preview;

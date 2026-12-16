@@ -136,6 +136,20 @@ const payload = {
     assert.equal(stateOf("remote-ops").getAttribute("data-state"), "released", "the badge flips with the state");
     assert.equal(stateOf("remote-ops").textContent, "已放行", "a released family says so");
     assert.equal(stateOf("db").textContent, "未放行", "the other family is untouched");
+
+    // v0.7.4 (T11): the strict switch and the catalogue-calibre note render
+    // with stable anchors; flipping the switch writes through disclosureSet
+    // with the new key and nothing else.
+    const strictBox = document.querySelector("[data-dsh-ssh-fleet-disclosure-strict-standalone]");
+    assert.ok(strictBox, "the chat-only switch carries a stable anchor");
+    assert.equal(strictBox.checked, false, "the switch defaults off (payload omits the key)");
+    const note = document.querySelector("[data-dsh-ssh-fleet-disclosure-catalogue-note]");
+    assert.ok(note, "the catalogue-calibre note renders with its anchor");
+    assert.match(note.textContent, /目录口径/, "the note explains the catalogue calibre");
+    const strictCallsBefore = setCalls.length;
+    await act(async () => strictBox.click());
+    assert.equal(setCalls.length, strictCallsBefore + 1, "flipping the switch issues exactly one RPC");
+    assert.deepEqual(setCalls[setCalls.length - 1], { sessionId: "session-x", disclosureStrictStandalone: true }, "the RPC carries only the new key plus the session");
   } finally {
     if (root) await act(async () => root.unmount());
     dom.window.close();

@@ -12,7 +12,7 @@
  * client-side deadlines so the agent gets the specific message ("timed out
  * connecting…", "…cancelled") from the layer that knows what hung.
  */
-import { defineTool } from "@deepseek-ai/dsh-tools";
+import { defineTool } from "./define.js";
 import { backupSummary, pickSshConnectionId } from "../db-ops.js";
 import { agentKeyOf } from "../agent-scope.js";
 import { t } from "../i18n/core.js";
@@ -58,8 +58,14 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
     });
   }
 
-  const registerOperation = (options) => {
-    const definition = defineTool(options);
+  // v0.7.4 (S-1): callers pass an ALREADY-BUILT definition
+  // (`registerOperation(defineTool({ … }))`) so every tool name is a bare
+  // `defineTool({` literal in the build artifact — skillmcp's ownership scan
+  // matches that literal and previously missed all 13 variable-argument call
+  // sites. The `when` branch is kept verbatim but never activates on either
+  // host generation: it needs ctx.tools.resolve + ctx.tools.executable, which
+  // neither 0.3.0-rc.1's ToolsService nor the audited 0.2.x provides.
+  const registerOperation = (definition) => {
     if (!conditional) return ctx.tools.register(definition);
     deferredNames.add(definition.name);
     return ctx.tools.register(definition, { when });
@@ -174,7 +180,7 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
     }
   }));
 
-  registerOperation({
+  registerOperation(defineTool({
     name: "db_query",
     timeoutMs: DB_TOOL_TIMEOUT_MS,
     description: "Run read-only SQL on MySQL/PostgreSQL. Allows SELECT, SHOW, DESCRIBE, EXPLAIN and read-only WITH. Rejects writes, SELECT INTO, locking reads and modifying CTEs. Streams up to 200 rows. Use db_execute or db_tx_* for writes, db_run for Redis/MongoDB.",
@@ -206,9 +212,9 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       if (!result.ok) throw new Error(`db_query failed: ${result.error.message}`);
       return result.value;
     }
-  });
+  }));
 
-  registerOperation({
+  registerOperation(defineTool({
     name: "db_execute",
     timeoutMs: DB_TOOL_TIMEOUT_MS,
     description: "Write SQL on MySQL/PostgreSQL. DROP TABLE backs up and quarantines by rename. DROP DATABASE, TRUNCATE and SHUTDOWN are blocked after backup. Never retry or bypass those protections. Only the operator can finalize deletion in the database panel. Use db_run for Redis/MongoDB.",
@@ -280,9 +286,9 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       }
       return result.value;
     }
-  });
+  }));
 
-  registerOperation({
+  registerOperation(defineTool({
     name: "db_list_tables",
     timeoutMs: DB_TOOL_TIMEOUT_MS,
     description: "List tables in the current MySQL/PostgreSQL schema. For MongoDB collection counts use db_run with countDocuments.",
@@ -300,9 +306,9 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       if (!result.ok) throw new Error(`db_list_tables failed: ${result.error.message}`);
       return result.value;
     }
-  });
+  }));
 
-  registerOperation({
+  registerOperation(defineTool({
     name: "db_describe_table",
     timeoutMs: DB_TOOL_TIMEOUT_MS,
     description: "Describe a MySQL/PostgreSQL table: columns, indexes, foreign keys, estimated rows/size and MySQL CREATE TABLE DDL.",
@@ -389,9 +395,9 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       if (!result.ok) throw new Error(`db_describe_table failed: ${result.error.message}`);
       return result.value;
     }
-  });
+  }));
 
-  registerOperation({
+  registerOperation(defineTool({
     name: "db_preview",
     timeoutMs: DB_TOOL_TIMEOUT_MS,
     description: "Sample MySQL/PostgreSQL table rows with pagination. Returns columns, rows and a planner row-count estimate.",
@@ -430,9 +436,9 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       if (!result.ok) throw new Error(`db_preview failed: ${result.error.message}`);
       return result.value;
     }
-  });
+  }));
 
-  registerOperation({
+  registerOperation(defineTool({
     name: "db_explain",
     timeoutMs: DB_TOOL_TIMEOUT_MS,
     description: "Get a MySQL/PostgreSQL JSON execution plan for SELECT/WITH. Applies the db_query read-only gate.",
@@ -452,9 +458,9 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       if (!result.ok) throw new Error(`db_explain failed: ${result.error.message}`);
       return result.value;
     }
-  });
+  }));
 
-  registerOperation({
+  registerOperation(defineTool({
     name: "db_export",
     timeoutMs: DB_TOOL_TIMEOUT_MS,
     description: "Export read-only SELECT/WITH rows to CSV or JSON. Over SSH, writes a remote file retrievable by SFTP. Direct connections return small results inline.",
@@ -498,9 +504,9 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       if (!result.ok) throw new Error(`db_export failed: ${result.error.message}`);
       return result.value;
     }
-  });
+  }));
 
-  registerOperation({
+  registerOperation(defineTool({
     name: "db_tx_begin",
     timeoutMs: DB_TOOL_TIMEOUT_MS,
     description: "Start a dedicated MySQL/PostgreSQL transaction. Write and verify with db_tx_execute, then commit or roll back. Rolls back after 5 minutes idle.",
@@ -518,9 +524,9 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       if (!result.ok) throw new Error(`db_tx_begin failed: ${result.error.message}`);
       return result.value;
     }
-  });
+  }));
 
-  registerOperation({
+  registerOperation(defineTool({
     name: "db_tx_execute",
     timeoutMs: DB_TOOL_TIMEOUT_MS,
     description: "Run one statement in an open transaction. Verify changes with SELECT before committing. Blocks DROP, TRUNCATE and SHUTDOWN.",
@@ -558,9 +564,9 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       if (!result.ok) throw new Error(`db_tx_execute failed: ${result.error.message}`);
       return result.value;
     }
-  });
+  }));
 
-  registerOperation({
+  registerOperation(defineTool({
     name: "db_tx_commit",
     timeoutMs: DB_TOOL_TIMEOUT_MS,
     description: "Commit an open transaction only after verifying changes with db_tx_execute.",
@@ -574,9 +580,9 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       if (!result.ok) throw new Error(`db_tx_commit failed: ${result.error.message}`);
       return result.value;
     }
-  });
+  }));
 
-  registerOperation({
+  registerOperation(defineTool({
     name: "db_tx_rollback",
     timeoutMs: DB_TOOL_TIMEOUT_MS,
     description: "Roll back an open transaction and undo its changes.",
@@ -590,9 +596,9 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       if (!result.ok) throw new Error(`db_tx_rollback failed: ${result.error.message}`);
       return result.value;
     }
-  });
+  }));
 
-  registerOperation({
+  registerOperation(defineTool({
     name: "db_run",
     timeoutMs: DB_TOOL_TIMEOUT_MS,
     description: "Run Redis commands ({command,args}) or MongoDB collection operations ({collection,operation,filter,document,update,options}). For SQL use db_query or db_execute.",
@@ -624,9 +630,9 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       if (!result.ok) throw new Error(`db_run failed: ${result.error.message}`);
       return result.value;
     }
-  });
+  }));
 
-  registerOperation({
+  registerOperation(defineTool({
     name: "db_disconnect",
     timeoutMs: DB_TOOL_TIMEOUT_MS,
     description: "Close an open database connection when finished.",
@@ -642,5 +648,5 @@ export function registerDbTools(ctx, service, { onDemand = false } = {}) {
       if (!result.ok) throw new Error(`db_disconnect failed: ${result.error.message}`);
       return result.value;
     }
-  });
+  }));
 }

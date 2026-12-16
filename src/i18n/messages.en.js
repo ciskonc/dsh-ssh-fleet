@@ -48,6 +48,11 @@ export const en = {
   "渐进式披露控制器不可用。": "The progressive disclosure controller is unavailable.",
   "工具族按需加载": "On-demand tool families",
   "首条消息自动放行": "Auto-release on the first message",
+  // ── v0.7.4: chat-only switch + catalogue-calibre note (design C-S3) ──
+  "仅对话内可调用": "Chat-only tool calls",
+  "开启后，按需工具族（文件传输 / 远程运维 / 数据库）只接受对话内 Agent 的调用；不经对话的调用会被拒绝并记入使用日志。核心 SSH 工具（含 ssh_exec）不受影响。": "When on, the on-demand tool families (file transfer / remote ops / database) accept calls made inside a conversation only; calls that do not come from a conversation are refused and logged. Core SSH tools (including ssh_exec) are not affected.",
+  "设置页与全局工具清单会列出全部工具，那是目录口径；对话里实际能用哪些，以本会话的放行为准。": "Settings pages and global tool lists show every tool as a catalogue; what a conversation can actually use follows the families released for that conversation.",
+  "关闭「工具族按需加载」总开关会同时撤除该复核：全部工具族对所有对话可见，且限制挂载失败时不再有第二道门。": "Switching off \"On-demand tool families\" also removes this re-check: every family becomes visible to every conversation, and a failed restriction mount no longer has a second door.",
   "未放行": "Not released",
   "已放行": "Released",
   "放行": "Release",

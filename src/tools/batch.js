@@ -6,7 +6,7 @@
  * could hit every connected server at once (observed: one named server
  * requested, every open connection upgraded).
  */
-import { defineTool } from "@deepseek-ai/dsh-tools";
+import { defineTool } from "./define.js";
 import { t } from "../i18n/core.js";
 
 export function registerBatchTools(ctx, service) {

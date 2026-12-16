@@ -1,4 +1,4 @@
-import { defineTool } from "@deepseek-ai/dsh-tools";
+import { defineTool } from "./define.js";
 
 /**
  * Agent tools for the FTP protocol family. FTP servers accept parallel

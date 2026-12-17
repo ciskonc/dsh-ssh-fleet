@@ -8,7 +8,7 @@ Without it, agents share one connection: whoever switches servers drags everyone
 
 <p align="center">
   <a href="LICENSE"><img alt="GitHub license" src="https://img.shields.io/github/license/ciskonc/dsh-ssh-fleet"></a>
- <img alt="version" src="https://img.shields.io/badge/version-0.7.4-blue">
+ <img alt="version" src="https://img.shields.io/badge/version-0.7.5-blue">
   <a href="https://github.com/ciskonc/dsh-ssh-fleet"><img alt="GitHub last commit" src="https://img.shields.io/github/last-commit/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/issues"><img alt="GitHub issues" src="https://img.shields.io/github/issues/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/graphs/contributors"><img alt="GitHub contributors" src="https://img.shields.io/github/contributors/ciskonc/dsh-ssh-fleet"></a>
@@ -291,7 +291,7 @@ Look at the right panel: a borrow request is waiting for you to click "Approve" 
 
 **After a plugin restart the agent no longer recognises its old connection.**
 
-Connections the agent opened before the restart belong to no chat now, and the panel shows "Ownership pending confirmation". Click it and confirm which chat the connection belongs to; only then can the agent keep using it.
+Nothing gets stuck: after a restart every connection is gone and the ownership records are cleared automatically — any agent with "AI auto-connect" enabled can re-bind your saved servers right away, with no panel confirmation needed. If you would rather not let a chat's agent use these servers, turn off its "AI auto-connect" switch or delete the saved resource.
 
 **I approved a deletion and now I want the file back.**
 
@@ -334,8 +334,8 @@ Environment variables are set on the DSH process itself and apply after a restar
 
 | Plugin version | Tested on DSH | Notes |
 | --- | --- | --- |
-| 0.7.4 | 0.2.2-rc.5, 0.3.0-rc.1 | Current version |
-| 0.7.3, 0.7.2 | 0.2.2-rc.5, 0.3.0-rc.1 | Previous version |
+| 0.7.5 | 0.2.2-rc.5, 0.3.0-rc.1 | Current version |
+| 0.7.4, 0.7.3, 0.7.2 | 0.2.2-rc.5, 0.3.0-rc.1 | Previous version |
 | 0.6.4, 0.7.0 | 0.2.2-rc.5 | Earlier usable versions |
 | 0.6.0–0.6.3 | — | Do not use: reading terminal output failed on every call, and listing connections failed as a whole while a connection was borrowed |
 

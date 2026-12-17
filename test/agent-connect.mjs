@@ -370,37 +370,40 @@ function connection(id, overrides = {}) {
   assert.equal(failedPty.agentScope().defaultConnectionOf("agent-x"), undefined, "a failed connect leaves no default behind");
 }
 
-// ── ownership-unconfirmed: a way out, with the operator's connection id ─────
+// ── restart auto-clear (0.7.5): after boot's clear any agent re-binds ────────
 {
-  // staleOwnership hit (decision 5): an agent may not re-bind a profile whose
-  // pre-restart ownership is unconfirmed. The error must carry the guidance
-  // (the 归属待确认 card) and — when the operator has a live connection to
-  // that server — its connection id, so the agent can borrow instead of
-  // deadlocking on a wall with no next move (0.6.2).
+  // Decision 5 as revised on 2026-12-17: boot clears the persisted ownership
+  // table and `staleOwnership` stays empty, so after a restart no agent is
+  // ever refused with ownership-unconfirmed — same owner key or a stranger's.
+  // (The gate branch itself is inert lazy code; the init-clear case in
+  // test/reminders-health.mjs pins that boot never repopulates the map.)
   const profileId = "11111111-1111-1111-1111-111111111111";
-  const stale = new Map([[profileId, { ownerKey: "agent-old", at: "2026-12-01T00:00:00.000Z" }]]);
 
+  // Same-key re-bind: the pre-restart owner may reconnect right away.
   const withLive = makeService({
     agentAutoConnect: true,
     connections: [["conn-live1", connection("conn-live1", { profileId })]]
   });
-  withLive.staleOwnership = new Map(stale);
-  const liveHit = await withLive.agentConnectProfile({ resource: "dev", agentKey: "agent-new" });
-  assert.equal(liveHit.ok, false);
-  assert.equal(liveHit.error.code, "ownership-unconfirmed");
-  assert.match(liveHit.error.message, /connection_id: "/, "the guidance names the borrowable connection_id");
-  assert.match(liveHit.error.message, /归属待确认/);
-  assert.match(liveHit.error.message, /conn-live1/, "with a live connection the message carries the id itself");
-  assert.equal(liveHit.staleOwnerKey, "agent-old");
+  withLive.profileConnect = async () => {
+    withLive.connections.set("new-same", connection("new-same", { profileId, sessions: new Set() }));
+    return { ok: true, value: { connectionId: "new-same", host: "dev.example.test", port: 22, username: "deploy" } };
+  };
+  withLive.openSession = async () => ({ ok: true, value: { sessionId: "s-same" } });
+  const sameKey = await withLive.agentConnectProfile({ resource: "dev", agentKey: "agent-new" });
+  assert.equal(sameKey.ok, true, "after the boot clear the pre-restart owner re-binds without a gate");
+  assert.notEqual(sameKey.error?.code, "ownership-unconfirmed");
 
+  // Stranger-key re-bind: a different agent may bind the profile too — the
+  // old wall (归属待确认) is gone by design since v0.7.5.
   const withoutLive = makeService({ agentAutoConnect: true });
-  withoutLive.staleOwnership = new Map(stale);
-  const noLiveHit = await withoutLive.agentConnectProfile({ resource: "dev", agentKey: "agent-new" });
-  assert.equal(noLiveHit.ok, false);
-  assert.equal(noLiveHit.error.code, "ownership-unconfirmed");
-  assert.match(noLiveHit.error.message, /归属待确认/);
-  assert.match(noLiveHit.error.message, /操作者当前没有开着该服务器的连接/, "no live connection: the message says so explicitly");
-  assert.doesNotMatch(noLiveHit.error.message, /connection_id: "/, "nothing to borrow: no connection id is named");
+  withoutLive.profileConnect = async () => {
+    withoutLive.connections.set("new-stranger", connection("new-stranger", { profileId, sessions: new Set() }));
+    return { ok: true, value: { connectionId: "new-stranger", host: "dev.example.test", port: 22, username: "deploy" } };
+  };
+  withoutLive.openSession = async () => ({ ok: true, value: { sessionId: "s-stranger" } });
+  const stranger = await withoutLive.agentConnectProfile({ resource: "dev", agentKey: "agent-new" });
+  assert.equal(stranger.ok, true, "a stranger agent binds the profile right after a restart");
+  assert.notEqual(stranger.error?.code, "ownership-unconfirmed");
 }
 
 // ── agent tool contract: output schemas accept the real service literals ────

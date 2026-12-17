@@ -341,11 +341,14 @@ export const knownHostDomainSpec = defineDomain({
   }
 });
 
-// Restart semantics (step two F, decision 5): when the plugin reloads, its
-// in-memory ownership dies with it, but the operator must confirm who owns
-// what before an agent may re-bind a profile connection. Persisted at connect
-// time (profileId → owner), read back at boot into `staleOwnership`, and
-// cleared per profile by the panel's ownershipConfirm.
+// Restart semantics (step two F, decision 5; revised 2026-12-17): when the
+// plugin reloads, its in-memory ownership dies with it — and so does the
+// persisted record: boot now clears the table instead of reading it back into
+// `staleOwnership`, so any agent may re-bind a saved server right after a
+// restart (the operator made this call: every physical connection is gone
+// after a restart, so there is nothing left for a confirm gate to protect).
+// The record is still written at connect time as runtime bookkeeping; it is
+// simply wiped on the next boot.
 const ownershipRecordSchema = z.object({
   ownerKey: z.string(),
   at: z.string()
@@ -791,8 +794,10 @@ export default class SshOpsService extends TypertRemoteService {
   ownershipTable = null;
   /**
    * Profile connections whose agent owner died with the previous plugin
-   * instance (restart semantics, decision 5). Until the operator confirms a
-   * profile in the panel, an agent may not re-bind it. profileId → {ownerKey, at}.
+   * instance (restart semantics, decision 5). Kept for the panel's confirm
+   * surface, but since v0.7.5 boot clears the persisted ownership table and
+   * never repopulates this map — the gate below is inert by design: after a
+   * restart any agent may re-bind a saved server directly. profileId → {ownerKey, at}.
    */
   staleOwnership = new Map();
   /** Usage-log durable half (step two G); null until [Service.init]. */
@@ -1001,21 +1006,22 @@ export default class SshOpsService extends TypertRemoteService {
     } catch (error) {
       this.log?.(`progressive disclosure unavailable: ${error instanceof Error ? error.message : String(error)}`);
     }
-    // Restart semantics (step two F): read back which profile connections had
-    // an agent owner when the plugin last ran. Until the operator confirms
-    // each one in the panel, an agent may not re-bind that profile. Storage
-    // trouble degrades to "no stale records": the gate simply stays open.
+    // Restart semantics (step two F, revised 2026-12-17): clear the persisted
+    // ownership table instead of reading it back. Every physical connection is
+    // gone after a restart, so the operator's ruling (c) is that any agent may
+    // re-bind a saved server right away — `staleOwnership` stays empty and the
+    // confirm gate below never fires. Storage trouble degrades to "nothing to
+    // clear": same as before, the gate simply stays open.
     try {
       const ownershipDomain = await this.ctx.storageDomain.open(ownershipDomainSpec);
       this.ownershipTable = ownershipDomain.table("ownership");
       this.ctx.effect(() => () => ownershipDomain.close(), "ssh-fleet: ownership domain close");
-      for (const [profileId, record] of await this.ownershipTable.entries()) {
-        if (typeof record?.ownerKey === "string" && record.ownerKey !== "") {
-          this.staleOwnership.set(profileId, { ownerKey: record.ownerKey, at: record.at });
-        }
+      let cleared = 0;
+      for (const [profileId] of await this.ownershipTable.entries()) {
+        try { await this.ownershipTable.delete(profileId); cleared += 1; } catch { /* best effort per row */ }
       }
-      if (this.staleOwnership.size > 0) {
-        this.log?.(`borrow ownership: ${this.staleOwnership.size} profile connection(s) await operator confirmation after restart`);
+      if (cleared > 0) {
+        this.log?.(`borrow ownership: cleared ${cleared} persisted record(s) at boot; agents may re-bind saved servers without confirmation`);
       }
     } catch (error) {
       this.log?.(`borrow ownership persistence unavailable: ${error instanceof Error ? error.message : String(error)}`);
@@ -3025,6 +3031,11 @@ export default class SshOpsService extends TypertRemoteService {
       // transport keeps running; deletion only forgets future quick-connect.
       await Promise.all([...Object.values(refs), ...Array.from({ length: 8 }, (_, index) => [profileJumpPasswordRef(request.profileId, index), profileJumpPrivateKeyRef(request.profileId, index), profileJumpPassphraseRef(request.profileId, index)]).flat()].map(async (ref) => await this.ctx.credentials.unset(credentialRef(ref))));
       await table.delete(request.profileId);
+      // The ownership record keys on profileId; without this it would outlive
+      // the resource as ghost data (0.7.5 搭车小修). Best effort — a failed
+      // delete only leaves a row that boot clears anyway.
+      try { await this.ownershipTable?.delete(request.profileId); } catch {}
+      this.staleOwnership?.delete(request.profileId);
       // A remote-workspace binding without its resource is unmanageable: the
       // editor only lists bindings of an existing resource, so an orphan row
       // would linger forever. Deleting the resource deletes its bindings.
@@ -3050,6 +3061,11 @@ export default class SshOpsService extends TypertRemoteService {
     try {
       const targets = [...this.connections.values()].filter((connection) => connection.profileId === request.profileId);
       for (const record of targets) await this.disconnect({ connectionId: record.id });
+      // Disconnecting every live connection for a profile also retires its
+      // persisted ownership record (0.7.5 搭车小修): no connection remains to
+      // own, so the row would otherwise linger as ghost data. Best effort.
+      try { await this.ownershipTable?.delete(request.profileId); } catch {}
+      this.staleOwnership?.delete(request.profileId);
       return { ok: true, value: { disconnected: targets.length } };
     } catch (error) {
       return { ok: false, error: fail("profile-disconnect-failed", error.message) };
@@ -3573,12 +3589,11 @@ export default class SshOpsService extends TypertRemoteService {
       return { ok: false, error: fail("profile-list-failed", error.message) };
     }
     if (!resolved.ok) return { ok: false, error: fail(resolved.code, resolved.message) };
-    // Restart semantics (decision 5): this profile had an agent owner when
-    // the plugin last ran. Until the operator confirms the ownership in the
-    // panel, an agent may not re-bind it — not by reusing (never happens for
-    // agents anyway) and not by opening a fresh connection under the same
-    // profile, which on a single-session host would collide with the orphan
-    // session the previous instance left behind.
+    // Restart semantics (decision 5; revised 2026-12-17): inert by design.
+    // Boot now clears the persisted ownership table and never repopulates
+    // `staleOwnership`, so this branch is unreachable after a restart — kept
+    // only as lazy code for the panel's confirm surface (v0.7.5: 归属重启自动
+    // 清除，闸不再触发). Do not delete without updating the design doc.
     if (isAgentKey(agentKey) && this.staleOwnership?.has(resolved.profileId)) {
       const stale = this.staleOwnership?.get(resolved.profileId);
       // Guidance, not just a wall (0.6.2: the qwen-strata deadlock showed an
@@ -3588,7 +3603,7 @@ export default class SshOpsService extends TypertRemoteService {
       const live = [...this.connections.values()].find((connection) => connection.profileId === resolved.profileId);
       const liveLine = live
         ? t(`操作者已开着该服务器的连接：${this.shortConnectionLabel(live.id)}（id: ${live.id}）。不必新建：在 ssh_exec / scp_upload 等调用里直接带 connection_id: "${live.id}" 即可借用（操作者批准后可用）。`)
-        : t("操作者当前没有开着该服务器的连接；请操作者在 SSH 面板确认归属（或手动连接一次），然后重试。");
+        : t("操作者当前没有开着该服务器的连接；重启后归属会自动清除，可直接重试 ssh_connect_profile。");
       return { ok: false, error: fail("ownership-unconfirmed", [
         t(`服务器「${resolved.name}」在上次插件重启前由某个 Agent 建立连接，归属待操作者确认，暂时无法绑定为自己的默认连接。`),
         t("出路（任选其一）："),
@@ -3628,10 +3643,10 @@ export default class SshOpsService extends TypertRemoteService {
     // The calling agent owns the new connection and it becomes its default.
     if (isAgentKey(agentKey)) {
       this.agentScope().setDefaultConnection(agentKey, connectionId);
-      // Persist the ownership (step two F): after a plugin restart this
-      // profile must go through the operator's confirm gate before an agent
-      // may re-bind it. Written at connect time — the unload path is a
-      // synchronous cleanup and cannot await storage.
+      // Persist the ownership (step two F; revised 2026-12-17): runtime
+      // bookkeeping only — boot clears this table, so the record never gates
+      // a re-bind after a restart anymore. Written at connect time — the
+      // unload path is a synchronous cleanup and cannot await storage.
       try {
         await this.ownershipTable?.put(resolved.profileId, { ownerKey: agentKey, at: new Date().toISOString() });
       } catch { /* best effort: a failed record only skips the confirm gate */ }

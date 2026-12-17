@@ -12,10 +12,12 @@
  *   SURVIVE the outage (S10);
  * - reconnection stamps the surviving permissions (panel shows the
  *   re-anchor) and the ledger carries the stamp;
- * - restart semantics (decision 5): an agent-owned profile connection is
- *   persisted at connect time, an agent cannot re-bind it after a restart
- *   until the operator confirms, the owner's own teardown retires the
- *   record, and ownershipConfirm clears single/all pending confirmations.
+ * - restart semantics (decision 5, revised 2026-12-17): an agent-owned
+ *   profile connection is still persisted at connect time as runtime
+ *   bookkeeping, but boot clears the table — any agent may re-bind a saved
+ *   server right after a restart, the owner's own teardown retires the
+ *   record, and ownershipConfirm (kept for the panel's confirm surface)
+ *   clears single/all pending confirmations.
  */
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
@@ -23,6 +25,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import SshOpsService from "../src/index.js";
 import { BORROW_REMINDER_SOURCE_KIND, ownershipDomainSpec } from "../src/index.js";
+import { createUsageLog } from "../src/usage-log.js";
 
 const OWNER = "owner-session-0001";
 const SUB = "sub-owner-0001";
@@ -207,23 +210,27 @@ function makeRemindersService({ registry = null, stale = [], timeoutMs = 60_000 
   assert.equal(scope.rawPermissionOf("other-agent-1", CONN).reconnectedAt, null, "pending records are not stamped");
 }
 
-// ── restart semantics: agents cannot re-bind a stale profile ──────────────────
+// ── restart semantics (0.7.5): after boot's clear, any agent re-binds freely ──
 {
-  const service = makeRemindersService({ stale: [[PROFILE, { ownerKey: OWNER, at: "2026-12-01T00:00:00.000Z" }]] });
+  // Decision 5 as revised on 2026-12-17: boot clears the persisted table and
+  // never repopulates `staleOwnership`, so after a restart NO agent is ever
+  // refused with ownership-unconfirmed — same owner key or a stranger's.
+  // (The gate branch itself is inert lazy code; the init-clear case below is
+  // what makes it unreachable on the real boot path.)
+  const service = makeRemindersService(); // stale: [] — the post-boot state
   service.profileConnect = async () => ({ ok: true, value: { connectionId: "conn-new-1", host: "192.168.5.101", port: 22, username: "gamer" } });
-
-  const refused = await service.agentConnectProfile({ resource: PROFILE, agentKey: STRANGER });
-  assert.equal(refused.ok, false, "an agent cannot re-bind a stale profile");
-  assert.equal(refused.error.code, "ownership-unconfirmed");
-  assert.equal(refused.staleOwnerKey, OWNER, "the refusal carries the stale owner for the panel");
-  assert.equal(service.ownershipCalls.put.length, 0, "no ownership record was written by the refusal path");
-
-  // The panel path (no agentKey) is not gated.
   service.openSession = async () => ({ ok: true, value: {} });
   service.connections.set("conn-new-1", connection("conn-new-1", { profileId: PROFILE }));
+
+  const reconnected = await service.agentConnectProfile({ resource: PROFILE, agentKey: STRANGER });
+  assert.equal(reconnected.ok, true, "after the boot clear any agent re-binds the profile");
+  assert.notEqual(reconnected.error?.code, "ownership-unconfirmed", "the ownership-unconfirmed wall is gone by design");
+
+  // The panel path (no agentKey) connects as before and writes no record.
+  const putsBefore = service.ownershipCalls.put.length;
   const panelConnect = await service.agentConnectProfile({ resource: PROFILE });
   assert.equal(panelConnect.ok, true, "the operator connects without the confirm gate");
-  assert.equal(service.ownershipCalls.put.length, 0, "a panel connect writes no agent ownership record");
+  assert.equal(service.ownershipCalls.put.length, putsBefore, "a panel connect writes no agent ownership record");
 }
 
 // ── restart semantics: a successful agent connect persists the ownership ──────
@@ -239,10 +246,10 @@ function makeRemindersService({ registry = null, stale = [], timeoutMs = 60_000 
   assert.deepEqual(service.ownershipCalls.put[0][0], PROFILE);
   assert.equal(service.ownershipCalls.put[0][1].ownerKey, STRANGER);
   assert.equal(service.agentScope().ownerOf("conn-new-2"), STRANGER, "the agent owns the new connection");
-  // And with the record present, the NEXT instance would gate this profile.
-  service.staleOwnership.set(PROFILE, service.ownershipCalls.put[0][1]);
+  // Since v0.7.5 the record is runtime bookkeeping only: boot clears it, so a
+  // stranger's re-bind after the next restart is never gated (empty map).
   const regated = await service.agentConnectProfile({ resource: PROFILE, agentKey: "another-agent-1" });
-  assert.equal(regated.ok, false, "the persisted record gates the next restart's re-bind");
+  assert.equal(regated.ok, true, "the persisted record no longer gates the next restart's re-bind");
 }
 
 // ── the owner's own teardown retires the record ───────────────────────────────
@@ -318,10 +325,73 @@ function makeRemindersService({ registry = null, stale = [], timeoutMs = 60_000 
   assert.ok(rows[0].staleOwnerLabel.includes(OWNER.slice(-8).replace("#", "agent-")), "the stale owner is shown with the short agent label");
 }
 
-// ── the ownership domain spec is registered for the boot read-back ────────────
+// ── the ownership domain spec is registered for the boot clear ────────────────
 {
   assert.equal(ownershipDomainSpec.name, "ssh_fleet_borrow_ownership");
   assert.ok(ownershipDomainSpec.tables.ownership, "the ownership table exists");
+}
+
+// ── boot clears the persisted ownership table (0.7.5 restart auto-clear) ──────
+{
+  // The real Service.init against a storage stub holding two stale records:
+  // after boot the table is empty and `staleOwnership` stays empty, so no
+  // agent ever meets the ownership-unconfirmed wall after a restart.
+  const { Service } = await import("@deepseek-ai/cordis");
+  const stored = new Map([
+    ["profile-x", { ownerKey: OWNER, at: "2026-12-01T00:00:00.000Z" }],
+    ["profile-y", { ownerKey: SUB, at: "2026-12-01T00:01:00.000Z" }]
+  ]);
+  const table = {
+    get: (id) => stored.get(id),
+    put: (id, record) => { stored.set(id, record); },
+    delete: (id) => { stored.delete(id); },
+    entries: () => [...stored.entries()]
+  };
+  const service = Object.create(SshOpsService.prototype);
+  service.config = {};
+  // Field initializers (staleOwnership, usageLog, …) only run in the real
+  // constructor; on a prototype shell seed the ones init touches.
+  service.staleOwnership = new Map();
+  service.usageLog = createUsageLog();
+  service.ctx = {
+    effect() {},
+    inject() {},
+    storageDomain: { async open(spec) {
+      return { close() {}, table: () => spec === ownershipDomainSpec ? table : { get: () => undefined, put: async () => {}, delete: async () => {}, entries: () => [] } };
+    } },
+    tools: { register() {} }
+  };
+  await service[Service.init]();
+  assert.equal(stored.size, 0, "boot cleared every persisted ownership record");
+  assert.equal(service.staleOwnership.size, 0, "`staleOwnership` stays empty after boot — the gate never fires");
+  const pending = service.ownershipPendingList();
+  assert.equal(pending.ok, true);
+  assert.equal(pending.value.pending.length, 0, "the panel's confirm card has nothing to show after a restart");
+}
+
+// ── profileDelete / profileDisconnect retire the ownership record (搭车小修) ───
+{
+  const service = makeRemindersService({ stale: [[PROFILE, { ownerKey: OWNER, at: "2026-12-01T00:00:00.000Z" }]] });
+  service.requireProfileTable = () => ({
+    get: (id) => id === PROFILE ? { profileId: PROFILE, name: "manjaro-test" } : undefined,
+    delete: async () => {}
+  });
+  service.ctx = { credentials: { async unset() {} } };
+
+  const deleted = await service.profileDelete({ profileId: PROFILE });
+  assert.equal(deleted.ok, true);
+  assert.equal(deleted.value.deleted, true);
+  assert.ok(service.ownershipCalls.deleted.includes(PROFILE), "profileDelete retires the persisted ownership record");
+  assert.equal(service.staleOwnership.has(PROFILE), false, "and drops it from the in-memory gate map");
+
+  const service2 = makeRemindersService({ stale: [[PROFILE, { ownerKey: OWNER, at: "2026-12-01T00:00:00.000Z" }]] });
+  service2.connections.set(CONN, connection(CONN, { profileId: PROFILE }));
+  service2.disconnect = async () => ({ ok: true, value: { disconnected: true } });
+  const disconnected = await service2.profileDisconnect({ profileId: PROFILE });
+  assert.equal(disconnected.ok, true);
+  assert.equal(disconnected.value.disconnected, 1);
+  assert.ok(service2.ownershipCalls.deleted.includes(PROFILE), "profileDisconnect retires the persisted ownership record");
+  assert.equal(service2.staleOwnership.has(PROFILE), false, "and drops it from the in-memory gate map");
 }
 
 // ── source admission sentinel: the retired `plugin` wrapper may not return ────

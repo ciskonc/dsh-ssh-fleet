@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="GitHub license" src="https://img.shields.io/github/license/ciskonc/dsh-ssh-fleet"></a>
- <img alt="version" src="https://img.shields.io/badge/version-0.7.4-blue">
+ <img alt="version" src="https://img.shields.io/badge/version-0.7.5-blue">
   <a href="https://github.com/ciskonc/dsh-ssh-fleet"><img alt="GitHub last commit" src="https://img.shields.io/github/last-commit/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/issues"><img alt="GitHub issues" src="https://img.shields.io/github/issues/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/graphs/contributors"><img alt="GitHub contributors" src="https://img.shields.io/github/contributors/ciskonc/dsh-ssh-fleet"></a>
@@ -291,7 +291,7 @@ Agent 发出的命令碰到下面 8 类收不回来的操作时不会直接跑�
 
 **重启插件以后，Agent 不认原来的连接了。**
 
-重启前 Agent 建立的连接没了主人，面板上出现「归属待确认」。点一下，确认这条连接归哪个对话，Agent 才能继续用它。
+不会卡住：重启后所有连接都会断开，归属记录也自动清除——任何开了「AI 自动连接」的 Agent 可以直接重新绑定你保存过的服务器，不需要在面板确认。如果你不希望某个对话的 Agent 用这些服务器，关掉它的「AI 自动连接」开关，或删掉对应的已保存资源。
 
 **批准删除以后想找回文件。**
 
@@ -334,8 +334,8 @@ Agent 发出的命令碰到下面 8 类收不回来的操作时不会直接跑�
 
 | 插件版本 | 实测 DSH 版本 | 说明 |
 | --- | --- | --- |
-| 0.7.4 | 0.2.2-rc.5、0.3.0-rc.1 | 当前版本 |
-| 0.7.3、0.7.2 | 0.2.2-rc.5、0.3.0-rc.1 | 上一版本 |
+| 0.7.5 | 0.2.2-rc.5、0.3.0-rc.1 | 当前版本 |
+| 0.7.4、0.7.3、0.7.2 | 0.2.2-rc.5、0.3.0-rc.1 | 上一版本 |
 | 0.6.4、0.7.0 | 0.2.2-rc.5 | 更早的可用版本 |
 | 0.6.0–0.6.3 | — | 别用：读终端输出每次都失败，连接被借用时列连接也整次失败 |
 

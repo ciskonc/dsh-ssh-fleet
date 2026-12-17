@@ -1067,7 +1067,7 @@ export const en = {
   "出路（任选其一）：": "Ways out (pick either):",
   "1. 请操作者在 SSH 面板的「归属待确认」卡片点「确认归属」，然后重试 ssh_connect_profile \"${name}\"。": "1. Ask the operator to click \"Confirm ownership\" on the SSH panel's ownership-pending card, then retry ssh_connect_profile \"${name}\".",
   "操作者已开着该服务器的连接：${label}（id: ${id}）。不必新建：在 ssh_exec / scp_upload 等调用里直接带 connection_id: \"${id}\" 即可借用（操作者批准后可用）。": "The operator already has a live connection to this server: ${label} (id: ${id}). No need to open a new one — pass connection_id: \"${id}\" in ssh_exec / scp_upload and other tool calls to borrow it (usable once the operator approves).",
-  "操作者当前没有开着该服务器的连接；请操作者在 SSH 面板确认归属（或手动连接一次），然后重试。": "The operator has no live connection to this server right now; ask them to confirm ownership in the SSH panel (or connect once manually), then retry.",
+  "操作者当前没有开着该服务器的连接；重启后归属会自动清除，可直接重试 ssh_connect_profile。": "The operator has no live connection to this server right now; ownership is cleared automatically after a restart, so you can simply retry ssh_connect_profile.",
   "请指定要确认归属的服务器（profileId 或 connectionId），或 all: true 全部确认。": "Name the server whose ownership to confirm (profileId or connectionId), or pass all: true to confirm every pending one.",
   // ── Single-session hosts and the usage log (step two G) ────────────────────
   "该服务器已被操作者标记为「单会话主机」：同一资源同时只能保持一条登录会话。": "This server is ticked as a single-session host: one saved resource may keep only one login session at a time.",

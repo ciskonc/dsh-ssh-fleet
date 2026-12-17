@@ -7,7 +7,7 @@
   - **搭车小修**：删除已保存服务器（`profileDelete`）或断开其全部连接（`profileDisconnect`）时同步清除归属记录，不再留幽灵数据；`ownership-unconfirmed` 报错文案改为如实描述（「重启后归属会自动清除，可直接重试」）。
   - **实现落点**：`src/index.js` Service.init 的归属表装载改为清空（best-effort，失败降级行为与现状一致）；`staleOwnership` Map 保留但恒空，agentConnectProfile 的确认闸分支成为不可达惰性代码（加注释，未删除）；profileDelete / profileDisconnect 补归属记录清除。
 - **测试**：`test/agent-connect.mjs` 的 stale 用例反转语义（重启后同/异 key 均直接放行）；`test/reminders-health.mjs` 全链改口径并新增 init 清表行为用例（storage 有记录 → init 后表空、staleOwnership 空、面板待确认清单为空）与 profileDelete/profileDisconnect 清记录用例。
-- **文档**：设计稿 `docs/多Agent连接归属改造设计.md` 新增决策 57（2026-12-17 用户裁决，取代 2026-12-01 裁决⑤的重启确认部分）；README×2「重启插件以后」段落改写；product-guide×2 版本锚点 bump。
+- **文档**：内部设计稿新增决策 57（2026-12-17 用户裁决，取代 2026-12-01 裁决⑤的重启确认部分）；README×2「重启插件以后」段落改写；product-guide×2 版本锚点 bump。
 
 ## 0.7.4 - 2026-12-16
 

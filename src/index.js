@@ -1018,8 +1018,7 @@ export default class SshOpsService extends TypertRemoteService {
       this.ctx.effect(() => () => ownershipDomain.close(), "ssh-fleet: ownership domain close");
       let cleared = 0;
       for (const [profileId] of await this.ownershipTable.entries()) {
-        try { await this.ownershipTable.delete(profileId); } catch { /* best effort per row */ }
-        cleared += 1;
+        try { await this.ownershipTable.delete(profileId); cleared += 1; } catch { /* best effort per row */ }
       }
       if (cleared > 0) {
         this.log?.(`borrow ownership: cleared ${cleared} persisted record(s) at boot; agents may re-bind saved servers without confirmation`);

@@ -1487,6 +1487,12 @@ export default class SshOpsService extends TypertRemoteService {
       // Ownership/status (multi-agent scoping). Optional: absent rather than
       // `undefined`, and never present on the historical shape's own keys.
       Object.assign(connection, this.connectionScopeFields(connectionId));
+      // v0.7.6 top-line signal: whether an agent is operating on this
+      // connection right now. Panel-only — the agent-facing views project
+      // rows through their own output schema (src/tools/ssh-session.js) and this
+      // key is not declared there — so it rides list() here rather than
+      // connectionScopeFields, keeping the decision-51 boundary untouched.
+      connection.agentActive = this.connectionAgentActive(connectionId);
       connections.push(connection);
     }
     const value = { connections, activeConnectionId: this.activeConnectionId };
@@ -5278,7 +5284,7 @@ export default class SshOpsService extends TypertRemoteService {
       // own connection" from "another conversation's" against the session id
       // the host injects into it. `owner` above is a tail-8 label and cannot
       // be compared. Agent-facing views project rows through their own output
-      // schema (tools/ssh-session.js), so these never reach an agent
+      // schema (src/tools/ssh-session.js), so these never reach an agent
       // (decision 51 — see test/tool-boundary.mjs).
       fields.ownerKey = owner;
       fields.ownerRootKey = this.rootAgentKeyOf(owner);
@@ -5318,6 +5324,56 @@ export default class SshOpsService extends TypertRemoteService {
       };
     }
     return fields;
+  }
+
+  /**
+   * The panel's top-line signal (v0.7.6): is an agent operating on this
+   * connection right now? True when any of:
+   *  - an exec lease is held (a call is running on the serial slot);
+   *  - the exec FIFO has waiters (calls are queued for this connection);
+   *  - a borrowed call is in flight (an SFTP / tunnel / terminal write that
+   *    does not take the lease);
+   *  - the connection is lent out and its borrower's agent is running;
+   *  - fallback: the owner's agent is running and this is its default
+   *    connection (the owner is most likely about to act on its own server).
+   *
+   * The first four are the in-flight / borrowed signals the operator asked
+   * for; the last is the fallback for a host whose agent status cannot be
+   * probed. Panel-only (see list()).
+   */
+  connectionAgentActive(connectionId) {
+    const scope = this.agentScope();
+    if (scope.leaseHolder(connectionId) !== null) return true;
+    if (scope.queueOf(connectionId).length > 0) return true;
+    for (const record of scope.allPermissions()) {
+      if (record.connectionId !== connectionId) continue;
+      if (record.status !== "active" && record.status !== "revoking") continue;
+      if (scope.borrowedCallCount(connectionId, record.agentKey) > 0) return true;
+      if (record.status === "active" && this.agentHostRunning(record.agentKey)) return true;
+    }
+    const owner = scope.ownerOf(connectionId);
+    if (owner !== null && scope.defaultConnectionOf(owner) === connectionId && this.agentHostRunning(owner)) return true;
+    return false;
+  }
+
+  /** Whether one agent's host status is "running" (the same probe agentsList uses). */
+  agentHostRunning(agentKey) {
+    const agents = this.ctx?.agents;
+    if (agents === undefined || agents === null) return false;
+    let entry;
+    try {
+      if (typeof agents.get === "function") {
+        entry = agents.get(agentKey);
+      } else {
+        const listed = typeof agents.list === "function"
+          ? agents.list().map((agent) => [agent?.id, agent])
+          : typeof agents.entries === "function" ? [...agents.entries()] : [];
+        entry = listed.find(([key]) => key === agentKey)?.[1];
+      }
+    } catch {
+      entry = undefined;
+    }
+    return (entry?.status ?? "idle") === "running";
   }
 
   /** "3m", "2h", "5s": coarse age for agent-facing text. */

@@ -1082,8 +1082,6 @@ export const en = {
   "没有可指派的对话：当前没有任何活跃对话。": "No conversation to point at: there are no active conversations.",
   "选择目标对话": "Pick the target conversation",
   "无法自动确定目标（没有或多个对话正在工作）；请点选要把该连接设为默认连接的对话。空闲对话同样可以选。": "Cannot auto-pick a target (zero or several conversations are working); click the conversation that should get this connection as its default. Idle conversations can be picked too.",
-  "（工作中）": " (working)",
-  "（空闲）": " (idle)",
   // ── restricted host sharing (0.7.0) ──
   "借用已获批准": "the borrow was approved",
   "连接属于你": "the connection is yours",

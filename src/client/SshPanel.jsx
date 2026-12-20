@@ -43,6 +43,7 @@ import {
   closeInView,
   foreignPaneConnections,
   forgetView,
+  hideForeignInView,
   openInView,
   paneForeignRevision,
   paneOpenRequestsRevision,
@@ -122,6 +123,25 @@ const PANEL_CSS = `
   background: #255cba;
   border-color: #255cba;
   color: #fff;
+}
+.dsh-ssh-fleet-tab {
+  position: relative;
+}
+.dsh-ssh-fleet-tab-active-line::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: #ffffff;
+  pointer-events: none;
+}
+.dsh-ssh-fleet-tab-own.dsh-ssh-fleet-tab-active-line::before {
+  background: var(--dsh-ssh-fleet-own-active-line, #ffffff);
+}
+.dsh-ssh-fleet-tab-other.dsh-ssh-fleet-tab-active-line::before {
+  background: var(--dsh-ssh-fleet-other-active-line, #111827);
 }
 `;
 
@@ -206,8 +226,8 @@ function ensureTerminalThemeWatcher() {
 function applyWorkspaceTheme(theme) {
   const light = theme.background === "#f7f8fa";
   const colors = light
-    ? { bg: "#f7f8fa", surface: "#ffffff", input: "#ffffff", border: "#d9dee7", text: "#1d2128", muted: "#667085", tab: "#eef1f5" }
-    : { bg: "#101418", surface: "#161b21", input: "#101418", border: "#3a414b", text: "#d7dbe2", muted: "#8b93a1", tab: "#1a1f26" };
+    ? { bg: "#f7f8fa", surface: "#ffffff", input: "#ffffff", border: "#d9dee7", text: "#1d2128", muted: "#667085", tab: "#eef1f5", workingBorder: "#059669", workingBg: "rgba(5, 150, 105, 0.08)" }
+    : { bg: "#101418", surface: "#161b21", input: "#101418", border: "#3a414b", text: "#d7dbe2", muted: "#8b93a1", tab: "#1a1f26", workingBorder: "#34d399", workingBg: "rgba(52, 211, 153, 0.10)" };
   for (const [name, value] of Object.entries(colors)) document.documentElement.style.setProperty(`--dsh-ssh-fleet-${name}`, value);
   // v0.7.3: the ownership variables ride the same switch — own's colours and
   // other's badge stroke (see ownership-tone.js). Own's values are host
@@ -1115,10 +1135,19 @@ export function DefaultTargetPickerDialog({ agents, onPick, onCancel }) {
             <button
               key={agent.agentKey}
               type="button"
-              style={panelStyles.btnSecondary}
+              // v0.7.6: the working/idle split is VISUAL, not a text suffix —
+              // a working conversation gets a boxed active (emerald) row that
+              // reads in both themes and never collides with own-blue or the
+              // top line; idle rows keep the default style. The full state
+              // lives in the hover tooltip instead of the label.
+              style={agent.running
+                ? { ...panelStyles.btnSecondary, borderWidth: 1.5, borderColor: "var(--dsh-ssh-fleet-working-border, #059669)", background: "var(--dsh-ssh-fleet-working-bg, rgba(5, 150, 105, 0.08))" }
+                : panelStyles.btnSecondary}
+              data-dsh-ssh-fleet-agent-state={agent.running ? "working" : "idle"}
+              title={agent.running ? t("工作中") : t("空闲")}
               onClick={() => onPick(agent)}
             >
-              {agent.title || agent.label}{agent.running ? t("（工作中）") : t("（空闲）")}
+              {agent.title || agent.label}
             </button>
           ))}
         </div>
@@ -1571,6 +1600,15 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   };
 
   /**
+   * v0.7.6 middle-click on a FOREIGN tab: hide it from this view's read-only
+   * tabs only. The owner's connection keeps running (no disconnect call) —
+   * this pane simply stops showing the other conversation's server.
+   */
+  const hideForeignTab = (connectionId) => {
+    hideForeignInView(viewId, connectionId);
+  };
+
+  /**
    * Panel action "设为我的默认连接" (step two H, design: 连接上的按钮). The
    * panel has no conversation context of its own, so the target agent comes
    * from the host: exactly one RUNNING root agent gets picked automatically —
@@ -1629,6 +1667,7 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
               onOwnerClick={openOwnerTab}
               onSetDefault={(connectionId) => { void setAsDefaultConnection(connectionId); }}
               onClose={closePaneTab}
+              onAuxClose={closePaneTab}
             />
           );
         })}
@@ -1643,6 +1682,7 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
             onSelect={openConnectionInPane}
             onOwnerClick={openOwnerTab}
             onSetDefault={(connectionId) => { void setAsDefaultConnection(connectionId); }}
+            onAuxClose={hideForeignTab}
           />
         ))}
         {paneConnections.length === 0 && foreignConnections.length === 0 && <span style={panelStyles.connEmpty}>{t("还没有连接。")}</span>}
@@ -2042,7 +2082,7 @@ function ExecPolicyPill({ api, connectionId }) {
  * conversation in an on-screen note. On "own" tabs it stays a solid image —
  * the owning conversation is the one being looked at.
  */
-export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note", foreign = false, onSelect, onOwnerClick, onSetDefault, onClose }) {
+export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note", foreign = false, onSelect, onOwnerClick, onSetDefault, onClose, onAuxClose }) {
   // Multi-agent scoping: every agent has its own default connection, so
   // there is no single "the agent's connection" any more. The badge
   // marks a connection an AGENT opened (its owner); which terminal the
@@ -2064,8 +2104,12 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
   // selection; only the active rule (the underline) changes with it. "other"
   // has no active override: selected, it keeps the native accent rule.
   const toneStyle = tone === "own" ? panelStyles.serverTabOwn : tone === "other" ? panelStyles.serverTabOther : null;
-  const toneActiveStyle = tone === "own" ? panelStyles.serverTabOwnActive : null;
+  const toneActiveStyle = tone === "own" ? panelStyles.serverTabOwnActive : tone === "other" ? panelStyles.serverTabOtherActive : null;
   const badgeStyle = tone === "own" ? panelStyles.agentBadgeOwn : tone === "other" ? panelStyles.agentBadgeOther : null;
+  // v0.7.6 top line: the connection row carries `agentActive` (host-computed
+  // in-flight / borrowed / owner-running signal, see connectionAgentActive).
+  // The ::before rule paints the 2px through-line; the class only toggles it.
+  const agentActive = conn.agentActive === true;
   // v0.7.3: the badge tooltip ends at "是其默认连接。" — the sentence about
   // every agent using its own default moved out (the operator asked for a
   // shorter tooltip; the "设默认" button keeps its own explanation).
@@ -2074,11 +2118,22 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
     : t(`由 Agent（${conn.owner}）建立，是其默认连接。`);
   return (
     <div
-      className={`dsh-ssh-fleet-tab${tone ? ` dsh-ssh-fleet-tab-${tone}` : ""}${foreign ? " dsh-ssh-fleet-tab-foreign" : ""}${isActive ? " dsh-ssh-fleet-tab-active" : ""}`}
+      className={`dsh-ssh-fleet-tab${tone ? ` dsh-ssh-fleet-tab-${tone}` : ""}${foreign ? " dsh-ssh-fleet-tab-foreign" : ""}${isActive ? " dsh-ssh-fleet-tab-active" : ""}${agentActive ? " dsh-ssh-fleet-tab-active-line" : ""}`}
       // `server-tab`, not `tab`: the conversation strip's injected SSH button
       // already owns `data-dsh-ssh-fleet-tab="true"` (index.jsx).
       data-dsh-ssh-fleet-server-tab={conn.connectionId}
       data-dsh-ssh-fleet-owner-tone={tone ?? undefined}
+      data-dsh-ssh-fleet-agent-active={agentActive ? "true" : undefined}
+      onAuxClick={(event) => {
+        // v0.7.6 middle-click closes a server tab. Own tabs mirror the × (the
+        // caller passes the same disconnect handler); foreign tabs only hide
+        // from this view (the caller passes a viewer-local hide). button===1
+        // keeps it to the middle button — auxclick also fires for other aux
+        // buttons, and those must not close anything.
+        if (event.button !== 1) return;
+        event.preventDefault();
+        onAuxClose?.(conn.connectionId);
+      }}
       style={{ ...panelStyles.serverTab, ...(isActive ? panelStyles.serverTabActive : {}), ...(ownedByAgent && tone === null ? panelStyles.serverTabAgent : {}), ...(toneStyle ?? {}), ...(isActive ? toneActiveStyle ?? {} : {}), ...(foreign ? panelStyles.serverTabForeign : {}) }}
     >
       <button
@@ -2097,7 +2152,6 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
             style={{ ...panelStyles.agentBadge, ...(badgeStyle ?? {}) }}
             data-dsh-ssh-fleet-agent-owner={conn.owner}
             data-dsh-ssh-fleet-owner-action={ownerAction}
-            data-dsh-ssh-fleet-owner-badge="hollow"
             title={ownerTitle}
             aria-label={ownerAction === "jump" ? t("跳转到建立此连接的对话") : t("显示建立此连接的对话")}
             onClick={(event) => { event.stopPropagation(); onOwnerClick?.(conn); }}
@@ -2277,11 +2331,21 @@ const panelStyles = {
   serverTabOwnActive: {
     borderBottomColor: "var(--dsh-ssh-fleet-own-line)"
   },
+  /**
+   * v0.7.6: "other" is now a GREY fill (the operator's final semantics) with
+   * matching ink and edge, replacing design G's neutral-plus-dashed cut. The
+   * variables are written per theme by applyWorkspaceTheme (ownership-tone.js);
+   * merged AFTER serverTabActive so the fill survives selection.
+   */
   serverTabOther: {
-    // Design G: the "other" tab keeps the native neutral fill, ink and edge
-    // colour — only its edge STYLE says "not yours". No fill/ink variables
-    // are written for "other" (see ownership-tone.js), so none are read here.
-    borderStyle: "dashed"
+    background: "var(--dsh-ssh-fleet-other-bg)",
+    color: "var(--dsh-ssh-fleet-other-fg)",
+    borderColor: "var(--dsh-ssh-fleet-other-border)",
+    boxShadow: "none"
+  },
+  /** Selected "other": keep the native accent underline, add the faint brightening. */
+  serverTabOtherActive: {
+    boxShadow: "inset 0 0 0 100px rgba(255, 255, 255, 0.06)"
   },
   /** A read-only tab (not in this pane): dashed edge, same colours. */
   serverTabForeign: {
@@ -2293,17 +2357,14 @@ const panelStyles = {
     color: "var(--dsh-ssh-fleet-own-badge-fg)"
   },
   /**
-   * The "other" badge (design G): a button (jump / note) AND hollow — a
-   * 1.5px dashed stroke in the panel's muted colour, which is also the icon
-   * colour. Own's badge is solid white-on-blue; other's is an outline, so
-   * the two read apart without any fill colour on the tab.
+   * The "other" badge (v0.7.6): still the jump/note BUTTON, now a solid grey
+   * chip matching the tab fill — own's is solid white-on-blue, other's solid
+   * grey-on-grey-ink, so the two read apart by fill colour alone.
    */
   agentBadgeOther: {
-    background: "transparent",
-    borderColor: "var(--dsh-ssh-fleet-other-badge-fg)",
+    background: "var(--dsh-ssh-fleet-other-badge-bg)",
+    borderColor: "var(--dsh-ssh-fleet-other-badge-bg)",
     color: "var(--dsh-ssh-fleet-other-badge-fg)",
-    borderStyle: "dashed",
-    borderWidth: 1.5,
     cursor: "pointer"
   },
   /** The on-screen note a badge click shows when the host cannot navigate. */

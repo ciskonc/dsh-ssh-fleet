@@ -24,6 +24,7 @@ import { IconTerminal16 } from "./IconTerminal16.jsx";
 import { SshSidebarBody } from "./SshSidebarBody.jsx";
 import { SshResources } from "./SshResources.jsx";
 import { sshUiAnnounceAgentConnections, sshUiSetSurfaceOpener } from "./store.js";
+import { revealSshTabAfterJump } from "./sidebar-reveal.js";
 import { startAgentConnectionPoll } from "./agent-connection-poll.js";
 import { activateSidebarWhenAvailable } from "./sidebar-lifecycle.js";
 import { readHostLanguage, setLanguage } from "./locale.js";
@@ -99,7 +100,7 @@ export async function apply(ctx) {
         sidebarTabTitle: "SSH Terminal",
         openSidebarTab: "Open or focus the SSH terminal tab",
         guideTitle: "SSH Terminal",
-        guideDescription: "Connect to servers with a terminal, remote files, tunnels, snippets, and database tools"
+        guideDescription: "Connect to servers with a terminal, remote files, tunnels, snippets, and database tools" // i18n-ignore: host locale entry
       }
     }));
 
@@ -218,6 +219,13 @@ function applySidebarRegistrations(ctx, { api, hostT }) {
     return dispose;
   };
   try {
+    // v0.7.6: a jump to the owning conversation also reveals that
+    // conversation's SSH tab (revealSshTabAfterJump). Wrapping keeps the
+    // "cannot navigate" signal honest: when uiWorkspace is absent the factory
+    // returns undefined and the panel still answers the badge with a note.
+    const wrapWithReveal = (jump) => typeof jump === "function"
+      ? (sessionId) => { jump(sessionId); revealSshTabAfterJump(ctx.sidebarRight, sessionId, { kind: SSH_TAB_KIND }); }
+      : undefined;
     // Surfaces that do not own a pane (the resources page) ask for the
     // terminal through the shared store; that means focusing the Sidebar
     // tab. Cleared on release so a disposed registration cannot keep calling
@@ -250,7 +258,7 @@ function applySidebarRegistrations(ctx, { api, hostT }) {
           locale: NS,
           // The inject factory runs per render, so openOwnerSession tracks the
           // optional service's availability (same pattern as pluginManager).
-          inject: () => ({ api, credentials: ctx.remote?.credentials, openOwnerSession: openOwnerSession() })
+          inject: () => ({ api, credentials: ctx.remote?.credentials, openOwnerSession: wrapWithReveal(openOwnerSession()) })
         },
         SshSidebarBody
       )

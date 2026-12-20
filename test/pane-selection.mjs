@@ -12,6 +12,8 @@ import {
   closeInView,
   foreignPaneConnections,
   forgetView,
+  hideForeignInView,
+  isForeignHiddenInView,
   openInView,
   paneForeignRevision,
   paneOpenRequestsRevision,
@@ -276,4 +278,38 @@ assert.deepEqual(viewSession("tab-left").connectionIds, []);
   assert.deepEqual(ids(foreignPaneConnections([], "pane-b")), []);
   resetPaneSessions();
   assert.deepEqual(ids(foreignPaneConnections(live, "pane-b")), [], "reset clears every binding");
+}
+
+// ── v0.7.6 middle-click hide: a foreign (read-only) tab can be dismissed from
+// THIS view without touching the owner's connection; opening it un-hides. ──
+{
+  const live = [{ connectionId: "own" }, { connectionId: "foreign" }];
+  const ids = (list) => list.map((item) => item.connectionId);
+  resetPaneSessions();
+  bindViewSession("pane-m", "session-m");
+  openInView("pane-m", "own");
+  assert.deepEqual(ids(foreignPaneConnections(live, "pane-m")), ["foreign"], "the foreign connection starts as a read-only tab");
+
+  const before = paneForeignRevision();
+  assert.equal(hideForeignInView("pane-m", "foreign"), true, "the first hide reports a change");
+  assert.equal(hideForeignInView("pane-m", "foreign"), false, "hiding the same one twice is a no-op");
+  assert.ok(paneForeignRevision() > before, "the hide bumps the revision so a subscribed pane re-renders");
+  assert.equal(isForeignHiddenInView("pane-m", "foreign"), true);
+  assert.deepEqual(ids(foreignPaneConnections(live, "pane-m")), [], "the hidden connection leaves the read-only set");
+  assert.deepEqual(viewSession("pane-m").connectionIds, ["own"], "hiding never touches pane membership");
+
+  // Explicitly opening it un-hides it — showing on purpose outranks hiding.
+  openInView("pane-m", "foreign");
+  assert.equal(isForeignHiddenInView("pane-m", "foreign"), false, "openInView clears the hide");
+  assert.deepEqual(ids(foreignPaneConnections(live, "pane-m")), [], "and it is now a member, not read-only");
+
+  // Forgetting the pane drops its hide set too, so nothing leaks across reloads.
+  resetPaneSessions();
+  bindViewSession("pane-h", "session-h");
+  openInView("pane-h", "own");
+  hideForeignInView("pane-h", "foreign");
+  assert.equal(isForeignHiddenInView("pane-h", "foreign"), true);
+  forgetView("pane-h");
+  assert.equal(isForeignHiddenInView("pane-h", "foreign"), false, "forgetView drops the hide set");
+  resetPaneSessions();
 }

@@ -23,8 +23,7 @@ import { createSshApi } from "./api.js";
 import { IconTerminal16 } from "./IconTerminal16.jsx";
 import { SshSidebarBody } from "./SshSidebarBody.jsx";
 import { SshResources } from "./SshResources.jsx";
-import { sshUiAnnounceAgentConnections, sshUiSetError, sshUiSetSurfaceOpener } from "./store.js";
-import { openFleetSettingsSection } from "./settings-opener.js";
+import { sshUiAnnounceAgentConnections, sshUiSetSurfaceOpener } from "./store.js";
 import { revealSshTabAfterJump } from "./sidebar-reveal.js";
 import { startAgentConnectionPoll } from "./agent-connection-poll.js";
 import { activateSidebarWhenAvailable } from "./sidebar-lifecycle.js";
@@ -94,16 +93,14 @@ export async function apply(ctx) {
         sidebarTabTitle: "SSH 终端", // i18n-ignore: host locale entry
         openSidebarTab: "打开或聚焦 SSH 终端标签", // i18n-ignore: host locale entry
         guideTitle: "SSH 终端", // i18n-ignore: host locale entry
-        guideDescription: "连接服务器，使用终端、远程文件、转发、快捷命令与数据库工具", // i18n-ignore: host locale entry
-        settingsOpenFailed: "宿主未提供打开设置的接口，请手动打开设置 → SSH 资源" // i18n-ignore: host locale entry
+        guideDescription: "连接服务器，使用终端、远程文件、转发、快捷命令与数据库工具" // i18n-ignore: host locale entry
       },
       en: {
         settingsSectionLabel: "SSH Resources",
         sidebarTabTitle: "SSH Terminal",
         openSidebarTab: "Open or focus the SSH terminal tab",
         guideTitle: "SSH Terminal",
-        guideDescription: "Connect to servers with a terminal, remote files, tunnels, snippets, and database tools", // i18n-ignore: host locale entry
-        settingsOpenFailed: "The host offers no way to open Settings; open Settings → SSH Resources manually" // i18n-ignore: host locale entry
+        guideDescription: "Connect to servers with a terminal, remote files, tunnels, snippets, and database tools" // i18n-ignore: host locale entry
       }
     }));
 
@@ -222,16 +219,6 @@ function applySidebarRegistrations(ctx, { api, hostT }) {
     return dispose;
   };
   try {
-    // v0.7.6 gear: open Settings on the fleet section. The host offers no
-    // plugin-facing settings-navigation API (the shell's openSettings/openSection
-    // are component-internal store actions), so this drives the DOM
-    // (settings-opener.js); a dead end reports through the panel's error strip
-    // instead of a silent no-op.
-    const openFleetSettings = () => {
-      openFleetSettingsSection(document, hostT("settingsSectionLabel"), {
-        onFail: () => sshUiSetError(hostT("settingsOpenFailed"))
-      });
-    };
     // v0.7.6: a jump to the owning conversation also reveals that
     // conversation's SSH tab (revealSshTabAfterJump). Wrapping keeps the
     // "cannot navigate" signal honest: when uiWorkspace is absent the factory
@@ -271,7 +258,7 @@ function applySidebarRegistrations(ctx, { api, hostT }) {
           locale: NS,
           // The inject factory runs per render, so openOwnerSession tracks the
           // optional service's availability (same pattern as pluginManager).
-          inject: () => ({ api, credentials: ctx.remote?.credentials, openOwnerSession: wrapWithReveal(openOwnerSession()), openSettings: openFleetSettings })
+          inject: () => ({ api, credentials: ctx.remote?.credentials, openOwnerSession: wrapWithReveal(openOwnerSession()) })
         },
         SshSidebarBody
       )

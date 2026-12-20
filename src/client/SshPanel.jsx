@@ -23,7 +23,6 @@ import { isMacPlatform, runFind, searchResultLabel, searchShortcutLabel, searchS
 import { XTERM_CSS } from "./xterm-css.js";
 import { getSshUiSnapshot, useSshUi, sshUiSetActiveConnection, sshUiSetBusy, sshUiSetConnections, sshUiSetError, sshUiSetFeatures, sshUiAnnounceAgentConnections, sshUiSetBorrowBook, sshUiSetOwnershipPending } from "./store.js";
 import { IconRobot16 } from "./IconRobot16.jsx";
-import { IconSettings16 } from "./IconSettings16.jsx";
 import { SshFiles } from "./SshFiles.jsx";
 import { SshTunnels } from "./SshTunnels.jsx";
 import { SshDatabase } from "./SshDatabase.jsx";
@@ -1254,7 +1253,7 @@ function BatchDialog({ api, task, onDone }) {
  * absent when the host has no navigation service, and the owner badge then
  * answers a click with an on-screen note instead of a jump.
  */
-export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSignal, chatSessionId = "", openOwnerSession, openSettings }) {
+export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSignal, chatSessionId = "", openOwnerSession }) {
   // Repaint on language change; child tabs re-render with this root.
   useLanguage();
   const ui = useSshUi();
@@ -1704,7 +1703,6 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
         </button>
         <TerminalAppearanceButton style={{ ...panelStyles.btnSmall, marginLeft: "auto", marginBottom: 4, flexShrink: 0,
           display: "inline-flex", alignItems: "center", justifyContent: "center", color: "var(--dsh-ssh-fleet-muted, #8b93a1)" }} />
-        <FleetSettingsGear onOpen={openSettings} />
       </div>
 
       {ui.error && <div style={panelStyles.error}>{ui.error}</div>}
@@ -2219,29 +2217,6 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
         </button>
       )}
     </div>
-  );
-}
-
-/**
- * The gear button at the top-right of the SSH panel (v0.7.6): opens the fleet
- * settings section (settings.section "ssh-fleet-resources"). The opener is
- * injected by the host wiring (index.jsx); absent on a host that offers no
- * way in, in which case the button still renders but a click reports instead
- * of silently doing nothing. Exported for the render tests.
- */
-export function FleetSettingsGear({ onOpen }) {
-  return (
-    <button
-      type="button"
-      style={{ ...panelStyles.btnSmall, marginLeft: 4, marginBottom: 4, flexShrink: 0,
-        display: "inline-flex", alignItems: "center", justifyContent: "center", color: "var(--dsh-ssh-fleet-muted, #8b93a1)" }}
-      onClick={() => onOpen?.()}
-      title={t("打开 SSH 设置")}
-      aria-label={t("打开 SSH 设置")}
-      data-dsh-ssh-fleet-settings-gear="true"
-    >
-      <IconSettings16 size={14} />
-    </button>
   );
 }
 

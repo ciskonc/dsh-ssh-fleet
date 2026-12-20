@@ -59,7 +59,7 @@ try {
     },
     logLevel: "silent"
   });
-  const { OwnershipCard, DefaultTargetPickerDialog, ServerTabRow, FleetSettingsGear } = createRequire(import.meta.url)(bundle);
+  const { OwnershipCard, DefaultTargetPickerDialog, ServerTabRow } = createRequire(import.meta.url)(bundle);
   const { createRoot } = await import("react-dom/client");
 
   // ── 1. OwnershipCard ────────────────────────────────────────────────────────
@@ -369,21 +369,7 @@ try {
     await act(async () => root.unmount());
   }
 
-  // ── 6. v0.7.6 settings gear ───────────────────────────────────────────────
-  {
-    let opened = 0;
-    await act(async () => {
-      root = createRoot(document.getElementById("root"));
-      root.render(React.createElement(FleetSettingsGear, { onOpen: () => { opened += 1; } }));
-    });
-    const gear = document.querySelector("[data-dsh-ssh-fleet-settings-gear]");
-    assert.ok(gear, "the gear button renders");
-    await act(async () => gear.click());
-    assert.equal(opened, 1, "clicking the gear triggers the settings opener");
-    await act(async () => root.unmount());
-  }
-
-  console.log("panel render: OwnershipCard, DefaultTargetPickerDialog (de-textualised), ServerTabRow own/other/four-state/active, middle-click, settings gear all passed");
+  console.log("panel render: OwnershipCard, DefaultTargetPickerDialog (de-textualised), ServerTabRow own/other/four-state/active, middle-click all passed");
 } finally {
   if (root) await act(async () => root.unmount());
   dom.window.close();

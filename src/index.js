@@ -9421,6 +9421,14 @@ export default class SshOpsService extends TypertRemoteService {
    * interval with a hard ceiling (mirroring the revocation drain clock) so a
    * leaked registry entry can never hang the reclaim forever. Returns true when
    * drained, false on timeout. Test seams: timeoutMs / pollMs.
+   *
+   * The polling timer is deliberately NOT unref'd: this promise is awaited by
+   * the reclaim chain, and the timer is the only thing keeping the event loop
+   * alive until it resolves. An unref'd timer lets the loop drain while the
+   * promise is still pending — Node 22's test runner then reports the test as
+   * cancelledByParent (CI run 50669395894). The timer resolves on its own and
+   * ends, so it cannot leak; background timers (reclaim sweep, revocation
+   * settle, usage retention) keep their unref because nothing awaits them.
    */
   async waitForConnectionDrain(connectionId, { timeoutMs, pollMs } = {}) {
     const ceiling = timeoutMs ?? this.revocationDrainMaxAgeMs() + 5_000;
@@ -9430,7 +9438,7 @@ export default class SshOpsService extends TypertRemoteService {
       if (!this.connectionHasInFlight(connectionId)) return true;
       await new Promise((resolve) => {
         const timer = setTimeout(resolve, interval);
-        if (typeof timer.unref === "function") timer.unref();
+        void timer; // ref'd on purpose — see the note above; do NOT unref.
       });
     }
     return !this.connectionHasInFlight(connectionId);

@@ -253,6 +253,47 @@ test("waitForConnectionDrain waits for an in-flight borrowed call, then clears",
   assert.equal(drained, true, "drained once the borrowed call ends");
 });
 
+test("the drain polling timer is never unref'd (Node 22 test-runner regression)", async () => {
+  // Regression lock for CI run 50669395894: waitForConnectionDrain awaits a
+  // promise whose ONLY reason to keep the event loop alive is its polling
+  // timer. An unref'd timer lets the event loop drain while the promise is
+  // still pending, and Node 22's test runner then reports the test as
+  // cancelledByParent. The timer must therefore stay ref'd; it resolves on
+  // its own and ends, so it cannot leak. This test intercepts each poll
+  // timer's unref and asserts it is never called — a probe that works on every
+  // Node version (the `timers.hasRef` helper is not available on all runtimes).
+  const service = makeService({ connections: [["c1", connection("c1")]], liveAgents: ["agent-b"] });
+  const scope = service.agentScope();
+  scope.setOwner("c1", "agent-old");
+  grant(service, "agent-b", "c1", 10); // active permission → its calls count
+  scope.beginBorrowedCall("c1", "agent-b", "call-1");
+
+  const realSetTimeout = globalThis.setTimeout;
+  const handles = [];
+  globalThis.setTimeout = (...args) => {
+    const handle = realSetTimeout(...args);
+    handle.__unrefCalls = 0;
+    const realUnref = handle.unref;
+    handle.unref = (...unrefArgs) => { handle.__unrefCalls += 1; return realUnref.apply(handle, unrefArgs); };
+    handles.push(handle);
+    return handle;
+  };
+  try {
+    const waiting = service.waitForConnectionDrain("c1", { timeoutMs: 500, pollMs: 10 });
+    // The first poll timer is created synchronously, before the first await.
+    assert.ok(handles.length > 0, "the drain scheduled a polling timer");
+    assert.equal(handles[0].__unrefCalls, 0,
+      "the awaited drain timer must NOT be unref'd — an unref'd timer lets Node 22 drain the event loop and cancel the test");
+    scope.endBorrowedCall("c1", "agent-b", "call-1");
+    assert.equal(await waiting, true, "the wait still completes and drains");
+    // No later poll timer may be unref'd either.
+    assert.equal(handles.reduce((sum, h) => sum + h.__unrefCalls, 0), 0,
+      "no drain poll timer may be unref'd at any point in the wait");
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
+});
+
 test("reclaim cancels queued work and withdraws a pending borrow", async () => {
   const service = makeService({ connections: [["c1", connection("c1")]], liveAgents: [] });
   const scope = service.agentScope();

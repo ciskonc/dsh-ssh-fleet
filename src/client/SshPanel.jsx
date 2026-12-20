@@ -134,7 +134,7 @@ const PANEL_CSS = `
   left: 0;
   right: 0;
   height: 2px;
-  background: var(--dsh-ssh-fleet-active-line, #ffffff);
+  background: #ffffff;
   pointer-events: none;
 }
 .dsh-ssh-fleet-tab-own.dsh-ssh-fleet-tab-active-line::before {

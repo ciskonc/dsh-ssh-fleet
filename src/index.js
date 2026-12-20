@@ -1489,7 +1489,7 @@ export default class SshOpsService extends TypertRemoteService {
       Object.assign(connection, this.connectionScopeFields(connectionId));
       // v0.7.6 top-line signal: whether an agent is operating on this
       // connection right now. Panel-only — the agent-facing views project
-      // rows through their own output schema (tools/ssh-session.js) and this
+      // rows through their own output schema (src/tools/ssh-session.js) and this
       // key is not declared there — so it rides list() here rather than
       // connectionScopeFields, keeping the decision-51 boundary untouched.
       connection.agentActive = this.connectionAgentActive(connectionId);
@@ -5284,7 +5284,7 @@ export default class SshOpsService extends TypertRemoteService {
       // own connection" from "another conversation's" against the session id
       // the host injects into it. `owner` above is a tail-8 label and cannot
       // be compared. Agent-facing views project rows through their own output
-      // schema (tools/ssh-session.js), so these never reach an agent
+      // schema (src/tools/ssh-session.js), so these never reach an agent
       // (decision 51 — see test/tool-boundary.mjs).
       fields.ownerKey = owner;
       fields.ownerRootKey = this.rootAgentKeyOf(owner);

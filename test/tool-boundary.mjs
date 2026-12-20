@@ -64,7 +64,7 @@ const SECRET_TITLE = "机密：下季度预算复盘";
 const PEER_SECRET = "S3cret-e2e-password";
 
 /** Keys the panel channel puts on a connection row but the tool contract does not declare. */
-const PANEL_ONLY_ROW_KEYS = ["borrowers", "leaseRevoking", "leaseHeld", "queue", "terminalOpened", "ownerTitle", "ownerKey", "ownerRootKey"];
+const PANEL_ONLY_ROW_KEYS = ["borrowers", "leaseRevoking", "leaseHeld", "queue", "terminalOpened", "ownerTitle", "ownerKey", "ownerRootKey", "agentActive"];
 
 function connection(id, overrides = {}) {
   return { id, profileId: null, host: "10.0.0.5", port: 22, username: "root", dead: false, closing: false, sessions: new Set(), ...overrides };

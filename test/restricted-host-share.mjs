@@ -255,7 +255,7 @@ test("the detection is recorded, and the operator's tick confirms or dismisses i
   assert.equal(verdict.pending, true);
 });
 
-test("the operator's tick turns the detection into a verdict, unticking dismisses it", async () => {
+test("the operator's tick turns the detection into a verdict; unticking keeps it visible but not effective (m8)", async () => {
   const service = makeService({
     profile: { profileId: PROFILE_ID, name: "dev", host: HOST, port: 22, username: "deploy", singleSessionDetected: true }
   });
@@ -267,8 +267,10 @@ test("the operator's tick turns the detection into a verdict, unticking dismisse
   assert.equal(service.restrictedHostVerdict(PROFILE_ID).restricted, true, "the tick confirms the host");
   const dismissed = await service.profileSave({ ...base, profileId: PROFILE_ID, singleSessionHost: false });
   assert.equal(dismissed.ok, true);
-  assert.equal(service.restrictedHostVerdict(PROFILE_ID).restricted, false, "unticking dismisses the detection");
-  assert.equal(service.profileTable.get(PROFILE_ID).singleSessionDetected, false);
+  assert.equal(service.restrictedHostVerdict(PROFILE_ID).restricted, false, "unticking stops it from taking effect");
+  // m8 (3c): the automatic observation is display-only, so unticking no longer
+  // dismisses it — it stays visible until a signal-C re-verification clears it.
+  assert.equal(service.profileTable.get(PROFILE_ID).singleSessionDetected, true);
 });
 
 test("a session-limit refusal is only recorded when a live twin exists", async () => {

@@ -639,6 +639,16 @@ export function registerSshSessionTools(ctx, service) {
         properties: {
           connectionId: { type: "string", required: true },
           host: { type: "string", required: true },
+          // v0.8.0 step 3d: async-queue receipt (design §5). When queueMode is
+          // "async" and the FIFO is contended, the call returns THIS receipt
+          // instead of an execution result; the agent is woken (follow-up) to
+          // re-invoke when its turn comes. All optional — a sync result never
+          // carries them.
+          queued: { type: "boolean" },
+          ticket: { type: "string" },
+          position: { type: "integer" },
+          queueLength: { type: "integer" },
+          message: { type: "string" },
           exitCode: { oneOf: [{ type: "integer" }, { type: "null" }], required: true },
           stdout: { type: "string", required: true },
           stderr: { type: "string", required: true },
@@ -675,6 +685,11 @@ export function registerSshSessionTools(ctx, service) {
         }
       },
       render(args, value) {
+        // v0.8.0 step 3d: the async-queue receipt renders as its own one-line
+        // notice — there is no command output yet; the wake re-invokes the tool.
+        if (value?.queued === true) {
+          return [{ type: "text", text: value.message ?? t("执行请求已排队，轮到时会唤醒你，请重新调用 ssh_exec。") }];
+        }
         if (value.blocked) {
           const tierNote = value.policy
             ? "\n" + t(`当前连接执行策略：${execPolicyLabel(value.policy)}${value.policySource === "session" ? t("（操作者本次会话内切换）") : ""}。若操作者希望放开此类命令，请其自行在右侧面板的策略开关中调整；请勿重试。`)

@@ -126,7 +126,9 @@ export const TYPERT = {
           { kind: "method", name: "setDefaultConnectionForAgent", signature: "async setDefaultConnectionForAgent(request: SshSetDefaultConnectionRequest): Promise<SshSetDefaultConnectionResult>" },
           { kind: "method", name: "usageLogList", signature: "usageLogList(request: SshUsageLogListRequest): Promise<SshUsageLogListResult>" },
           { kind: "method", name: "ownershipConfirm", signature: "async ownershipConfirm(request: SshOwnershipConfirmRequest): Promise<SshOwnershipConfirmResult>" },
-          { kind: "method", name: "ownershipPendingList", signature: "ownershipPendingList(request: SshOwnershipPendingListRequest): Promise<SshOwnershipPendingListResult>" }
+          { kind: "method", name: "ownershipPendingList", signature: "ownershipPendingList(request: SshOwnershipPendingListRequest): Promise<SshOwnershipPendingListResult>" },
+          { kind: "method", name: "ownershipTransfer", signature: "async ownershipTransfer(request: SshOwnershipTransferRequest): Promise<SshOwnershipTransferResult>" },
+          { kind: "method", name: "connectionKeepSet", signature: "async connectionKeepSet(request: SshConnectionKeepSetRequest): Promise<SshConnectionKeepSetResult>" }
         ],
         types: [
           { name: "SshListRequest", declaration: "export interface SshListRequest {}" },
@@ -134,8 +136,8 @@ export const TYPERT = {
           { name: "SshSavedResourceInfo", declaration: "export interface SshSavedResourceInfo { readonly profileId: string; readonly name: string; readonly host: string; readonly port: number; readonly username: string; readonly connected: boolean; }" },
           { name: "SshAgentSettingsGetRequest", declaration: "export interface SshAgentSettingsGetRequest {}" },
           { name: "SshFeatureSettings", declaration: "export interface SshFeatureSettings { readonly dbTools?: boolean; readonly tunnelTools?: boolean; readonly logTools?: boolean; readonly showDatabase?: boolean; readonly showTunnels?: boolean; readonly showSnippets?: boolean; readonly showLogs?: boolean; }" },
-          { name: "SshAgentSettingsSaveRequest", declaration: "export interface SshAgentSettingsSaveRequest { readonly agentAutoConnect?: boolean; readonly features?: SshFeatureSettings; readonly execPolicy?: 'standard' | 'custom' | 'allowAll'; readonly execPolicyAllow?: string[]; readonly execPolicyExact?: string[]; readonly defaultUsername?: string | null; }" },
-          { name: "SshAgentSettingsResult", declaration: "export type SshAgentSettingsResult = SshResult<{ agentAutoConnect: boolean; features?: SshFeatureSettings; toolRestartRequired?: boolean; dbToolsLocked?: boolean; execPolicy?: 'standard' | 'custom' | 'allowAll'; execPolicyAllow?: string[]; execPolicyExact?: string[]; defaultUsername?: string | null; disclosureStrictStandalone?: boolean; categories?: Array<{ key: string; label: string }>; }>;" },
+          { name: "SshAgentSettingsSaveRequest", declaration: "export interface SshAgentSettingsSaveRequest { readonly agentAutoConnect?: boolean; readonly features?: SshFeatureSettings; readonly execPolicy?: 'standard' | 'custom' | 'allowAll'; readonly execPolicyAllow?: string[]; readonly execPolicyExact?: string[]; readonly defaultUsername?: string | null; readonly reclaimEndDisconnect?: boolean; readonly reclaimIdleDisconnect?: boolean; readonly reclaimIdleMinutes?: number; readonly usageRetentionDays?: number; readonly queueMode?: 'sync' | 'async'; }" },
+          { name: "SshAgentSettingsResult", declaration: "export type SshAgentSettingsResult = SshResult<{ agentAutoConnect: boolean; features?: SshFeatureSettings; toolRestartRequired?: boolean; dbToolsLocked?: boolean; execPolicy?: 'standard' | 'custom' | 'allowAll'; execPolicyAllow?: string[]; execPolicyExact?: string[]; defaultUsername?: string | null; disclosureStrictStandalone?: boolean; reclaimEndDisconnect?: boolean; reclaimIdleDisconnect?: boolean; reclaimIdleMinutes?: number; usageRetentionDays?: number; queueMode?: 'sync' | 'async'; categories?: Array<{ key: string; label: string }>; }>;" },
           { name: "ExecPolicyMode", declaration: "export type ExecPolicyMode = 'standard' | 'custom' | 'allowAll';" },
           { name: "ExecPolicyGetRequest", declaration: "export interface ExecPolicyGetRequest { readonly connectionId?: string; }" },
           { name: "ExecPolicyGetResult", declaration: "export type ExecPolicyGetResult = SshResult<{ effective: ExecPolicyMode; source: 'session' | 'profile' | 'global' | 'default'; allow: string[]; global: { policy: ExecPolicyMode; allow: string[] }; profileOverride: ExecPolicyMode | null; }>;" },
@@ -189,7 +191,7 @@ export const TYPERT = {
           { name: "SshGroupSaveResult", declaration: "export type SshGroupSaveResult = SshResult<{ group: SshGroupInfo }>;" },
           { name: "SshGroupDeleteRequest", declaration: "export interface SshGroupDeleteRequest { readonly groupId: string; }" },
           { name: "SshGroupDeleteResult", declaration: "export type SshGroupDeleteResult = SshResult<{ deleted: boolean; movedProfiles: number }>;" },
-          { name: "SshProfileInfo", declaration: "export interface SshProfileInfo { readonly profileId: string; readonly groupId: string | null; readonly groupName: string | null; readonly name: string; readonly host: string; readonly port: number; readonly username: string; readonly authKind: 'password' | 'key'; readonly credentialConfigured: boolean; readonly passphraseConfigured: boolean; readonly secondaryConfigured: boolean; readonly connected: boolean; readonly execPolicy?: ExecPolicyMode | null; }" },
+          { name: "SshProfileInfo", declaration: "export interface SshProfileInfo { readonly profileId: string; readonly groupId: string | null; readonly groupName: string | null; readonly name: string; readonly host: string; readonly port: number; readonly username: string; readonly authKind: 'password' | 'key'; readonly credentialConfigured: boolean; readonly passphraseConfigured: boolean; readonly secondaryConfigured: boolean; readonly connected: boolean; readonly execPolicy?: ExecPolicyMode | null; readonly singleSessionEvidence?: string | null; readonly singleSessionCheckedAt?: number | null; }" },
           { name: "SshCredentialRefs", declaration: "export interface SshCredentialRefs { readonly password: string; readonly privateKey: string; readonly passphrase: string; }" },
           { name: "SshGroupInfo", declaration: "export interface SshGroupInfo { readonly groupId: string; readonly name: string; readonly profileCount: number; }" },
           { name: "SshSelectConnectionRequest", declaration: "export interface SshSelectConnectionRequest { readonly connectionId: string; }" },
@@ -331,13 +333,17 @@ export const TYPERT = {
           { name: "SshAgentsListResult", declaration: "export type SshAgentsListResult = SshResult<{ agents: Array<{ agentKey: string; label: string; isSubagent: boolean; running: boolean }> }>" },
           { name: "SshSetDefaultConnectionRequest", declaration: "export interface SshSetDefaultConnectionRequest { readonly agentKey: string; readonly connectionId: string; }" },
           { name: "SshSetDefaultConnectionResult", declaration: "export type SshSetDefaultConnectionResult = SshResult<{ agentKey: string; connectionId: string; borrowed: boolean }>" },
-          { name: "SshUsageLogListRequest", declaration: "export interface SshUsageLogListRequest { readonly limit?: number; }" },
-          { name: "SshUsageLogEntry", declaration: "export interface SshUsageLogEntry { readonly at: string; readonly kind: string; readonly agentKey?: string | null; readonly connectionId?: string | null; readonly digest?: string | null; readonly source?: string | null; }" },
+          { name: "SshUsageLogListRequest", declaration: "export interface SshUsageLogListRequest { readonly limit?: number; readonly after?: number; readonly before?: number; readonly agentKey?: string; readonly connectionId?: string; }" },
+          { name: "SshUsageLogEntry", declaration: "export interface SshUsageLogEntry { readonly at: string; readonly kind: string; readonly agentKey?: string | null; readonly connectionId?: string | null; readonly digest?: string | null; readonly source?: string | null; readonly agentTitle?: string; }" },
           { name: "SshUsageLogListResult", declaration: "export type SshUsageLogListResult = SshResult<{ events: SshUsageLogEntry[] }>" },
           { name: "SshOwnershipConfirmRequest", declaration: "export interface SshOwnershipConfirmRequest { readonly profileId?: string; readonly connectionId?: string; readonly all?: boolean; }" },
           { name: "SshOwnershipConfirmResult", declaration: "export type SshOwnershipConfirmResult = SshResult<{ remaining: number }>" },
           { name: "SshOwnershipPendingListRequest", declaration: "export interface SshOwnershipPendingListRequest {}" },
-          { name: "SshOwnershipPendingListResult", declaration: "export type SshOwnershipPendingListResult = SshResult<{ pending: Array<{ profileId: string; profileName: string | null; host: string | null; port: number | null; username: string | null; staleOwnerKey: string; staleOwnerLabel: string; staleAt: string; liveConnectionId: string | null }> }>" }
+          { name: "SshOwnershipPendingListResult", declaration: "export type SshOwnershipPendingListResult = SshResult<{ pending: Array<{ profileId: string; profileName: string | null; host: string | null; port: number | null; username: string | null; staleOwnerKey: string; staleOwnerLabel: string; staleAt: string; liveConnectionId: string | null }> }>;" },
+          { name: "SshOwnershipTransferRequest", declaration: "export interface SshOwnershipTransferRequest { readonly connectionId: string; readonly agentKey: string; }" },
+          { name: "SshOwnershipTransferResult", declaration: "export type SshOwnershipTransferResult = SshResult<{ ok: true; connectionId: string; agentKey: string; absorbedBorrow: boolean }>;" },
+          { name: "SshConnectionKeepSetRequest", declaration: "export interface SshConnectionKeepSetRequest { readonly connectionId: string; readonly keep: boolean; }" },
+          { name: "SshConnectionKeepSetResult", declaration: "export type SshConnectionKeepSetResult = SshResult<{ connectionId: string; keep: boolean }>;" }
         ]
       }
     ]

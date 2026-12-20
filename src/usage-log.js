@@ -1,5 +1,7 @@
 /**
- * Step-two G: the minimal usage log.
+ * Step-two G: the minimal usage log. v0.8.0 step 3b grows it into the full
+ * usage log (design §3): day-sharded storage keys, retention pruning and
+ * filtered queries — all judged by `record.at`, never by the key shape.
  *
  * What it is: an append-only, in-memory ring of structured events, with an
  * optional storage-table mirror the service writes best-effort. Every event
@@ -8,11 +10,12 @@
  * panel, which means secrets never land here even when the command that
  * produced them did.
  *
- * What it is not (deliberately, per the step-two scope): no per-day pruning,
- * no filter views, no query language. The ring is bounded (oldest dropped
- * first), and clearing is a single call.
+ * What it is not: a query language. The ring stays bounded (oldest dropped
+ * first) as the live decoration; the durable half (ssh_fleet_usage) carries
+ * the retention window and the filters.
  */
 import { redactForModel } from "./redact.js";
+import { randomUUID } from "node:crypto";
 
 /** The single command-digest implementation: redact → collapse → truncate. */
 export function digestCommand(command) {
@@ -53,4 +56,35 @@ export function createUsageLog({ limit = 500 } = {}) {
       events.length = 0;
     }
   };
+}
+
+/**
+ * v0.8.0 step 3b (design §3, D12): the day-shard row-key convention for NEW
+ * usage events — `YYYYMMDD-<epoch-ms>-<uuid8>` in LOCAL time, so a day's
+ * events cluster lexicographically. The prefix is a CONVENTION only: query
+ * and pruning judge by `record.at`, which is why the legacy
+ * `${Date.now()}-${uuid8}` keys keep working untouched and need no migration.
+ */
+export function usageShardDayKey(date = new Date()) {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, "0");
+  const day = String(date.getDate()).padStart(2, "0");
+  return `${year}${month}${day}`;
+}
+
+/** One new-event storage key: day shard + millisecond stamp + random tail. */
+export function usageEventRowId(date = new Date()) {
+  return `${usageShardDayKey(date)}-${date.getTime()}-${randomUUID().slice(0, 8)}`;
+}
+
+/**
+ * Retention judgment (design §3): an event is expired when `record.at` is
+ * older than the cutoff. The key shape is deliberately irrelevant — legacy
+ * ms keys and new day-shard keys alike. An unparseable stamp is KEPT rather
+ * than deleted on doubt (a prune must never widen into data loss).
+ */
+export function isExpiredUsageRecord(record, cutoffMs) {
+  const at = Date.parse(record?.at ?? "");
+  if (!Number.isFinite(at)) return false;
+  return at < cutoffMs;
 }

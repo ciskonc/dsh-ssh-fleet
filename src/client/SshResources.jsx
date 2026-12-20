@@ -365,7 +365,9 @@ function ResourceEditor({ initial, groups, profiles, sharedCredentials = [], cre
             <Field label={t("单会话主机")} hint={t("该服务器同时只允许 1 个登录会话。勾选后，同一台机器上的多个 Agent 不再各自新建连接（新建会把对方踢下线），而是共用同一条连接（共用按借用处理，需在面板批准）")}>
               <Check label={t("同一资源同时只保留一条登录会话")} checked={form.singleSessionHost} onChange={set("singleSessionHost")} />
               {initial?.singleSessionDetected === true && !form.singleSessionHost
-                ? <div style={styles.advNotice}>{t("插件已自动识别到该服务器只允许 1 个会话（另一条连接被新连接挤掉）。勾选后生效；不勾选并保存则忽略此识别。")}</div>
+                ? <div style={styles.advNotice}>{typeof initial.singleSessionEvidence === "string" && initial.singleSessionEvidence !== ""
+                    ? t(`插件已自动识别到该服务器疑似只允许 1 个登录会话（证据：${initial.singleSessionEvidence}）。识别仅作提示、不会自动生效；勾选「单会话主机」后生效，取消勾选不会清除识别。`)
+                    : t("插件已自动识别到该服务器疑似只允许 1 个登录会话（如另一条连接被新连接挤掉）。识别仅作提示、不会自动生效；勾选「单会话主机」后生效，取消勾选不会清除识别。")}</div>
                 : null}
             </Field>
           </div>
@@ -701,10 +703,31 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
   // (the strip's RPC), NOT agentSettingsSave: the save-request schema
   // deliberately omits the key so the two entries can never double-write.
   const [strictStandalone, setStrictStandalone] = useState(null);
+  // v0.8.0 step 3a: 连接回收 switches (design §2.2/§2.9). Both default OFF;
+  // the idle window is 1–120 minutes. null = not loaded yet.
+  const [reclaimEndDisconnect, setReclaimEndDisconnect] = useState(null);
+  const [reclaimIdleDisconnect, setReclaimIdleDisconnect] = useState(null);
+  const [reclaimIdleMinutes, setReclaimIdleMinutes] = useState("5");
+  const [reclaimSaving, setReclaimSaving] = useState(false);
+  // v0.8.0 step 3b: SSH usage log view (design §3). Retention days (1–90,
+  // default 7), per-conversation / per-connection filters and the
+  // newest-first event list read from the storage domain.
+  const [usageRetentionDays, setUsageRetentionDays] = useState("7");
+  const [usageSaving, setUsageSaving] = useState(false);
+  const [usageEvents, setUsageEvents] = useState([]);
+  const [usageFilterAgent, setUsageFilterAgent] = useState("");
+  const [usageFilterConnection, setUsageFilterConnection] = useState("");
+  const [usageLoading, setUsageLoading] = useState(false);
+  const [usageAgentOptions, setUsageAgentOptions] = useState([]);
+  const [usageConnectionOptions, setUsageConnectionOptions] = useState([]);
   const [borrowRequestMinutes, setBorrowRequestMinutes] = useState("5");
   const [queueMinutes, setQueueMinutes] = useState("10");
-  const [leaseMinutes, setLeaseMinutes] = useState("10");
-  const [borrowSaving, setBorrowSaving] = useState(false);
+   const [leaseMinutes, setLeaseMinutes] = useState("10");
+   const [borrowSaving, setBorrowSaving] = useState(false);
+   // v0.8.0 step 3d: queue mode (design §5). "sync" parks a queued call until
+   // its turn; "async" returns a receipt and wakes the caller when the turn
+   // comes. null = not loaded yet.
+   const [queueMode, setQueueMode] = useState(null);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [installKind, setInstallKind] = useState(null);
   const updateSequence = React.useRef(0);
@@ -763,13 +786,22 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
           setDefaultUsername(settings.defaultUsername ?? null);
           setAllowBorrow(settings.allowBorrow === true);
           setBorrowReminders(settings.borrowReminders !== false);
+          // v0.8.0 step 3a: reclaim switches (both default OFF; minutes clamp
+          // to 1–120 on the host, default 5).
+          setReclaimEndDisconnect(settings.reclaimEndDisconnect === true);
+          setReclaimIdleDisconnect(settings.reclaimIdleDisconnect === true);
+          setReclaimIdleMinutes(String(settings.reclaimIdleMinutes ?? 5));
+          // v0.8.0 step 3b: usage-log retention days (1–90, default 7).
+          setUsageRetentionDays(String(settings.usageRetentionDays ?? 7));
           // v0.7.4: read-back only (the result schema declares it; the save
           // request does not). Default OFF, so an absent field reads as off.
           setStrictStandalone(settings.disclosureStrictStandalone === true);
           setBorrowRequestMinutes(String(Math.round((settings.borrowRequestTimeoutMs ?? 300_000) / 60_000)));
           setQueueMinutes(String(Math.round((settings.queueTimeoutMs ?? 600_000) / 60_000)));
-          setLeaseMinutes(String(Math.round((settings.leaseTimeoutMs ?? 600_000) / 60_000)));
-        }
+           setLeaseMinutes(String(Math.round((settings.leaseTimeoutMs ?? 600_000) / 60_000)));
+           // v0.8.0 step 3d: queue mode ("sync" default / "async").
+           setQueueMode(settings.queueMode === "async" ? "async" : "sync");
+         }
       } catch {
         if (alive) {
           setAgentAutoConnect(false);
@@ -838,10 +870,109 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
       setError(null);
     } catch (cause) {
       setError(cause?.message ?? String(cause));
+     } finally {
+       setBorrowSaving(false);
+     }
+   };
+
+  // v0.8.0 step 3d: queue mode (design §5). A one-key patch; the host clamps
+  // anything that is not exactly "async" to "sync" and reads the saved value
+  // back into the control.
+  const saveQueueModeSetting = async (nextQueueMode) => {
+    setBorrowSaving(true);
+    try {
+      const saved = await api.agentSettingsSaveRequest({ queueMode: nextQueueMode });
+      setQueueMode(saved.queueMode === "async" ? "async" : "sync");
+      setError(null);
+    } catch (cause) {
+      setError(cause?.message ?? String(cause));
     } finally {
       setBorrowSaving(false);
     }
   };
+
+   // v0.8.0 step 3a: 连接回收 settings (design §2.9). A patch carries only the
+  // keys being changed — the host keeps the stored value for anything absent.
+  // The idle minutes clamp to 1–120 on the host, so the saved value is read
+  // back into the field instead of the form trusting its own input.
+  const saveReclaimSettings = async (patch = {}) => {
+    setReclaimSaving(true);
+    try {
+      const saved = await api.agentSettingsSaveRequest(patch);
+      setReclaimEndDisconnect(saved.reclaimEndDisconnect === true);
+      setReclaimIdleDisconnect(saved.reclaimIdleDisconnect === true);
+      setReclaimIdleMinutes(String(saved.reclaimIdleMinutes ?? 5));
+      setError(null);
+    } catch (cause) {
+      setError(cause?.message ?? String(cause));
+    } finally {
+      setReclaimSaving(false);
+    }
+  };
+
+  // ── v0.8.0 step 3b: SSH usage log (design §3) ──────────────────────────────
+  // The list query carries the current filters (host-side, against record.at);
+  // the dropdown options come from one unfiltered pass so a filtered view can
+  // never hide the choices that would clear the filter. Ended conversations
+  // keep their events — the host answers agentTitle best-effort and the rows
+  // fall back to the agent-xxxx short label.
+  const loadUsageLog = async (overrides = {}) => {
+    const agentKey = overrides.agentKey ?? usageFilterAgent;
+    const connectionId = overrides.connectionId ?? usageFilterConnection;
+    setUsageLoading(true);
+    try {
+      const result = await api.usageLogList({
+        limit: 200,
+        ...(agentKey ? { agentKey } : {}),
+        ...(connectionId ? { connectionId } : {})
+      });
+      setUsageEvents(result?.events ?? []);
+      setError(null);
+    } catch (cause) {
+      setError(cause?.message ?? String(cause));
+    } finally {
+      setUsageLoading(false);
+    }
+  };
+
+  const loadUsageLogOptions = async () => {
+    try {
+      const result = await api.usageLogList({ limit: 500 });
+      const agents = new Map();
+      const connections = new Set();
+      for (const entry of result?.events ?? []) {
+        if (entry.agentKey && !agents.has(entry.agentKey)) agents.set(entry.agentKey, entry.agentTitle ?? null);
+        if (entry.connectionId) connections.add(entry.connectionId);
+      }
+      setUsageAgentOptions([...agents.entries()].map(([agentKey, title]) => ({ agentKey, title })));
+      setUsageConnectionOptions([...connections]);
+    } catch { /* the list query surfaces errors; the options stay as-is */ }
+  };
+
+  const saveUsageRetention = async () => {
+    setUsageSaving(true);
+    try {
+      const saved = await api.agentSettingsSaveRequest({ usageRetentionDays: Number(usageRetentionDays) || undefined });
+      // The host clamps to 1–90 and prunes at once on save (design §3), so
+      // the saved value is read back and the list re-loaded instead of the
+      // form trusting its own input.
+      setUsageRetentionDays(String(saved.usageRetentionDays ?? 7));
+      setError(null);
+      await Promise.all([loadUsageLog(), loadUsageLogOptions()]);
+    } catch (cause) {
+      setError(cause?.message ?? String(cause));
+    } finally {
+      setUsageSaving(false);
+    }
+  };
+
+  // Load the usage log + filter options once with the rest of the page.
+  // (The repo runs no react-hooks plugin, so the dependency array is the
+  // usual [api] shape the rest of this file follows.)
+  useEffect(() => {
+    void loadUsageLogOptions();
+    void loadUsageLog();
+  }, [api]);
 
   // v0.7.4: the strict switch writes through disclosureSet — the same RPC
   // the disclosure strip uses. agentSettingsSave would silently drop the key
@@ -1257,9 +1388,19 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
               <strong style={styles.sectionTitle}>{t("借用提醒")}</strong>
               <small style={styles.settingDetail}>{t("其他 Agent 借用你的连接、以及你收回借用完成时，提醒你的会话（每个借用者对同一条连接只提醒首次，不唤醒会话）。关闭后这两类提醒不再投递；面板徽标与使用日志不受影响，单会话主机被挤下线的通知也不受影响。")}</small>
             </span>
-            <input type="checkbox" checked={borrowReminders === true} disabled={borrowReminders === null || borrowSaving} onChange={(event) => { void saveBorrowSettings(allowBorrow === true, event.target.checked); }} style={styles.settingCheck} data-dsh-ssh-fleet-borrow-reminders />
-          </label>
-          <div style={styles.borrowSettingRow}>
+             <input type="checkbox" checked={borrowReminders === true} disabled={borrowReminders === null || borrowSaving} onChange={(event) => { void saveBorrowSettings(allowBorrow === true, event.target.checked); }} style={styles.settingCheck} data-dsh-ssh-fleet-borrow-reminders />
+           </label>
+           <label style={{ ...styles.settingRow, padding: 0 }}>
+             <span>
+               <strong style={styles.sectionTitle}>{t("排队模式")}</strong>
+               <small style={styles.settingDetail}>{t("同步等待：调用阻塞直到轮到（现状）。异步唤醒：需要排队时立即返回回执，轮到时会唤醒你的会话并提示重新调用工具（每个会话每 30 秒最多唤醒一次，单个排队项最多唤醒 3 次）。")}</small>
+             </span>
+             <select value={queueMode ?? "sync"} disabled={queueMode === null || borrowSaving} onChange={(event) => { void saveQueueModeSetting(event.target.value); }} style={{ ...styles.input, width: 130 }} aria-label={t("排队模式")} data-dsh-ssh-fleet-queue-mode>
+               <option value="sync">{t("同步等待")}</option>
+               <option value="async">{t("异步唤醒")}</option>
+             </select>
+           </label>
+           <div style={styles.borrowSettingRow}>
             <label style={styles.borrowSettingItem}>
               <span style={styles.settingDetail}>{t("借用申请等待（分钟）")}</span>
               <input type="number" min={1} max={60} value={borrowRequestMinutes} onChange={(event) => setBorrowRequestMinutes(event.target.value)} onBlur={() => { void saveBorrowSettings(allowBorrow === true); }} disabled={allowBorrow === null || borrowSaving} style={{ ...styles.input, width: 88 }} aria-label={t("借用申请等待分钟数")} />
@@ -1275,6 +1416,87 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
             <button type="button" style={styles.secondary} disabled={borrowSaving} onClick={() => { void saveBorrowSettings(allowBorrow === true); }}>{borrowSaving ? t("保存中…") : t("保存")}</button>
           </div>
           <div style={styles.settingDetail}>{t("数值在保存时自动收敛到插件允许的范围（各 1–60 分钟）。借用与排队不设数量上限；面板始终显示前 3 个等待者。")}</div>
+        </section>
+        <section style={styles.groupPanel}>
+          <label style={{ ...styles.settingRow, padding: 0 }}>
+            <span>
+              <strong style={styles.sectionTitle}>{t("结束即断")}</strong>
+              <small style={styles.settingDetail}>{t("连接的拥有者（对话）结束后断开该连接并回收其资源。默认关闭＝不断开：连接保留为无主连接，任何对话可继续使用。若连接上有合格的借用者，会先自动转交给它，不会直接断开。")}</small>
+            </span>
+            <input type="checkbox" checked={reclaimEndDisconnect === true} disabled={reclaimEndDisconnect === null || reclaimSaving} onChange={(event) => { void saveReclaimSettings({ reclaimEndDisconnect: event.target.checked }); }} style={styles.settingCheck} data-dsh-ssh-fleet-reclaim-end />
+          </label>
+          <label style={{ ...styles.settingRow, padding: 0 }}>
+            <span>
+              <strong style={styles.sectionTitle}>{t("空闲即断")}</strong>
+              <small style={styles.settingDetail}>{t("连接超过设定时长无活动（无在途操作、无排队、无待批借用）后断开并回收。默认关闭＝不断开。无主连接（操作者自建）永不自动回收；标记「保留」的连接也会跳过。")}</small>
+            </span>
+            <input type="checkbox" checked={reclaimIdleDisconnect === true} disabled={reclaimIdleDisconnect === null || reclaimSaving} onChange={(event) => { void saveReclaimSettings({ reclaimIdleDisconnect: event.target.checked }); }} style={styles.settingCheck} data-dsh-ssh-fleet-reclaim-idle />
+          </label>
+          <div style={styles.borrowSettingRow}>
+            <label style={styles.borrowSettingItem}>
+              <span style={styles.settingDetail}>{t("空闲时长（分钟）")}</span>
+              <input type="number" min={1} max={120} value={reclaimIdleMinutes} onChange={(event) => setReclaimIdleMinutes(event.target.value)} onBlur={() => { void saveReclaimSettings({ reclaimIdleMinutes: Number(reclaimIdleMinutes) || undefined }); }} disabled={reclaimIdleDisconnect === null || reclaimSaving} style={{ ...styles.input, width: 88 }} aria-label={t("空闲即断分钟数")} data-dsh-ssh-fleet-reclaim-idle-minutes />
+            </label>
+            <button type="button" style={styles.secondary} disabled={reclaimSaving} onClick={() => { void saveReclaimSettings({ reclaimIdleMinutes: Number(reclaimIdleMinutes) || undefined }); }}>{reclaimSaving ? t("保存中…") : t("保存")}</button>
+          </div>
+          <div style={styles.settingDetail}>{t("空闲时长在保存时自动收敛到 1–120 分钟。结束即断与空闲即断都默认关闭；关闭时连接永不因回收而断开。")}</div>
+        </section>
+        {/* v0.8.0 step 3b: SSH usage log (design §3). Newest-first list read
+            from the storage domain, per-conversation / per-connection filters
+            and the retention-days knob. Ends conversations keep their events;
+            a missing title falls back to the agent-xxxx short label. */}
+        <section style={styles.groupPanel}>
+          <div style={styles.sectionBar}>
+            <h3 style={styles.sectionTitle}>{t("SSH 使用记录")}</h3>
+            <div style={styles.toolbarActions}>
+              <button type="button" style={styles.secondary} disabled={usageLoading} onClick={() => { void Promise.all([loadUsageLog(), loadUsageLogOptions()]); }}>{usageLoading ? t("加载中…") : t("刷新")}</button>
+            </div>
+          </div>
+          <small style={styles.settingDetail}>{t("记录连接的关键操作（借用、转交、回收、保留等），命令仅存脱敏摘要。可按对话或连接筛选，时间倒序。")}</small>
+          <div style={styles.borrowSettingRow}>
+            <label style={styles.borrowSettingItem}>
+              <span style={styles.settingDetail}>{t("保留天数")}</span>
+              <input type="number" min={1} max={90} value={usageRetentionDays} onChange={(event) => setUsageRetentionDays(event.target.value)} onBlur={() => { void saveUsageRetention(); }} disabled={usageSaving} style={{ ...styles.input, width: 88 }} aria-label={t("使用记录保留天数")} data-dsh-ssh-fleet-usage-retention />
+            </label>
+            <label style={styles.borrowSettingItem}>
+              <span style={styles.settingDetail}>{t("按对话")}</span>
+              <select value={usageFilterAgent} onChange={(event) => { const next = event.target.value; setUsageFilterAgent(next); void loadUsageLog({ agentKey: next }); }} disabled={usageLoading} style={{ ...styles.input, width: 180 }} aria-label={t("按对话筛选使用记录")} data-dsh-ssh-fleet-usage-filter-agent>
+                <option value="">{t("全部对话")}</option>
+                {usageAgentOptions.map((option) => <option key={option.agentKey} value={option.agentKey}>{option.title ?? `agent-${option.agentKey.slice(-8)}`}</option>)}
+              </select>
+            </label>
+            <label style={styles.borrowSettingItem}>
+              <span style={styles.settingDetail}>{t("按连接")}</span>
+              <select value={usageFilterConnection} onChange={(event) => { const next = event.target.value; setUsageFilterConnection(next); void loadUsageLog({ connectionId: next }); }} disabled={usageLoading} style={{ ...styles.input, width: 140 }} aria-label={t("按连接筛选使用记录")} data-dsh-ssh-fleet-usage-filter-connection>
+                <option value="">{t("全部连接")}</option>
+                {usageConnectionOptions.map((connectionId) => <option key={connectionId} value={connectionId}>{`#${connectionId.slice(-8)}`}</option>)}
+              </select>
+            </label>
+            <button type="button" style={styles.secondary} disabled={usageSaving} onClick={() => { void saveUsageRetention(); }}>{usageSaving ? t("保存中…") : t("保存")}</button>
+          </div>
+          <div style={styles.settingDetail}>{t("保留天数在保存时自动收敛到 1–90 天（默认 7 天）；更早的记录在启动时与每日自动清理。")}</div>
+          {usageEvents.length === 0 ? (
+            <div style={styles.empty}>{usageLoading ? t("加载使用记录中…") : t("暂无使用记录。")}</div>
+          ) : (
+            <div style={styles.usageLogTable} data-dsh-ssh-fleet-usage-log>
+              <div style={styles.usageLogHead}>
+                <span>{t("时间")}</span>
+                <span>{t("对话")}</span>
+                <span>{t("连接")}</span>
+                <span>{t("事件")}</span>
+                <span>{t("摘要")}</span>
+              </div>
+              {usageEvents.map((entry, index) => (
+                <div key={`${entry.at}-${index}`} style={styles.usageLogRow}>
+                  <span style={styles.usageLogCell}>{new Date(entry.at).toLocaleString()}</span>
+                  <span style={styles.usageLogCell}>{entry.agentTitle ?? (entry.agentKey ? `agent-${entry.agentKey.slice(-8)}` : "—")}</span>
+                  <span style={styles.usageLogCell}>{entry.connectionId ? `#${entry.connectionId.slice(-8)}` : "—"}</span>
+                  <span style={styles.usageLogCell}>{entry.kind}</span>
+                  <span style={styles.usageLogCell}>{entry.digest ?? ""}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
         <section style={styles.groupPanel}>
           <label style={{ ...styles.settingRow, padding: 0 }}>
@@ -1391,6 +1613,10 @@ function UpdateGuidance({ kind, openManager, onClose }) {
   );
 }
 
+// v0.8.0 step 3b: the usage-log table's five columns (time / conversation /
+// connection / event / digest) — shared by the head row and every data row.
+const USAGE_LOG_COLUMNS = "150px minmax(90px, 1.2fr) 90px minmax(110px, 1fr) 2fr";
+
 const styles = {
   // Settings owns the foreground color in both light and dark appearances.
   // Do not fall back to a hard-coded dark label here: this client bundle is
@@ -1418,6 +1644,13 @@ const styles = {
   borrowSettingRow: { display: "flex", flexWrap: "wrap", alignItems: "center", gap: 12, padding: "6px 0" },
   borrowSettingItem: { display: "flex", alignItems: "center", gap: 8, fontSize: 12 },
   settingDetail: { display: "block", marginTop: 2, fontSize: 12, lineHeight: 1.45, color: "var(--dsw-alias-label-secondary, inherit)" },
+  // v0.8.0 step 3b: usage-log table (design §3) — a plain grid, no new visual
+  // channel; the v0.7.7 four-axis model stays untouched (this is a settings
+  // list, not a connection-state surface).
+  usageLogTable: { display: "grid", border: "1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.3))", borderRadius: 8, overflow: "hidden", fontSize: 12 },
+  usageLogHead: { display: "grid", gridTemplateColumns: USAGE_LOG_COLUMNS, gap: 8, padding: "6px 10px", background: "rgba(127,127,127,.08)", color: "var(--dsw-alias-label-secondary, inherit)", fontWeight: 600 },
+  usageLogRow: { display: "grid", gridTemplateColumns: USAGE_LOG_COLUMNS, gap: 8, padding: "5px 10px", borderTop: "1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.2))", overflowWrap: "anywhere" },
+  usageLogCell: { minWidth: 0 },
   credentialName: { fontWeight: 600, lineHeight: 1.45 },
   segmented: { position: "relative", display: "flex", gap: 3, padding: 3, borderRadius: 8, background: "rgba(127,127,127,.14)", border: "1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.22))", marginBottom: 14 },
   // The track is neutral translucent grey, not a bg-layer token: this surface

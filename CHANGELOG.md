@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.0 - 2026-12-21
+
+- **3a 连接回收核心（生命周期事件 + 对账兜底）**：接线宿主 `agent/disposed` 事件——拥有者对话/Agent 销毁即触发其连接的回收处置；另有 30 秒对账扫描兜底（事件丢失、归档不销毁 agent 等路径）。**四档回收策略**（设置页「连接回收」节；三键 `reclaimEndDisconnect` / `reclaimIdleDisconnect` / `reclaimIdleMinutes` 进 `settingsRecordSchema` + 契约 + 回填）：**结束即断**（拥有者对话结束即断开其连接）；**空闲即断**（默认关；空闲阈值默认 5 分钟、可调 1–120 分钟）；**保留**（连接行「保留」按钮，`connectionKeepSet` RPC，豁免回收）；**无主豁免**（无主连接不自动断）。**拥有权自动转交**：拥有者结束时连接转给最早的有效借用者（无借用者则转无主）；**手动转交**：面板对话框 + `ownershipTransfer` RPC，把连接显式转给指定活跃对话（目标默认指针不变，设计 §2.6-5）。**回收前处置全链**：温和收回在途借用、撤排队项、撤待批申请、关该连接上的隧道与 DB 连接，再断物理连接。
+- **3b 使用日志完整版**：usage 存储改 `YYYYMMDD-` 前缀分片键（旧毫秒键读兼容）；清理与筛选按 `record.at` 时间戳；保留期 `usageRetentionDays` 默认 7 天、可调 1–90（每日定时清理）；`usageLogList` 扩 `after` / `before` / `agentKey` / `connectionId` 过滤并改读存储域；设置页新增「SSH 使用记录」视图（时间/对话/连接/事件/摘要，倒序，按对话/连接筛选，含已结束对话）。
+- **3c 受限主机探测增强**：信号 C 改**只读探测**——优先 `sshd -T`，失败回退读 `sshd_config`；探测结果写 `singleSessionDetected` + 证据 + `singleSessionCheckedAt` 时间戳；`Match` 块按部分可信处理；重连时重验、配置不再命中则清 detection（降级）；**假阳性归类器**（MaxStartups / fail2ban / pam_limits / maxlogins 四类拒绝形态不置 detected）；manual-off 时保留 `detected`（展示但不生效）；资源编辑器中英引导文案。**D10：探测永不自动生效，「单会话主机」手动勾选是唯一生效来源。**
+- **3d 异步排队**：新增 `queueMode` 设置（`sync` 默认 / `async`）。async 下竞争调用**立即返回排队回执**（queued / ticket / position / queueLength / message，面板与回复可见），轮到该调用时以 `followup` 固定模板唤醒（source `plugin:dsh-ssh-fleet`，过 v4 准入）；限速 30 秒/Agent、每 ticket 最多 3 次唤醒、超时不唤醒；usage 记 `queue-async-enqueued` / `queue-async-woke` 等事件。**范围**：`ssh_exec` 排队路径；租约等待（`ssh_write`）未异步化（列入后续）。
+- **修复（E2E 抓到的真缺陷）**：① async 排队回执补齐 `ssh_exec` 输出 schema 的 required 占位（`exitCode` / `stdout` / `commandId` 等；此前回执被宿主 schema 校验整体拒收、agent 只见 invalid output——render 优先判 queued，schema 不动）；② settings 保存的 `allowBorrow` 切换守卫（此前保存无关设置项会误撤销既有借用许可）。
+- **实现落点**：`src/agent-scope.js`（disposed 接线 / 对账 / 转交 / 回收处置）、`src/index.js`（回收扫描、`connectionKeepSet`、`ownershipTransfer`、usage 清理定时、回执占位）、`src/usage-log.js`（分片 / 保留期 / 过滤）、`src/restricted-host.js`（只读探测 / 假阳性归类）、`src/tools/ssh-session.js`（async 排队）、`src/schemas.js` / `src/descriptors.js` / `src/typert.js`（契约）、`src/client/SshPanel.jsx` / `src/client/SshResources.jsx`（回收节 / 保留 / 转交 / 使用记录视图）、i18n。
+- **测试**：新增 `test/reclaim-policy.mjs`、`test/ownership-transfer.mjs`、`test/usage-log-shards.mjs`、`test/restricted-hosts.mjs`、`test/queue-async.mjs`；扩展 `test/usage-log.mjs`、`test/restricted-host-share.mjs`、`test/agent-connect.mjs`、`test/credentials.mjs`。全量 **597/597** 全绿；lint 0、leak-scan clean（285）、build 0、host:admission PASS、i18n:extract clean；变异验证若干项按预期变红并恢复。
+- **审查**：方案经两席 qwen 对抗审查（无阻断），重要项全部吸收。
+- **E2E**（`demo/e2e-v0.8.0/`，索引 README 含 3a/3b/3c/3d 与 3d 缺陷复测小节）：S14 手动转交（对话框 → 转交 → 新归属直连成功、默认指针不变）、S15 空闲即断（分钟=1 开启 → sweep 断开 → 面板连接消失）、S16 使用日志（渲染 / 保留期落盘读回 / 按对话与连接筛选 / 清理默认 7 天与改后生效）、S11 探测（detected + 证据 + 不自动生效 + manual-off 保留）、S12 重验降级（配置改回 → detected 清除）、G 异步排队（修复后回执可见 → 唤醒 → re-call 成功）均 **PASS**，控制台 0 错误。**降级项**：S13 自动转交 / 结束即断 / 无主豁免——Web 面板无销毁 Agent 入口（归档不触发 `agent/disposed`），真机不可造，按方案 §2.11 降级由 `test/ownership-transfer.mjs` + `test/reclaim-policy.mjs` 共 31 例单测覆盖（含自动转交选最早有效借用者、对账兜底、幂等、冲突仅同 hostKey），如实报告。
+
 ## 0.7.7 - 2026-12-20
 
 - **服务器标签四轴正交状态模型**：标签承载的四类信息各占一条专属视觉通道，互不串扰——**归属 → 填充色**（own 蓝底白字 / other 灰底白字 / 无主中性底）；**激活态（你正查看的标签）→ 底部指示器**（+ `aria-selected`）；**活跃指示（Agent 正在操作）→ 顶部 2px 指示器**；**成员身份（本栏成员 / 跨栏）→ 边框线型**（实线 / 虚线）。每轴恰一条主通道，改一轴不再牵动其余轴的视觉；四态可自由叠加（如 own + 选中 + 活跃 + 实线）。

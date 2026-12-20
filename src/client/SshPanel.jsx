@@ -1169,6 +1169,43 @@ export function DefaultTargetPickerDialog({ agents, onPick, onCancel }) {
   );
 }
 
+/**
+ * v0.8.0 step 3a: the 「转交…」 dialog (design §2.6). Lists the live agents
+ * (agentsList — roots first, running before idle) and hands the chosen one the
+ * connection's ownership on click. Errors (agent-not-found /
+ * conflict-restricted-owner / connection-gone …) surface through the panel
+ * error strip via the caller.
+ */
+export function OwnershipTransferDialog({ agents, onPick, onCancel }) {
+  return (
+    <div style={panelStyles.dialogBackdrop} role="dialog" aria-label={t("转交连接拥有权")} onClick={onCancel}>
+      <div style={panelStyles.dialog} onClick={(event) => event.stopPropagation()}>
+        <div style={panelStyles.dialogTitle}>{t("转交连接拥有权")}</div>
+        <span style={panelStyles.temporaryTitle}>{t("选择要接收该连接拥有权的对话。转交后该对话成为连接的拥有者；若它正在借用此连接，其借用许可将自动并入拥有权。无主连接（操作者自建）也可以转交。")}</span>
+        <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: "50vh", overflowY: "auto" }}>
+          {(agents ?? []).map((agent) => (
+            <button
+              key={agent.agentKey}
+              type="button"
+              style={agent.running
+                ? { ...panelStyles.btnSecondary, borderWidth: 1.5, borderColor: "var(--dsh-ssh-fleet-working-border, #059669)", background: "var(--dsh-ssh-fleet-working-bg, rgba(5, 150, 105, 0.08))" }
+                : panelStyles.btnSecondary}
+              data-dsh-ssh-fleet-agent-state={agent.running ? "working" : "idle"}
+              title={agent.isSubagent ? t("子对话") : (agent.running ? t("工作中") : t("空闲"))}
+              onClick={() => onPick(agent)}
+            >
+              {agent.title || agent.label}
+            </button>
+          ))}
+        </div>
+        <div style={panelStyles.dialogActions}>
+          <button type="button" style={panelStyles.btnSecondary} onClick={onCancel}>{t("取消")}</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function BatchDialog({ api, task, onDone }) {
   const [profiles, setProfiles] = useState([]);
   const [selected, setSelected] = useState({});
@@ -1663,6 +1700,47 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
     }
   };
 
+  /**
+   * v0.8.0 step 3a: 「转交…」 (design §2.6). Unlike "set as default" there is
+   * no auto-pick — ownership is a deliberate hand-over, so the operator always
+   * chooses from the live-agent list. The dialog confirms; the RPC runs on pick.
+   */
+  const [ownershipTransferPicker, setOwnershipTransferPicker] = useState(null);
+  const startOwnershipTransfer = async (connectionId) => {
+    try {
+      const { agents } = await api.agentsList();
+      if (!agents || agents.length === 0) {
+        sshUiSetError(t("没有可转交的对话：当前没有任何活跃对话。"));
+        return;
+      }
+      setOwnershipTransferPicker({ connectionId, agents });
+    } catch (error) {
+      sshUiSetError(t(`转交连接拥有权失败：${error?.message ?? String(error)}`));
+    }
+  };
+  const confirmOwnershipTransfer = async (agent) => {
+    const connectionId = ownershipTransferPicker?.connectionId;
+    setOwnershipTransferPicker(null);
+    if (!connectionId) return;
+    try {
+      await api.ownershipTransfer(connectionId, agent.agentKey);
+      sshUiSetError(null);
+      await refreshConnections(api);
+    } catch (error) {
+      sshUiSetError(t(`转交连接拥有权失败：${error?.message ?? String(error)}`));
+    }
+  };
+  /** v0.8.0 step 3a: 「保留」 toggle (design §2.7) — flips the mark, refreshes. */
+  const toggleConnectionKeep = async (conn) => {
+    try {
+      await api.connectionKeepSet(conn.connectionId, !(conn.keep === true));
+      sshUiSetError(null);
+      await refreshConnections(api);
+    } catch (error) {
+      sshUiSetError(t(`设置保留失败：${error?.message ?? String(error)}`));
+    }
+  };
+
   return (
     <div style={panelStyles.workspace}>
       {/* v0.7.7 ARIA (plan §8.1): the server strip is a tablist; each row a tab. */}
@@ -1677,6 +1755,8 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
               onSelect={openConnectionInPane}
               onOwnerClick={openOwnerTab}
               onSetDefault={(connectionId) => { void setAsDefaultConnection(connectionId); }}
+              onKeepToggle={(conn) => { void toggleConnectionKeep(conn); }}
+              onTransfer={(connectionId) => { void startOwnershipTransfer(connectionId); }}
               onClose={closePaneTab}
               onAuxClose={closePaneTab}
             />
@@ -1693,6 +1773,8 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
             onSelect={openConnectionInPane}
             onOwnerClick={openOwnerTab}
             onSetDefault={(connectionId) => { void setAsDefaultConnection(connectionId); }}
+            onKeepToggle={(conn) => { void toggleConnectionKeep(conn); }}
+            onTransfer={(connectionId) => { void startOwnershipTransfer(connectionId); }}
             onAuxClose={hideForeignTab}
           />
         ))}
@@ -1727,6 +1809,14 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
           agents={defaultTargetPicker.agents}
           onPick={(agent) => { void confirmDefaultTarget(agent); }}
           onCancel={() => setDefaultTargetPicker(null)}
+        />
+      )}
+
+      {ownershipTransferPicker !== null && (
+        <OwnershipTransferDialog
+          agents={ownershipTransferPicker.agents}
+          onPick={(agent) => { void confirmOwnershipTransfer(agent); }}
+          onCancel={() => setOwnershipTransferPicker(null)}
         />
       )}
 
@@ -2094,7 +2184,7 @@ function ExecPolicyPill({ api, connectionId }) {
  * conversation in an on-screen note. On "own" tabs it stays a solid image —
  * the owning conversation is the one being looked at.
  */
-export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note", foreign = false, onSelect, onOwnerClick, onSetDefault, onClose, onAuxClose }) {
+export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note", foreign = false, onSelect, onOwnerClick, onSetDefault, onKeepToggle, onTransfer, onClose, onAuxClose }) {
   // Multi-agent scoping: every agent has its own default connection, so
   // there is no single "the agent's connection" any more. The badge
   // marks a connection an AGENT opened (its owner); which terminal the
@@ -2240,6 +2330,32 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
           aria-label={t(`把 ${conn.name || conn.host} 设为默认连接`)}
         >
           {t("设默认")}
+        </button>
+      )}
+      {onKeepToggle !== undefined && (
+        <button
+          type="button"
+          style={{ ...panelStyles.setDefaultBtn, ...(conn.keep === true ? { borderColor: "var(--dsh-ssh-fleet-working-border, #059669)", color: "var(--dsh-ssh-fleet-working-border, #059669)" } : {}), ...(tone ? { opacity: 0.85 } : {}) }}
+          onClick={() => onKeepToggle(conn)}
+          title={conn.keep === true
+            ? t("已保留：自动回收与自动转交都会跳过此连接。点击取消保留。")
+            : t("保留此连接：自动回收与自动转交都会跳过它（保留随连接走，转交后仍有效）。仅内存标记，插件重启后清空。")}
+          aria-label={conn.keep === true ? t(`取消保留 ${conn.name || conn.host}`) : t(`保留 ${conn.name || conn.host}`)}
+          data-dsh-ssh-fleet-keep={conn.keep === true ? "true" : "false"}
+        >
+          {conn.keep === true ? t("已保留") : t("保留")}
+        </button>
+      )}
+      {onTransfer !== undefined && (
+        <button
+          type="button"
+          style={{ ...panelStyles.setDefaultBtn, ...(tone ? { color: "inherit", opacity: 0.85 } : {}) }}
+          onClick={() => onTransfer(conn.connectionId)}
+          title={t("把此连接的拥有权转交给另一个对话。转交后新拥有者获得全部能力；无主连接（操作者自建）也可转交。")}
+          aria-label={t(`转交 ${conn.name || conn.host} 的拥有权`)}
+          data-dsh-ssh-fleet-transfer="true"
+        >
+          {t("转交…")}
         </button>
       )}
       {!foreign && (

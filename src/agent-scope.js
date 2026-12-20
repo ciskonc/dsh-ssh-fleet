@@ -68,7 +68,7 @@ export function isAgentKey(agentKey) {
 export const BORROWED_CALL_MAX_AGE_MS = 10 * 60_000;
 
 export function createAgentScope() {
-  /** connectionId -> { owner: string|null, lastUsedAt: number|null } */
+  /** connectionId -> { owner: string|null, lastUsedAt: number|null, keep: boolean } */
   const connections = new Map();
   /** agentKey -> connectionId */
   const defaults = new Map();
@@ -164,7 +164,7 @@ export function createAgentScope() {
 
     setOwner(connectionId, agentKey) {
       if (connectionId === undefined || connectionId === null) return false;
-      const entry = connections.get(connectionId) ?? { owner: null, lastUsedAt: null };
+      const entry = connections.get(connectionId) ?? { owner: null, lastUsedAt: null, keep: false };
       entry.owner = isAgentKey(agentKey) ? agentKey : null;
       connections.set(connectionId, entry);
       return true;
@@ -224,8 +224,33 @@ export function createAgentScope() {
 
     touch(connectionId, at = Date.now()) {
       if (connectionId === undefined || connectionId === null) return false;
-      const entry = connections.get(connectionId) ?? { owner: null, lastUsedAt: null };
+      const entry = connections.get(connectionId) ?? { owner: null, lastUsedAt: null, keep: false };
       entry.lastUsedAt = at;
+      connections.set(connectionId, entry);
+      return true;
+    },
+
+    // ── keep flag (v0.8.0 step 3a: 保留) ─────────────────────────────────────
+    //
+    // An operator-per-connection mark kept ONLY in this in-memory map: it is
+    // cleared on every plugin restart (decision D11 — same lifetime as the
+    // ownership table), rides along with the connection through an ownership
+    // transfer (same entry object), and makes every automatic reclaim/transfer
+    // rule skip this connection (decision D3 — highest priority). The ownership
+    // STORAGE domain is deliberately not extended: it is keyed per profile and
+    // cleared at boot, the wrong granularity for a per-connection mark.
+
+    /** Whether the operator marked this connection as keep. */
+    keepOf(connectionId) {
+      return connections.get(connectionId)?.keep === true;
+    },
+
+    /** Set/clear the keep flag. Survives transfers and ownership changes;
+     * gone when the connection record itself goes away (disconnect). */
+    setKeep(connectionId, keep) {
+      if (connectionId === undefined || connectionId === null) return false;
+      const entry = connections.get(connectionId) ?? { owner: null, lastUsedAt: null, keep: false };
+      entry.keep = keep === true;
       connections.set(connectionId, entry);
       return true;
     },
@@ -410,6 +435,17 @@ export function createAgentScope() {
       record.status = "revoked";
       record.revokedAt = at;
       return true;
+    },
+
+    /**
+     * Drop one permission record entirely (v0.8.0 step 3a, D14): an ownership
+     * transfer promotes the target borrower to owner, and an owner never needs
+     * a self-borrow — keeping the grant would let the new owner "revoke" a
+     * permission it no longer needs and confuse the ledger. Returns whether a
+     * record was removed.
+     */
+    deletePermission(agentKey, connectionId) {
+      return permissions.delete(permissionKey(agentKey, connectionId));
     },
 
     permissionsOfAgent(agentKey) {

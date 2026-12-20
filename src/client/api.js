@@ -515,6 +515,36 @@ export class SshApi {
   }
 
   /**
+   * v0.8.0 step 3a: hand a connection's ownership to the chosen agent
+   * (panel action 「转交…」). The previous owner is NOT forgotten when it is
+   * still alive; if the target was borrowing this connection its permission
+   * is dissolved into the promotion (D14). Works on unowned (operator)
+   * connections too — the operator initiates.
+   */
+  ownershipTransfer(connectionId, agentKey) {
+    return this.call("ownershipTransfer", { connectionId, agentKey });
+  }
+
+  /**
+   * v0.8.0 step 3a: set/clear the per-connection 「保留」 mark. In-memory
+   * only (cleared on restart, decision D11); while set, every automatic
+   * reclaim/transfer rule skips this connection (decision D3).
+   */
+  connectionKeepSet(connectionId, keep) {
+    return this.call("connectionKeepSet", { connectionId, keep });
+  }
+
+  /**
+   * v0.8.0 step 3b: the usage-log view (design §3). `filters` — all optional:
+   * `{ limit, after, before, agentKey, connectionId }`. after/before are
+   * millisecond timestamps compared against record.at; agentKey covers
+   * conversations that have already ended. Newest first.
+   */
+  usageLogList(filters = {}) {
+    return this.call("usageLogList", filters);
+  }
+
+  /**
    * Ownership confirm gate (step two F): profiles an agent owned before the
    * last plugin restart wait for the operator's confirmation; this lists
    * them (0.6.2 — the RPC existed since F but no panel UI ever called it).

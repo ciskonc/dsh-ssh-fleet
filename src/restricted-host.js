@@ -24,6 +24,21 @@
  *     operator confirmation before the sharing path may use it;
  *   - a server-side error string is attacker-controllable, so the text match
  *     alone never turns sharing on (see the caller in index.js).
+ *
+ * v0.8.0 step 3c adds three pieces on top of that baseline (design §4, D10):
+ *
+ *   - signal C corroboration: `parseSshdConfig` reads sshd config text (from
+ *     `sshd -T` or from /etc/ssh/sshd_config) and reports whether it EXPLICITLY
+ *     caps sessions at one. A `Match` block anywhere in the text downgrades the
+ *     evidence to "partial confidence" — the global section alone can miss a
+ *     per-user override.
+ *   - a false-positive classifier for signal B (`isFalsePositiveLimitForm`):
+ *     MaxStartups / fail2ban / pam_limits failures mention sessions but are
+ *     not a session-count limit, so they are excluded before anything is
+ *     recorded.
+ *   - evidence stays a SUGGESTION: nothing in this module ever enables the
+ *     sharing path; the operator's `singleSessionHost` tick remains the single
+ *     source of effect (D10).
  */
 
 import { hostKeyOf } from "./exec-hints.js";
@@ -48,6 +63,40 @@ const SESSION_LIMIT_PATTERNS = [
 ];
 
 /**
+ * Failure shapes that MENTION sessions but are not a session-count limit.
+ * Signal B (the text match) must exclude these before it records anything:
+ *
+ *   - MaxStartups caps UNAUTHENTICATED connections (a connection flood, not
+ *     a session cap);
+ *   - fail2ban bans an IP at the packet level (banned != session-limited);
+ *   - pam_limits caps logins per account (maxlogins) — a different resource.
+ *
+ * The list is deliberately narrow: an unknown shape stays eligible for the
+ * session-limit match, which alone still never enables anything (it only
+ * records a suggestion the operator must confirm).
+ */
+const FALSE_POSITIVE_FORMS = [
+  /max\s*startups/i,
+  /fail2ban/i,
+  /pam_limits/i,
+  /maxlogins/i
+];
+
+/**
+ * Whether a failure text has a known false-positive shape (MaxStartups /
+ * fail2ban / pam_limits). Keeps signal B from recording a verdict on a
+ * connection-level failure that only LOOKS session-related.
+ *
+ * @param {string|undefined|null} message - the server's failure text.
+ * @returns {boolean}
+ */
+export function isFalsePositiveLimitForm(message) {
+  const text = String(message ?? "");
+  if (text === "") return false;
+  return FALSE_POSITIVE_FORMS.some((pattern) => pattern.test(text));
+}
+
+/**
  * Whether a connect failure looks like a session-count refusal.
  *
  * @param {string|undefined|null} message - the server's failure text.
@@ -56,6 +105,9 @@ const SESSION_LIMIT_PATTERNS = [
 export function looksLikeSessionLimit(message) {
   const text = String(message ?? "");
   if (text === "") return false;
+  // A known false-positive shape wins over any session-limit wording: the
+  // server said "max startups" / "fail2ban" / "pam_limits", not a session cap.
+  if (isFalsePositiveLimitForm(text)) return false;
   return SESSION_LIMIT_PATTERNS.some((pattern) => pattern.test(text));
 }
 
@@ -143,4 +195,69 @@ export function detectPeerSqueeze(connection, peers, { now = Date.now() } = {}) 
     return { squeezed: true, peer };
   }
   return { squeezed: false, peer: null };
+}
+
+/**
+ * Parse sshd config text — either the effective dump of `sshd -T` (one
+ * lowercase `keyword value` per line) or the raw /etc/ssh/sshd_config (mixed
+ * case, comments, includes, Match blocks). Pure and read-only.
+ *
+ * The verdict is deliberately narrow: only an EXPLICIT `MaxSessions` value of
+ * 1 or less counts as a hit (the sshd default is 10, so an absent line means
+ * "not single-session"). A `Match` block anywhere in the text marks the
+ * evidence "partial confidence": the section we can see may be overridden per
+ * user, so the global value alone proves less.
+ *
+ * @param {string|undefined|null} text - config text from either source.
+ * @returns {{ parsed: boolean, hit: boolean, maxSessions: number|null, matchBlock: boolean }}
+ *   - `parsed` — the text carried at least one real (non-comment) line; when
+ *     false the caller must give up and write NOTHING (not even a clear).
+ *   - `hit` — an explicit MaxSessions <= 1 was found.
+ *   - `maxSessions` — the parsed value, or null when the key is absent.
+ *   - `matchBlock` — a Match block was seen (evidence is only partial).
+ */
+export function parseSshdConfig(text) {
+  const source = String(text ?? "");
+  let hasContent = false;
+  let maxSessions = null;
+  let matchBlock = false;
+  for (const rawLine of source.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    hasContent = true;
+    if (/^match\b/i.test(line)) {
+      matchBlock = true;
+      continue;
+    }
+    if (maxSessions === null) {
+      const entry = /^maxsessions\s+(-?\d+)\b/i.exec(line);
+      if (entry !== null) {
+        const value = Number.parseInt(entry[1], 10);
+        if (Number.isFinite(value)) maxSessions = value;
+      }
+    }
+  }
+  return {
+    parsed: hasContent,
+    hit: maxSessions !== null && maxSessions <= 1,
+    maxSessions,
+    matchBlock
+  };
+}
+
+/**
+ * The evidence summary stored on the profile when signal C hits: the source
+ * it was read from, the value seen, and — when a Match block was present —
+ * the partial-confidence marker. A plain technical string (data shown in the
+ * panel, not prose to translate); the bilingual guidance around it lives in
+ * the caller.
+ *
+ * @param {{ maxSessions: number|null, matchBlock: boolean }} verdict - a parseSshdConfig result.
+ * @param {string} sourceLabel - e.g. "sshd -T" or "sshd_config".
+ * @returns {string}
+ */
+export function buildSingleSessionEvidence(verdict, sourceLabel) {
+  const value = verdict.maxSessions === null ? "maxsessions unset" : `maxsessions ${verdict.maxSessions}`;
+  const confidence = verdict.matchBlock === true ? " (Match block present; partial confidence)" : "";
+  return `${sourceLabel}: ${value}${confidence}`;
 }

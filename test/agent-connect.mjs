@@ -241,6 +241,39 @@ function connection(id, overrides = {}) {
   assert.equal(kept.value.allowBorrow, false);
 }
 
+// ── saving an unrelated setting never revokes live borrows (E2E 3d defect) ───
+{
+  // Regression (E2E 3d): agentSettingsSave ended with
+  // `if (!loaded.allowBorrow) revokeAllBorrowPermissions("switch-off")` — a
+  // final-STATE check with no transition guard. An instance whose allowBorrow
+  // was never on (the default) revoked every live borrow permission —
+  // operator-approved included — on every settings save: flipping queueMode to
+  // "async" alone fired a switch-off revocation of both live connections.
+  // Only a genuine on→off flip may revoke (decision 55: "flipping the switch
+  // off is revoking every live permission"); saving any other setting while
+  // the switch stays off must not.
+  const service = makeService();
+  service.allowBorrow = false; // the default posture — never enabled here
+  let revokeCalls = 0;
+  service.revokeAllBorrowPermissions = () => { revokeCalls += 1; };
+
+  // Saving unrelated settings (3d queueMode, 3a reclaim, 3b retention) while
+  // allowBorrow stays off: no revocation.
+  await service.agentSettingsSave(agentSettingsSaveRequestSchema.parse({ queueMode: "async" }));
+  await service.agentSettingsSave(agentSettingsSaveRequestSchema.parse({ reclaimEndDisconnect: true }));
+  await service.agentSettingsSave(agentSettingsSaveRequestSchema.parse({ usageRetentionDays: 14 }));
+  assert.equal(revokeCalls, 0, "saving unrelated settings never revokes borrows while allowBorrow stays off");
+
+  // A genuine on→off flip DOES revoke (decision 55).
+  service.allowBorrow = true;
+  await service.agentSettingsSave(agentSettingsSaveRequestSchema.parse({ allowBorrow: false }));
+  assert.equal(revokeCalls, 1, "flipping allowBorrow on→off revokes live borrows");
+
+  // Saving allowBorrow:false again while already off is not a transition.
+  await service.agentSettingsSave(agentSettingsSaveRequestSchema.parse({ allowBorrow: false }));
+  assert.equal(revokeCalls, 1, "saving allowBorrow:false while already off is not a transition");
+}
+
 // ── profileSave auto-remembers the last-used username (issue #36 feedback) ──
 {
   const profiles = [];

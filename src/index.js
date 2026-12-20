@@ -27,10 +27,10 @@ import { EXEC_CWD_ERROR_PREFIX, buildAgentCwdCommand, buildCwdAwareCommand, exec
 import { buildTrashCommand, parseSimpleDeleteCommand, parseTrashOutput } from "./trash.js";
 import { scpCommand, scpDownload, scpDownloadToFile, scpUpload, scpUploadFromFile } from "./scp.js";
 import { redactForModel } from "./redact.js";
-import { createUsageLog, digestCommand } from "./usage-log.js";
+import { createUsageLog, digestCommand, isExpiredUsageRecord, usageEventRowId } from "./usage-log.js";
 import { PEER_ACTIVITY_WINDOW_MS, REMOTE_PROBE_COMMAND, REMOTE_PROBE_RETRY_MS, hostKeyOf, maskPeerDigest, parseRemoteProbe, shouldSuppressPeerActivity, shellSyntaxNoteKey } from "./exec-hints.js";
 import { isTransientConnectError } from "./net-errors.js";
-import { detectPeerSqueeze, findRestrictedHostConnection, looksLikeSessionLimit, restrictedHostState } from "./restricted-host.js";
+import { buildSingleSessionEvidence, detectPeerSqueeze, findRestrictedHostConnection, looksLikeSessionLimit, parseSshdConfig, restrictedHostState } from "./restricted-host.js";
 import { isIdentMismatchError, withRepairedBanner } from "./ssh-banner.js";
 import { createAuthTracker, makeAuthHandler, classifyConnectFailure, formatConnectFailure, wasAuthCut, CONNECT_FAILURE_STAGES } from "./ssh-auth.js";
 import { applyAgentForwarding } from "./ssh-agent.js";
@@ -140,10 +140,30 @@ const { Client } = ssh2;
 
 const RECONNECT_BASE_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30000;
+// v0.8.0 step 3a: the reconcile backstop + idle-reclaim sweep cadence (design
+// §2.1/§2.4: 30s). Unref'd and effect-owned, so it never holds the process.
+const RECLAIM_SWEEP_INTERVAL_MS = 30_000;
+// v0.8.0 step 3b: usage-log retention (design §3, outline ruling 4 — 7 days,
+// NOT the design doc's stale 3). The daily timer is unref'd + effect-owned;
+// the write-time prune is debounced so a chatty connection never scans the
+// index per event.
+const USAGE_RETENTION_DEFAULT_DAYS = 7;
+const USAGE_RETENTION_TIMER_MS = 24 * 60 * 60 * 1000;
+const USAGE_PRUNE_MIN_INTERVAL_MS = 60 * 60 * 1000;
+// v0.8.0 step 3d: async-queue wake pacing (design §5). The host applies NO
+// message-rate or hop limit on follow-up wakes (dsh-tool-session-control
+// README), so the plugin paces itself: one wake per agent per 30s, and a
+// ticket is woken at most 3 times before it is dropped.
+const QUEUE_WAKE_RATE_LIMIT_MS = 30_000;
+const QUEUE_TICKET_MAX_WAKES = 3;
 const RECONNECT_WAIT_MS = 30000;
 // How long a second agent waits for a first, still-connecting attempt to the
 // same single-session host before it gives up on sharing and opens its own.
 const RESTRICTED_HOST_WAIT_MS = 30000;
+// v0.8.0 step 3c: per-command timeout for the signal-C sshd-config probe
+// (`sshd -T`, then the /etc/ssh/sshd_config fallback). Short on purpose —
+// the probe is best-effort background work and must never stall a connect.
+const SINGLE_SESSION_PROBE_TIMEOUT_MS = 8000;
 // Stream push keepalive: when the terminal is idle the generator still yields
 // an empty item at this cadence, so the client can tell a live-but-quiet
 // terminal from a dead WebSocket mux.
@@ -257,6 +277,12 @@ const profileRecordSchema = z.object({
   // records an OBSERVATION; the operator confirms it by ticking
   // `singleSessionHost`, and only that tick enables sharing.
   singleSessionDetected: z.boolean().nullable().optional(),
+  // Signal C (v0.8.0 3c): the sshd-config evidence behind `singleSessionDetected`
+  // and when it was last checked. Optional so pre-3c records load without a
+  // migration. The evidence is display-only — it never enables sharing on its
+  // own (D10); only the `singleSessionHost` tick does.
+  singleSessionEvidence: z.string().nullable().optional(),
+  singleSessionCheckedAt: z.number().nullable().optional(),
   proxyJump: z.array(z.union([z.object({ profileId: z.string().uuid() }), z.object({
     host: z.string(), port: z.number().int(), username: z.string(),
     authKind: z.enum(["credential", "password", "key"]).optional(), credentialId: z.string().uuid().optional(), hostKeyMode: z.string().optional()
@@ -433,6 +459,26 @@ export const settingsRecordSchema = z.object({
   // is dropped with queue-timeout (separate from the command's own timeout).
   queueTimeoutMs: z.number().optional(),
   leaseTimeoutMs: z.number().optional(),
+  // v0.8.0 step 3a: connection reclaim switches (design §2.2). BOTH default
+  // OFF (decision D1: 默认关＝不断开 — a record that predates the field keeps
+  // the pre-0.8.0 "never disconnect" posture). reclaimIdleMinutes bounds the
+  // idle judgment (1–120, default 5). MUST be declared here: this schema is
+  // also the storage read filter, and an undeclared key is silently dropped
+  // after a restart (the v0.7.2 borrowReminders lesson).
+  reclaimEndDisconnect: z.boolean().optional(),
+  reclaimIdleDisconnect: z.boolean().optional(),
+  reclaimIdleMinutes: z.number().optional(),
+  // v0.8.0 step 3b: usage-log retention window in days (design §3). Default
+  // 7, operator-adjustable 1–90; the boot prune and the daily timer read it.
+  // MUST be declared here: this schema is also the storage read filter, and
+  // an undeclared key is silently dropped after a restart.
+  usageRetentionDays: z.number().optional(),
+  // v0.8.0 step 3d: queue mode (design §5). "sync" (default) parks a queued
+  // call in the FIFO until its turn; "async" returns a receipt immediately
+  // and wakes the caller with a follow-up when the turn comes. MUST be
+  // declared here: this schema is also the storage read filter, and an
+  // undeclared key is silently dropped after a restart.
+  queueMode: z.enum(["sync", "async"]).optional(),
   updatedAt: z.string().optional()
 });
 
@@ -541,8 +587,51 @@ export function loadSettingsRecord(record = {}) {
     allowBorrow: record.allowBorrow === true,
     borrowRequestTimeoutMs: normalizeDuration(record.borrowRequestTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 300_000 }),
     queueTimeoutMs: normalizeDuration(record.queueTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 600_000 }),
-    leaseTimeoutMs: normalizeDuration(record.leaseTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 600_000 })
+    leaseTimeoutMs: normalizeDuration(record.leaseTimeoutMs, { min: 60_000, max: 3_600_000, fallback: 600_000 }),
+    // v0.8.0 step 3a: reclaim switches default OFF (`=== true`, decision D1);
+    // a record that predates the field must keep the pre-0.8.0 posture.
+    reclaimEndDisconnect: record.reclaimEndDisconnect === true,
+    reclaimIdleDisconnect: record.reclaimIdleDisconnect === true,
+    reclaimIdleMinutes: normalizeIdleMinutes(record.reclaimIdleMinutes),
+    // v0.8.0 step 3b: retention window (design §3). A record that predates
+    // the field lands on the 7-day default.
+    usageRetentionDays: normalizeRetentionDays(record.usageRetentionDays),
+    // v0.8.0 step 3d: queue mode (design §5). Anything that is not exactly
+    // "async" lands on "sync" — a record that predates the field keeps the
+    // pre-0.8.0 blocking posture.
+    queueMode: normalizeQueueMode(record.queueMode)
   };
+}
+
+/**
+ * Clamp the operator-configured idle-reclaim window into 1..120 minutes;
+ * anything that is not a finite positive number lands on the default (5).
+ * Extracted so boot, the save path and the tests share one reading (D1).
+ */
+export function normalizeIdleMinutes(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 5;
+  return Math.min(120, Math.max(1, Math.round(value)));
+}
+
+/**
+ * Clamp the operator-configured usage-log retention into 1..90 days; anything
+ * that is not a finite positive number lands on the default (7 — outline
+ * ruling 4, design §3). Extracted so boot, the save path, the prune and the
+ * tests share one reading.
+ */
+export function normalizeRetentionDays(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return USAGE_RETENTION_DEFAULT_DAYS;
+  return Math.min(90, Math.max(1, Math.round(value)));
+}
+
+/**
+ * Clamp the operator-configured queue mode to "sync" | "async"; anything else
+ * (absent, a typo, a non-string) lands on "sync" — the pre-0.8.0 blocking
+ * posture (design §5, step 3d). Extracted so boot, the save path and the
+ * tests share one reading.
+ */
+export function normalizeQueueMode(value) {
+  return value === "async" ? "async" : "sync";
 }
 
 /**
@@ -754,6 +843,42 @@ export default class SshOpsService extends TypertRemoteService {
    * timeout; the settings page carries it from step two H on.
    */
   queueTimeoutMs = 600_000;
+  /**
+   * v0.8.0 step 3a: connection reclaim switches (design §2.2). Both OFF by
+   * default (decision D1: 默认关＝不断开); the idle window is 1–120 minutes,
+   * default 5. Persisted in ssh_fleet_settings; the settings page owns them.
+   */
+  reclaimEndDisconnect = false;
+  reclaimIdleDisconnect = false;
+  reclaimIdleMinutes = 5;
+  /**
+   * v0.8.0 step 3d: queue mode (design §5). "sync" (default) parks a queued
+   * call in the FIFO until its turn; "async" returns a receipt immediately
+   * and wakes the caller with a follow-up when the turn comes. Persisted in
+   * ssh_fleet_settings; the settings page owns it.
+   */
+  queueMode = "sync";
+  /**
+   * v0.8.0 step 3d: async-queue bookkeeping (design §5). ticket id ->
+   * { agentKey, connectionId, seq, deadline, wakes, tool, state }; and
+   * agentKey -> the timestamp of its last wake, the 30s rate-limit clock.
+   */
+  asyncTickets = new Map();
+  asyncWakeAt = new Map();
+  /**
+   * Reconcile backstop (design §2.1, D8): agentKey -> consecutive sweeps
+   * where the key owned a connection but the host registry no longer lists
+   * it. An owner is only treated as ENDED after consecutive misses — a
+   * single miss may be a resume gap or a missed event. Only the owner's OWN
+   * in-flight calls / held lease / working state count as liveness evidence
+   * (M7: never another agent's pending borrow request).
+   */
+  reconcileMissing = new Map();
+  /** The 30s reconcile + idle-sweep timer handle (unref'd; cleared on unload). */
+  reclaimSweepTimer = null;
+  /** connectionId -> true while a reclaim/transfer is draining this connection
+   * (re-entry guard: a second event on the same connection is a no-op). */
+  reclaimInFlight = new Set();
   /** connectionId -> [resolve, …]: sleepers waiting for a queue kick. */
   execKicks = new Map();
   /** connectionId -> seq of the slot currently RUNNING (the FIFO head leaves
@@ -804,6 +929,19 @@ export default class SshOpsService extends TypertRemoteService {
   usageTable = null;
   /** Usage-log in-memory ring (step two G): bounded, redacted, panel-safe. */
   usageLog = createUsageLog();
+  /**
+   * v0.8.0 step 3b: the in-memory day index (design §3) — rowId → record,
+   * filled by the boot scan and kept in sync by logUsage/pruneUsageLog, so
+   * queries and prunes never scan the storage table per call. null until
+   * [Service.init] opens the domain.
+   */
+  usageIndex = null;
+  /** v0.8.0 step 3b: retention window in days (default 7, operator 1–90). */
+  usageRetentionDays = USAGE_RETENTION_DEFAULT_DAYS;
+  /** v0.8.0 step 3b: the daily retention timer handle (unref'd). */
+  usageRetentionTimer = null;
+  /** v0.8.0 step 3b: last write-time prune stamp (debounce). */
+  lastUsagePruneAt = 0;
 
   constructor(ctx, config = {}) {
     super(ctx, "sshOps");
@@ -969,6 +1107,15 @@ export default class SshOpsService extends TypertRemoteService {
       this.borrowRequestTimeoutMs = loaded.borrowRequestTimeoutMs;
       this.queueTimeoutMs = loaded.queueTimeoutMs;
       this.leaseTimeoutMs = loaded.leaseTimeoutMs;
+      // v0.8.0 step 3a: reclaim switches (both default OFF, decision D1);
+      // the idle window clamps to 1–120 minutes (default 5).
+      this.reclaimEndDisconnect = loaded.reclaimEndDisconnect;
+      this.reclaimIdleDisconnect = loaded.reclaimIdleDisconnect;
+      this.reclaimIdleMinutes = loaded.reclaimIdleMinutes;
+      // v0.8.0 step 3b: usage-log retention window (1–90 days, default 7).
+      this.usageRetentionDays = loaded.usageRetentionDays;
+      // v0.8.0 step 3d: queue mode (default "sync"; design §5).
+      this.queueMode = loaded.queueMode;
       // Materialize the default: the flag is an operator-editable field of
       // ssh_fleet_settings.json, so a record that predates it must gain the
       // explicit "true" on first load after the upgrade — otherwise the
@@ -1026,23 +1173,58 @@ export default class SshOpsService extends TypertRemoteService {
     } catch (error) {
       this.log?.(`borrow ownership persistence unavailable: ${error instanceof Error ? error.message : String(error)}`);
     }
-    // Step-two G: the usage log's durable half. Read back the newest events
-    // into the ring so the panel sees history across restarts; a failed read
-    // only means the panel starts from an empty ring.
+    // Step-two G: the usage log's durable half. v0.8.0 step 3b (design §3):
+    // the boot scan fills the in-memory day index (rowId → record) so queries
+    // and prunes never touch the storage table per call, the ring still loads
+    // the newest 500 events for the legacy decoration view, and retention
+    // pruning runs once at boot — an install that was off for a month comes
+    // up trimmed. A failed read only means the panel starts from an empty
+    // ring; the judgment is by record.at, so old ms keys need no migration.
     try {
       const usageDomain = await this.ctx.storageDomain.open(usageDomainSpec);
       this.usageTable = usageDomain.table("events");
       this.ctx.effect(() => () => usageDomain.close(), "ssh-fleet: usage-log domain close");
-      const history = [...(await this.usageTable.entries()).map(([rowId, record]) => ({ rowId, record }))];
+      this.usageIndex = new Map();
+      const history = [];
+      for (const [rowId, record] of await this.usageTable.entries()) {
+        history.push({ rowId, record });
+        this.usageIndex.set(rowId, record);
+      }
       history.sort((left, right) => String(left.record?.at ?? "").localeCompare(String(right.record?.at ?? "")));
       for (const { record } of history.slice(-500)) {
         if (typeof record?.kind === "string") {
           this.usageLog.record({ kind: record.kind, agentKey: record.agentKey ?? null, connectionId: record.connectionId ?? null, source: record.source ?? null, command: record.digest === null ? undefined : record.digest });
         }
       }
+      // Boot-time retention prune (design §3): drops events older than the
+      // configured window, old ms keys included.
+      await this.pruneUsageLog();
+      this.armUsageRetentionTimer();
     } catch (error) {
       this.log?.(`usage log persistence unavailable: ${error instanceof Error ? error.message : String(error)}`);
     }
+    // v0.8.0 step 3a: lifecycle wiring (design §2.1). `agent/disposed` is the
+    // host's paired disposal edge (dsh-agent AgentRegistry.emitDisposed): the
+    // agent is ALREADY removed from the registry when it fires, and the payload
+    // { agent } carries the exact removed agent (agent.id === agentKey). A
+    // sub-agent's DESTROY fires the same event (dsh-subagent's manager relies
+    // on it); a continuable child's task completion does NOT dispose it, so
+    // this edge cleanly separates "gone for good" from "idle but resumable".
+    // Registered through ctx.effect so unload removes it. Same subscription
+    // shape as the agent/created listener in progressive-disclosure.js.
+    try {
+      if (typeof this.ctx?.on === "function") {
+        const offDisposed = this.ctx.on("agent/disposed", (payload) => {
+          const agentKey = payload?.agent?.id;
+          if (isAgentKey(agentKey)) void this.handleAgentEnded(agentKey);
+        });
+        this.ctx.effect(() => () => { try { offDisposed?.(); } catch { /* best effort */ } }, "ssh-fleet: agent/disposed subscription");
+      }
+    } catch (error) {
+      this.log?.(`agent/disposed subscription unavailable: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    // The reconcile backstop + idle-reclaim sweep (30s, unref'd, effect-owned).
+    this.armReclaimSweeps();
     this.ftpHub = createFtpHub();
     this.ctx.effect(() => () => this.ftpHub?.disposeAll(), "ssh-fleet: ftp hub dispose");
     // The model must know which of its tools reach which filesystem. Announced
@@ -2096,6 +2278,12 @@ export default class SshOpsService extends TypertRemoteService {
       record.restrictedHost = profileId !== undefined && this.profileTable?.get?.(profileId)?.singleSessionHost === true;
     } catch { /* a storage hiccup must not fail the connect */ }
     this.attachTransportHandlers(record);
+    // Signal C (3c): silent best-effort sshd-config corroboration after a
+    // successful connect. Fire-and-forget — it never blocks or fails the
+    // connect, and every failure path stays silent (D10: evidence only).
+    if (profileId !== undefined && profileId !== null) {
+      void this.probeSingleSessionConfig(record, profileId);
+    }
     const value = {
       connectionId: id,
       host: connectConfig.host,
@@ -2640,6 +2828,12 @@ export default class SshOpsService extends TypertRemoteService {
         }
         this.attachTransportHandlers(record);
         this.log(`SSH transport restored: connection=${record.id}`);
+        // Re-verify signal C on every reconnect (m9): the admin may have
+        // changed the sshd config while we were away, so the stored evidence
+        // gets a fresh check here too. Still silent and non-blocking.
+        if (record.profileId !== undefined && record.profileId !== null) {
+          void this.probeSingleSessionConfig(record, record.profileId);
+        }
         // Step two F (S10): the connection came back. Permissions were kept
         // through the outage; stamping them lets the panel show the
         // re-anchor instead of pretending the loss never happened.
@@ -2793,6 +2987,11 @@ export default class SshOpsService extends TypertRemoteService {
       // error string, and a hostile server must not be able to downgrade an
       // ordinary host into a shared one.
       singleSessionDetected: record.singleSessionDetected === true,
+      // Signal C (3c): the sshd-config evidence and its check timestamp.
+      // Read-only for the panel; the tick remains the only switch that makes
+      // anything effective (D10).
+      singleSessionEvidence: typeof record.singleSessionEvidence === "string" ? record.singleSessionEvidence : null,
+      singleSessionCheckedAt: Number.isFinite(record.singleSessionCheckedAt) ? record.singleSessionCheckedAt : null,
       groupId: group === undefined ? null : record.groupId,
       groupName: group?.name ?? null,
       credentialConfigured: primary.configured,
@@ -2967,13 +3166,13 @@ export default class SshOpsService extends TypertRemoteService {
       const singleSessionHost = Object.hasOwn(request, "singleSessionHost")
         ? request.singleSessionHost === true
         : (previous?.singleSessionHost === true);
-      // The automatic detection follows the operator's tick: ticking the box
-      // confirms the verdict (the host IS single-session), unticking it
-      // dismisses it (the detection was wrong). An untouched field keeps the
-      // previous value, so a plain rename never clears the verdict.
-      const singleSessionDetected = Object.hasOwn(request, "singleSessionHost")
-        ? singleSessionHost === true
-        : (previous?.singleSessionDetected === true);
+      // m8 (3c): the automatic observation is display-only, so unticking the
+      // manual box no longer dismisses it — it only stops being confirmed
+      // (and it never took effect on its own; D10). The detection stays
+      // visible until a signal-C re-verification that no longer hits clears
+      // it. Ticking still confirms it; an untouched field keeps the previous
+      // value, so a plain rename never clears the verdict.
+      const singleSessionDetected = singleSessionHost === true || previous?.singleSessionDetected === true;
       const seenJumpProfiles = new Set();
       for (const hop of proxyJump) {
         if (hop.profileId) {
@@ -3002,6 +3201,10 @@ export default class SshOpsService extends TypertRemoteService {
         execPolicy: ["standard", "custom", "allowAll"].includes(execPolicy) ? execPolicy : null,
         singleSessionHost,
         singleSessionDetected,
+        // Signal C evidence rides along with the detection (m8): saving the
+        // resource never clears what the probe observed.
+        singleSessionEvidence: previous?.singleSessionEvidence ?? null,
+        singleSessionCheckedAt: Number.isFinite(previous?.singleSessionCheckedAt) ? previous.singleSessionCheckedAt : null,
         proxyJump,
         groupId,
         createdAt: previous?.createdAt ?? now,
@@ -3226,6 +3429,14 @@ export default class SshOpsService extends TypertRemoteService {
         borrowRequestTimeoutMs: this.borrowRequestTimeoutMs,
         queueTimeoutMs: this.queueTimeoutMs,
         leaseTimeoutMs: this.leaseTimeoutMs,
+        // v0.8.0 step 3a: reclaim switches read-back (settings page mirrors).
+        reclaimEndDisconnect: this.reclaimEndDisconnect === true,
+        reclaimIdleDisconnect: this.reclaimIdleDisconnect === true,
+        reclaimIdleMinutes: this.reclaimIdleMinutes,
+        // v0.8.0 step 3b: usage-log retention read-back (settings page mirrors).
+        usageRetentionDays: normalizeRetentionDays(this.usageRetentionDays),
+        // v0.8.0 step 3d: queue mode read-back (settings page mirrors).
+        queueMode: normalizeQueueMode(this.queueMode),
         // Live borrow permissions the panel can revoke individually, and
         // pending requests it can answer. Both read from the scope module.
         borrowPermissions: this.borrowPermissionSummaries(),
@@ -3254,6 +3465,11 @@ export default class SshOpsService extends TypertRemoteService {
       return { ok: false, error: fail("invalid-exact-rule", t("精确放行规则只接受单条字面命令，不能包含引号、管道、重定向或变量。")) };
     }
     const allowBorrow = request.allowBorrow ?? (this.allowBorrow === true);
+    // Decision 55 guard: capture the CURRENT switch state BEFORE it is
+    // recomputed, so the end-of-save revocation can tell a genuine on→off flip
+    // apart from a save that never touches allowBorrow (queueMode, reclaim,
+    // usage retention). See the `previousAllowBorrow` check at the end.
+    const previousAllowBorrow = this.allowBorrow === true;
     const borrowRequestTimeoutMs = normalizeDuration(
       request.borrowRequestTimeoutMs ?? this.borrowRequestTimeoutMs,
       { min: 60_000, max: 3_600_000, fallback: 300_000 }
@@ -3266,6 +3482,17 @@ export default class SshOpsService extends TypertRemoteService {
       request.leaseTimeoutMs ?? this.leaseTimeoutMs,
       { min: 60_000, max: 3_600_000, fallback: 600_000 }
     );
+    // v0.8.0 step 3a: reclaim switches — absent keeps the stored value; the
+    // idle window clamps through the shared normalizer (1–120, default 5).
+    const reclaimEndDisconnect = request.reclaimEndDisconnect ?? (this.reclaimEndDisconnect === true);
+    const reclaimIdleDisconnect = request.reclaimIdleDisconnect ?? (this.reclaimIdleDisconnect === true);
+    const reclaimIdleMinutes = normalizeIdleMinutes(request.reclaimIdleMinutes ?? this.reclaimIdleMinutes);
+    // v0.8.0 step 3b: usage-log retention — absent keeps the stored value;
+    // the day count clamps through the shared normalizer (1–90, default 7).
+    const usageRetentionDays = normalizeRetentionDays(request.usageRetentionDays ?? this.usageRetentionDays);
+    // v0.8.0 step 3d: queue mode — absent keeps the stored value; anything
+    // that is not exactly "async" clamps to "sync" (design §5).
+    const queueMode = normalizeQueueMode(request.queueMode ?? this.queueMode);
     // Optional like the policy fields: absent keeps whatever is stored. The
     // panel normally never sends this — profileSave is what moves it — but the
     // explicit path stays honest (null clears back to the root fallback).
@@ -3295,6 +3522,11 @@ export default class SshOpsService extends TypertRemoteService {
         borrowRequestTimeoutMs,
         queueTimeoutMs,
         leaseTimeoutMs,
+        reclaimEndDisconnect,
+        reclaimIdleDisconnect,
+        reclaimIdleMinutes,
+        usageRetentionDays,
+        queueMode,
         updatedAt: new Date().toISOString()
       }));
     } catch (error) {
@@ -3318,10 +3550,24 @@ export default class SshOpsService extends TypertRemoteService {
     this.borrowRequestTimeoutMs = loaded.borrowRequestTimeoutMs;
     this.queueTimeoutMs = loaded.queueTimeoutMs;
     this.leaseTimeoutMs = loaded.leaseTimeoutMs;
-    // Decision 55: flipping the switch off gently revokes every live borrow
+    this.reclaimEndDisconnect = loaded.reclaimEndDisconnect;
+    this.reclaimIdleDisconnect = loaded.reclaimIdleDisconnect;
+    this.reclaimIdleMinutes = loaded.reclaimIdleMinutes;
+    this.usageRetentionDays = loaded.usageRetentionDays;
+    this.queueMode = loaded.queueMode;
+    // v0.8.0 step 3b: a changed retention window takes effect at once — prune
+    // right after the save so the panel never shows events the operator just
+    // decided to drop (design §3 / acceptance S16).
+    void this.pruneUsageLog();
+    // Decision 55: flipping the switch OFF gently revokes every live borrow
     // permission, exactly like revoking them one by one. In-flight calls
     // finish; new borrows are refused from now on (see acquireBorrow).
-    if (!loaded.allowBorrow) this.revokeAllBorrowPermissions("switch-off");
+    // ONLY a genuine on→off transition revokes: an instance whose allowBorrow
+    // was never on (the default) must NOT have its live — operator-approved
+    // included — borrow permissions revoked by a save of some other setting
+    // (the E2E 3d defect: flipping queueMode to "async" revoked every borrow
+    // because the final state was simply false, with no transition).
+    if (previousAllowBorrow && !loaded.allowBorrow) this.revokeAllBorrowPermissions("switch-off");
     return this.agentSettingsGet();
   }
 
@@ -3930,6 +4176,9 @@ export default class SshOpsService extends TypertRemoteService {
         // standing boundary is that a human's own keystrokes are never
         // policed; agent calls use writeToConnection()/execOnConnection().
         noteTerminalInput(this.connections?.get(session.connectionId));
+        // v0.8.0 step 3a (D13): operator keystrokes are activity — refresh the
+        // idle clock so 空闲即断 never cuts a live terminal.
+        this.agentScope().touch(session.connectionId);
         session.stream.write(text);
         this.updateInputMirror(session, text);
       }
@@ -5276,7 +5525,9 @@ export default class SshOpsService extends TypertRemoteService {
     const scope = this.agentScope();
     const owner = scope.ownerOf(connectionId);
     const lastUsedAt = scope.lastUsedAt(connectionId);
-    const fields = { restrictedHost: false };
+    // v0.8.0 step 3a: the per-connection keep mark rides the panel row (the
+    // 保留 toggle renders from it). Always a boolean; in-memory only (D11).
+    const fields = { restrictedHost: false, keep: scope.keepOf(connectionId) === true };
     if (owner !== null) {
       fields.owner = this.shortConnectionLabel(owner).replace("#", "agent-");
       // Panel-only keys (v0.7.3): the FULL owner key and the root
@@ -5428,19 +5679,41 @@ export default class SshOpsService extends TypertRemoteService {
    * about, and the guidance points at the borrow flow rather than another
    * attempt. Nothing is emitted for unflagged profiles or quiet hosts, so
    * the panel's plain error stays untouched.
+   *
+   * v0.8.0 3c: the note now covers BOTH states. A manual tick keeps the
+   * original wording (no "suspected" hedge — the operator already confirmed
+   * it). A detected-but-unconfirmed host gets the suspicion wording with its
+   * signal-C evidence and a pointer at the tick that makes it effective; it
+   * never shares by itself (D10).
    * @param {string|undefined} profileId - the saved resource being connected.
    */
   singleSessionConnectNote(profileId) {
     if (profileId === undefined || profileId === null) return "";
     let profile;
     try { profile = this.profileTable?.get?.(profileId); } catch { return ""; }
-    if (profile?.singleSessionHost !== true) return "";
+    const manual = profile?.singleSessionHost === true;
+    const detected = profile?.singleSessionDetected === true;
+    if (!manual && !detected) return "";
     const live = [...this.connections.values()].some((connection) => connection.profileId === profileId && connection.dead !== true && connection.closing !== true);
     if (!live) return "";
+    if (manual) {
+      return [
+        "",
+        t("该服务器已被操作者标记为「单会话主机」：同一资源同时只能保持一条登录会话。"),
+        t("请不要再新建连接；让 Agent 在调用里带上现有连接的 connection_id 走借用流程（操作者在 SSH 面板批准后生效）。")
+      ].join("\n");
+    }
+    // Detected but not ticked (3c): a SUSPICION with its evidence, pointing at
+    // the tick that makes it effective. It never shares by itself (D10).
+    const evidence = typeof profile.singleSessionEvidence === "string" && profile.singleSessionEvidence !== ""
+      ? profile.singleSessionEvidence
+      : null;
     return [
       "",
-      t("该服务器已被操作者标记为「单会话主机」：同一资源同时只能保持一条登录会话。"),
-      t("请不要再新建连接；让 Agent 在调用里带上现有连接的 connection_id 走借用流程（操作者在 SSH 面板批准后生效）。")
+      evidence !== null
+        ? t(`疑似单会话主机（证据：${evidence}）：该服务器可能只允许 1 个登录会话；当前设置未启用共用。`)
+        : t("疑似单会话主机：该服务器可能只允许 1 个登录会话；当前设置未启用共用。"),
+      t("请在服务器设置中勾选「单会话主机」启用（共用按借用处理，需在 SSH 面板批准）。")
     ].join("\n");
   }
 
@@ -5500,6 +5773,115 @@ export default class SshOpsService extends TypertRemoteService {
       if (record.singleSessionDetected === true) return false;
       await table.put(profileId, { ...record, singleSessionDetected: true, updatedAt: Date.now() });
       this.log?.(`restricted host detected: profile=${profileId} (awaiting operator confirmation)`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Signal C (v0.8.0 3c): best-effort sshd-config corroboration, run silently
+   * after a connect and re-verified on every reconnect (m9). Read-only on the
+   * server (`sshd -T`, else a plain read of /etc/ssh/sshd_config), never
+   * blocks the connect result, and every failure path stays silent — when the
+   * config cannot be read or parsed, NOTHING is written (not even a clear).
+   *
+   * The verdict is evidence only (D10): a hit records `singleSessionDetected`
+   * with its evidence summary and check timestamp; a re-verification that no
+   * longer hits clears the detection and logs the event. Neither path ever
+   * enables sharing — the operator's `singleSessionHost` tick is the only
+   * switch that does.
+   *
+   * @param {object} record - the live connection record.
+   * @param {string} profileId - the saved resource being probed.
+   */
+  async probeSingleSessionConfig(record, profileId) {
+    if (record === undefined || record === null) return;
+    if (record.dead === true || record.closing === true) return;
+    if (typeof record.client?.exec !== "function") return;
+    // One probe at a time per connection (a reconnect landing during a slow
+    // probe must not stack a second one on the same channel).
+    if (record.singleSessionProbing === true) return;
+    record.singleSessionProbing = true;
+    try {
+      const read = await this.readSshdConfigText(record);
+      if (read === null) return; // not obtainable → give up, write nothing
+      const verdict = parseSshdConfig(read.text);
+      if (!verdict.parsed) return; // nothing parseable → give up, write nothing
+      await this.applySingleSessionVerdict(profileId, verdict, read.sourceLabel);
+    } catch {
+      // A probe hiccup is silent by design (best-effort, non-blocking).
+    } finally {
+      record.singleSessionProbing = false;
+    }
+  }
+
+  /**
+   * Read the sshd config text, best-effort: `sshd -T` first (the EFFECTIVE
+   * config; usually needs root for the host keys, so a non-root run often
+   * fails or is absent — e.g. on a Windows target), then a plain read of
+   * /etc/ssh/sshd_config. Returns null when neither source answers — the
+   * caller then writes nothing.
+   *
+   * @param {object} record - the live connection record.
+   * @returns {Promise<{ text: string, sourceLabel: string }|null>}
+   */
+  async readSshdConfigText(record) {
+    const timeoutMs = SINGLE_SESSION_PROBE_TIMEOUT_MS;
+    const effective = await this.collectExecOutput(record.client, "sshd -T", timeoutMs);
+    if (effective.exitCode === 0 && effective.timedOut !== true && effective.stdout.trim() !== "") {
+      return { text: effective.stdout, sourceLabel: "sshd -T" };
+    }
+    const file = await this.collectExecOutput(record.client, "cat /etc/ssh/sshd_config", timeoutMs);
+    if (file.exitCode === 0 && file.timedOut !== true && file.stdout.trim() !== "") {
+      return { text: file.stdout, sourceLabel: "sshd_config" };
+    }
+    return null;
+  }
+
+  /**
+   * Store (or clear) the signal-C verdict for one resource. Evidence only —
+   * a manual tick outranks every probe result here: once the operator has
+   * confirmed the host, a re-verification never rewrites its fields (D10).
+   *
+   * @param {string} profileId
+   * @param {{ hit: boolean, maxSessions: number|null, matchBlock: boolean }} verdict - a parseSshdConfig result.
+   * @param {string} sourceLabel - "sshd -T" or "sshd_config".
+   * @returns {Promise<boolean>} whether the record changed.
+   */
+  async applySingleSessionVerdict(profileId, verdict, sourceLabel) {
+    try {
+      const table = this.requireProfileTable();
+      const record = table.get(profileId);
+      if (record === undefined) return false;
+      // D10: the operator's tick is the single source of effect; probes never
+      // rewrite a manually confirmed record.
+      if (record.singleSessionHost === true) return false;
+      const checkedAt = Date.now();
+      if (verdict.hit) {
+        const evidence = buildSingleSessionEvidence(verdict, sourceLabel);
+        await table.put(profileId, {
+          ...record,
+          singleSessionDetected: true,
+          singleSessionEvidence: evidence,
+          singleSessionCheckedAt: checkedAt,
+          updatedAt: Date.now()
+        });
+        this.log?.(`restricted host signal-C hit: profile=${profileId} evidence="${evidence}" (display only)`);
+        return true;
+      }
+      // Re-verification no longer hits: clear the stored detection and log
+      // the event (m9 — the config may have been changed since last time).
+      if (record.singleSessionDetected !== true) return false;
+      await table.put(profileId, {
+        ...record,
+        singleSessionDetected: false,
+        singleSessionEvidence: null,
+        singleSessionCheckedAt: checkedAt,
+        updatedAt: Date.now()
+      });
+      this.log?.(`restricted host detection cleared: profile=${profileId} (signal C re-verification no longer hits)`);
+      void this.logUsage("restricted-host-cleared", { source: `signal-c:${sourceLabel}` });
       return true;
     } catch {
       return false;
@@ -7571,22 +7953,142 @@ export default class SshOpsService extends TypertRemoteService {
     const entry = this.usageLog?.record({ kind, agentKey, connectionId, command, source });
     if (entry === undefined) return;
     try {
-      await this.usageTable.put(`${Date.now()}-${randomUUID().slice(0, 8)}`, {
+      // v0.8.0 step 3b (design §3 / D12): NEW events carry the day-shard key
+      // `YYYYMMDD-<ms>-<uuid8>`. The shard prefix is a convention only —
+      // query and pruning judge by record.at, so the legacy
+      // `${Date.now()}-${uuid8}` keys keep working untouched.
+      const rowId = usageEventRowId();
+      const record = {
         kind: entry.kind,
         agentKey: entry.agentKey,
         connectionId: entry.connectionId,
         digest: entry.digest,
         source: entry.source,
         at: entry.at
-      });
+      };
+      await this.usageTable.put(rowId, record);
+      this.usageIndex?.set(rowId, record);
+      // Write-time on-demand prune (design §3): debounced to at most once an
+      // hour so a chatty connection never scans the index per event; the
+      // daily timer and the boot pass are the backstops.
+      if (this.usageIndex != null && Date.now() - this.lastUsagePruneAt >= USAGE_PRUNE_MIN_INTERVAL_MS) {
+        this.lastUsagePruneAt = Date.now();
+        await this.pruneUsageLog();
+      }
     } catch { /* the ring still has it */ }
   }
 
-  /** The panel's view of the usage log: the newest events, oldest first. */
-  usageLogList(request) {
+  /**
+   * Retention prune (design §3, v0.8.0 step 3b): delete every event whose
+   * record.at is older than `now - usageRetentionDays` days. The judgment
+   * reads record.at ONLY (D12) — legacy ms keys and new day-shard keys alike
+   * — and an unparseable stamp is kept rather than deleted on doubt. Returns
+   * the removed row count; a storage failure degrades to 0 (the ring still
+   * holds the events and the next pass retries).
+   */
+  async pruneUsageLog({ now = Date.now() } = {}) {
+    if (this.usageTable == null || this.usageIndex == null) return 0;
+    const cutoff = now - normalizeRetentionDays(this.usageRetentionDays) * 24 * 60 * 60 * 1000;
+    let removed = 0;
+    for (const [rowId, record] of [...this.usageIndex.entries()]) {
+      if (!isExpiredUsageRecord(record, cutoff)) continue;
+      try {
+        await this.usageTable.delete(rowId);
+        this.usageIndex.delete(rowId);
+        removed += 1;
+      } catch { /* best effort per row; the daily timer retries */ }
+    }
+    return removed;
+  }
+
+  /**
+   * Arm the daily retention timer (design §3). Registered through ctx.effect
+   * so unload clears it; unref'd so it never holds the process open (same
+   * pattern as armReclaimSweeps / armRevocationSettle).
+   */
+  armUsageRetentionTimer() {
+    if (this.usageRetentionTimer !== null && this.usageRetentionTimer !== undefined) return;
+    this.usageRetentionTimer = setInterval(() => {
+      try { void this.pruneUsageLog(); } catch { /* the next day retries */ }
+    }, USAGE_RETENTION_TIMER_MS);
+    if (typeof this.usageRetentionTimer.unref === "function") this.usageRetentionTimer.unref();
+    try {
+      this.ctx.effect(() => () => {
+        if (this.usageRetentionTimer !== null && this.usageRetentionTimer !== undefined) {
+          clearInterval(this.usageRetentionTimer);
+          this.usageRetentionTimer = null;
+        }
+      }, "ssh-fleet: usage retention timer");
+    } catch { /* a host without effect still prunes daily for this session */ }
+  }
+
+  /**
+   * The panel's view of the usage log (design §3, v0.8.0 step 3b): reads the
+   * STORAGE domain through the in-memory day index, newest first, with
+   * optional filters. `after`/`before` are millisecond timestamps compared
+   * against record.at (exclusive bounds); `agentKey` covers conversations
+   * that have already ended (their events stay in storage); `connectionId`
+   * narrows to one connection. Falls back to the in-memory ring (newest 500)
+   * when storage is unavailable.
+   */
+  async usageLogList(request = {}) {
     const requested = request?.limit;
     const limit = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 500) : 200;
-    return { ok: true, value: { events: this.usageLog.list(limit) } };
+    const after = Number.isFinite(request?.after) ? request.after : null;
+    const before = Number.isFinite(request?.before) ? request.before : null;
+    const agentKey = typeof request?.agentKey === "string" && request.agentKey !== "" ? request.agentKey : null;
+    const connectionId = typeof request?.connectionId === "string" && request.connectionId !== "" ? request.connectionId : null;
+    let records = null;
+    if (this.usageIndex != null) {
+      records = [...this.usageIndex.values()];
+    } else if (this.usageTable != null) {
+      // Index unavailable (e.g. the boot scan failed): full storage scan —
+      // still the storage truth; the ring only ever holds the newest 500.
+      try {
+        records = [...(await this.usageTable.entries())].map(([, record]) => record);
+      } catch { records = null; }
+    }
+    if (records == null) {
+      // Storage unavailable: the in-memory ring is the only source left.
+      records = this.usageLog?.list(500) ?? [];
+    }
+    const filtered = records.filter((record) => {
+      const at = Date.parse(record?.at ?? "");
+      if (!Number.isFinite(at)) return false;
+      if (after !== null && at <= after) return false;
+      if (before !== null && at >= before) return false;
+      if (agentKey !== null && record.agentKey !== agentKey) return false;
+      if (connectionId !== null && record.connectionId !== connectionId) return false;
+      return true;
+    });
+    // Newest first (design §3: 时间倒序); ISO stamps sort lexicographically.
+    filtered.sort((left, right) => String(right.at ?? "").localeCompare(String(left.at ?? "")));
+    const events = filtered.slice(0, limit);
+    // Best-effort conversation titles for the panel's 对话 column — the same
+    // cached fold the borrow ledger uses. Ended conversations keep their
+    // events; the panel falls back to the agent-xxxx short label when no
+    // title exists.
+    const agentKeys = events.map((record) => record.agentKey).filter((key) => isAgentKey(key));
+    if (agentKeys.length > 0) {
+      try { await this.refreshAgentTitles(agentKeys); } catch { /* titles are decoration */ }
+    }
+    return {
+      ok: true,
+      value: {
+        events: events.map((record) => {
+          const title = isAgentKey(record.agentKey) ? this.agentTitle(record.agentKey) : null;
+          return {
+            at: record.at,
+            kind: record.kind,
+            agentKey: record.agentKey ?? null,
+            connectionId: record.connectionId ?? null,
+            digest: record.digest ?? null,
+            source: record.source ?? null,
+            ...(title !== null ? { agentTitle: title } : {})
+          };
+        })
+      }
+    };
   }
 
   /** Every not-yet-revoked permission, for the panel's borrow ledger. */
@@ -7679,6 +8181,47 @@ export default class SshOpsService extends TypertRemoteService {
     const queued = scope.enqueueQueue(connectionId, agentKey, { deadline, commandDigest: digest });
     if (queued === null) return { ok: false, error: fail("exec-queue-refused", t("命令无法进入该连接的执行队列，请稍后重试。")) };
     const { seq } = queued.entry;
+    // v0.8.0 step 3d: async queue mode (design §5). When the FIFO is contended
+    // the call returns a receipt IMMEDIATELY instead of parking; a follow-up
+    // wake tells the caller to re-invoke the tool when the turn comes. The
+    // sync posture (park until the turn) is untouched when queueMode is "sync".
+    if (this.queueMode === "async") {
+      const runningSeq = this.execRunning.get(connectionId);
+      const head = scope.queueOf(connectionId)[0];
+      if (runningSeq === undefined && head !== undefined && head.seq === seq) {
+        // Resource free and at the head: run synchronously, exactly like sync
+        // mode — an uncontended async call never costs an extra turn.
+        scope.dequeueQueue(connectionId);
+        this.execRunning.set(connectionId, seq);
+        this.setWorkingCount(agentKey, +1);
+        return { ok: true, seq };
+      }
+      // Contended: receipt now, wake later. The queue entry stays (its FIFO
+      // position and queue-timeout deadline travel with it); NO working count
+      // is taken — the caller has left, and the entry itself keeps the
+      // connection "busy" for the idle-reclaim judgment.
+      const record = this.registerAsyncTicket(connectionId, agentKey, queued.entry, { deadline, tool: "ssh_exec" });
+      // A caller abort before the wake drops the ticket (no wake, queue moves on).
+      if (signal !== null && signal !== undefined && typeof signal.addEventListener === "function") {
+        try {
+          signal.addEventListener("abort", () => {
+            const live = this.asyncTickets?.get(record.ticket);
+            if (live !== undefined && live.state === "queued") this.discardAsyncTicket(live, "caller-abort");
+          }, { once: true });
+        } catch { /* an abort-less signal simply never drops the ticket */ }
+      }
+      const queueLength = scope.queueOf(connectionId).length;
+      void this.logUsage("queue-async-enqueued", { agentKey, connectionId, command, source: `pos:${queued.position}/${queueLength}` });
+      return {
+        ok: true,
+        queued: true,
+        seq: null,
+        ticket: record.ticket,
+        position: queued.position,
+        queueLength,
+        message: this.asyncQueueReceiptText(connectionId, queued.position, queueLength)
+      };
+    }
     this.setWorkingCount(agentKey, +1);
     while (true) {
       if (signal?.aborted) {
@@ -7739,12 +8282,185 @@ export default class SshOpsService extends TypertRemoteService {
     this.execRunning = this.execRunning ?? new Map();
     if (this.execRunning.get(connectionId) === seq) this.execRunning.delete(connectionId);
     this.setWorkingCount(agentKey, -1);
+    this.kickNextExecWaiter(connectionId);
+    // v0.8.0 step 3d: a freed slot may hand the turn to an async head — wake
+    // its caller so it can re-invoke the tool (design §5).
+    this.pumpAsyncWakeups(connectionId);
+  }
+
+  /** Wake ONE parked sync waiter so it can re-check its FIFO position. */
+  kickNextExecWaiter(connectionId) {
     const sleepers = this.execKicks?.get(connectionId);
-    if (sleepers !== undefined && sleepers.length > 0) {
-      const kick = sleepers.shift();
-      try { kick(); } catch {}
-      if (sleepers.length === 0) this.execKicks.delete(connectionId);
+    if (sleepers === undefined || sleepers.length === 0) return;
+    const kick = sleepers.shift();
+    try { kick(); } catch {}
+    if (sleepers.length === 0) this.execKicks.delete(connectionId);
+  }
+
+  // ── v0.8.0 step 3d: async queue (design §5) ─────────────────────────────────
+  //
+  // "async" queueMode turns a contended exec call into a receipt + wake: the
+  // FIFO entry is registered as a ticket, the call returns { queued, ticket,
+  // position } immediately, and when the head's turn comes the caller is woken
+  // with a fixed-template follow-up (NO user text) telling it to re-invoke the
+  // tool. The host applies no wake rate limit, so the plugin paces itself: one
+  // wake per agent per 30s, at most 3 wakes per ticket, no re-entry on failure.
+
+  /**
+   * Register one async-queue ticket. The ticket id is stamped onto the FIFO
+   * entry so the pump path can recognise "this head is an async item" and wake
+   * its caller. The entry keeps the queue-timeout deadline; the 30s sweep drops
+   * expired tickets (the async caller is gone, nobody watches the clock).
+   */
+  registerAsyncTicket(connectionId, agentKey, entry, { deadline, tool }) {
+    this.asyncTickets ??= new Map();
+    const ticket = `q-${randomUUID().slice(0, 8)}`;
+    entry.asyncTicket = ticket;
+    const record = {
+      ticket,
+      agentKey,
+      connectionId,
+      seq: entry.seq,
+      deadline,
+      tool: typeof tool === "string" && tool !== "" ? tool : "ssh_exec",
+      wakes: 0,
+      state: "queued"
+    };
+    this.asyncTickets.set(ticket, record);
+    return record;
+  }
+
+  /**
+   * Advance the async queue. Called whenever a running slot frees up
+   * (releaseExecSlot) or a ticket is dropped, so a contended connection keeps
+   * moving. Only the HEAD is considered: an async item at the head with no
+   * runner has its turn — it leaves the FIFO (so the next waiter advances) and
+   * its caller is woken. Rate limit + wake cap guard the loop; a rate-limited
+   * head stays in place for the next pump (the sweep retries).
+   */
+  pumpAsyncWakeups(connectionId, { now = Date.now() } = {}) {
+    if (this.queueMode !== "async") return;
+    this.asyncTickets ??= new Map();
+    if (this.asyncTickets.size === 0) return;
+    const scope = this.agentScope();
+    // Each pass wakes at most one async head and removes one FIFO entry, so the
+    // loop is bounded by the queue length; the guard is a belt-and-braces stop.
+    for (let guard = 0; guard < 10_000; guard += 1) {
+      if (this.execRunning?.get(connectionId) !== undefined) return;
+      const queue = scope.queueOf(connectionId);
+      const head = queue[0];
+      if (head === undefined || head.asyncTicket === undefined || head.asyncTicket === null) return;
+      const record = this.asyncTickets.get(head.asyncTicket);
+      if (record === undefined || record.state !== "queued") return;
+      const lastWake = this.asyncWakeAt?.get(record.agentKey) ?? 0;
+      if (now - lastWake < QUEUE_WAKE_RATE_LIMIT_MS) return; // rate-limited; retry later
+      if (record.wakes >= QUEUE_TICKET_MAX_WAKES) {
+        this.discardAsyncTicket(record, "wake-cap", { now });
+        continue; // the next head may be due
+      }
+      const removed = scope.dequeueQueue(connectionId);
+      if (removed === undefined || removed.seq !== head.seq) return; // raced; bail
+      this.wakeAsyncTicket(record, { now });
+      this.kickNextExecWaiter(connectionId);
     }
+  }
+
+  /**
+   * Deliver the wake for one async ticket. A fixed-template follow-up carries
+   * NO user text — just the connection short label and the tool name — so the
+   * woken agent re-invokes the tool. Source discipline matches the inject
+   * reminders: producer-owned kind, v4 admission (2026-12-09 incident). A
+   * delivery failure is recorded and NEVER retried in a loop (no re-entry).
+   */
+  wakeAsyncTicket(record, { now = Date.now() } = {}) {
+    if (record === undefined || record === null) return false;
+    record.wakes += 1;
+    record.lastWakeAt = now;
+    this.asyncWakeAt ??= new Map();
+    this.asyncWakeAt.set(record.agentKey, now);
+    const text = this.asyncQueueWakeText(record.connectionId, record.tool);
+    const summary = text.length > 120 ? `${text.slice(0, 119)}…` : text;
+    let delivered = false;
+    try {
+      const agent = this.ctx?.agents?.get?.(record.agentKey);
+      if (agent !== undefined && agent !== null && typeof agent.followup === "function") {
+        agent.followup(createUserMessage({
+          content: [{ type: "text", text }],
+          source: { kind: BORROW_REMINDER_SOURCE_KIND, form: "notice", summary }
+        }));
+        delivered = true;
+      }
+    } catch { /* a broken wake must not break the queue; recorded below */ }
+    if (delivered) {
+      record.state = "woken";
+      this.asyncTickets?.delete(record.ticket);
+      void this.logUsage("queue-async-woke", { agentKey: record.agentKey, connectionId: record.connectionId, source: `wake:${record.wakes}` });
+    } else {
+      // No live agent (or followup threw): the receipt is undelivered. The
+      // ticket is retired — there is no automatic re-entry loop; the agent must
+      // re-invoke on its own (or the entry times out).
+      record.state = "wake-failed";
+      this.asyncTickets?.delete(record.ticket);
+      void this.logUsage("queue-async-dropped", { agentKey: record.agentKey, connectionId: record.connectionId, source: "wake-failed" });
+    }
+    return delivered;
+  }
+
+  /**
+   * Drop one async ticket WITHOUT waking (wake cap / queue timeout / connection
+   * teardown / caller abort). The FIFO entry (if still queued) is removed so the
+   * queue moves on; the ticket is retired and a usage event records the reason.
+   */
+  discardAsyncTicket(record, reason, { now = Date.now() } = {}) {
+    if (record === undefined || record === null) return;
+    if (record.state !== "queued") return; // already woken / failed / dropped
+    record.state = "dropped";
+    record.droppedAt = now;
+    record.dropReason = reason;
+    this.asyncTickets?.delete(record.ticket);
+    try {
+      this.agentScope().cancelQueued(record.connectionId, record.seq);
+    } catch { /* the scope may be gone with the connection */ }
+    void this.logUsage("queue-async-dropped", { agentKey: record.agentKey, connectionId: record.connectionId, source: reason });
+  }
+
+  /** Drop every queued async ticket on one connection (connection teardown). */
+  discardAsyncTicketsForConnection(connectionId, reason) {
+    this.asyncTickets ??= new Map();
+    for (const record of [...this.asyncTickets.values()]) {
+      if (record.connectionId !== connectionId) continue;
+      this.discardAsyncTicket(record, reason);
+    }
+  }
+
+  /**
+   * Drop async tickets whose queue-timeout deadline has passed (design §5).
+   * The async caller is gone, so nobody watches the deadline — the 30s reclaim
+   * sweep is the backstop, same cadence. A woken/failed/dropped ticket is left.
+   */
+  sweepAsyncQueueTickets({ now = Date.now() } = {}) {
+    this.asyncTickets ??= new Map();
+    if (this.asyncTickets.size === 0) return 0;
+    let dropped = 0;
+    for (const record of [...this.asyncTickets.values()]) {
+      if (record.state !== "queued") continue;
+      if (record.deadline !== null && record.deadline !== undefined && now < record.deadline) continue;
+      this.discardAsyncTicket(record, "queue-timeout", { now });
+      dropped += 1;
+      // A dropped head may hand the turn to the next async item.
+      this.pumpAsyncWakeups(record.connectionId, { now });
+    }
+    return dropped;
+  }
+
+  /** v0.8.0 step 3d: the async receipt text (bilingual via t()). */
+  asyncQueueReceiptText(connectionId, position, queueLength) {
+    return t(`连接 ${this.shortConnectionLabel(connectionId)} 的执行请求已排队（第 ${position} 位，共 ${queueLength} 个等待）。轮到时会唤醒你，请重新调用 ssh_exec；本次调用不阻塞。`);
+  }
+
+  /** v0.8.0 step 3d: the wake text (bilingual via t()). Carries NO user text. */
+  asyncQueueWakeText(connectionId, tool) {
+    return t(`连接 ${this.shortConnectionLabel(connectionId)} 已轮到你的排队请求（${tool}），请重新调用该工具。`);
   }
 
   /** Track the agent's live exec slots so the shared working flag only
@@ -7767,6 +8483,10 @@ export default class SshOpsService extends TypertRemoteService {
     const scope = this.agentScope();
     const dropped = scope.clearQueue(connectionId);
     this.execRunning?.delete(connectionId);
+    // v0.8.0 step 3d: every async ticket on a dropping connection is discarded
+    // WITHOUT a wake — the connection is gone, so re-invoking the tool would
+    // only fail (design §5: 连接断开取消).
+    this.discardAsyncTicketsForConnection(connectionId, "connection-lost");
     const sleepers = this.execKicks?.get(connectionId);
     if (sleepers !== undefined) {
       const kicks = sleepers.splice(0, sleepers.length);
@@ -8093,6 +8813,11 @@ export default class SshOpsService extends TypertRemoteService {
     if (!isAgentKey(agentKey)) {
       return { ok: false, error: fail("borrow-required", t("该连接属于其他对话，请先建立自己的连接。")) };
     }
+    // v0.8.0 step 3a (§2.8): a connection being reclaimed refuses new borrow
+    // requests — its grants are being revoked and it is about to disconnect.
+    if (this.reclaimInFlight?.has?.(connectionId)) {
+      return { ok: false, error: fail("connection-reclaiming", t(`连接 ${this.shortConnectionLabel(connectionId)} 正在被回收，不再接受新的借用申请。`)) };
+    }
     const scope = this.agentScope();
     const now = Date.now();
     const effectiveMeta = meta ?? this.resolveAgentMeta(agentKey);
@@ -8404,6 +9129,474 @@ export default class SshOpsService extends TypertRemoteService {
     return { ok: true, value: { agentKey, connectionId, borrowed: owner !== null && owner !== agentKey } };
   }
 
+  // ── v0.8.0 step 3a: lifecycle reclaim / transfer / keep (design §2) ────────
+  //
+  // The owner-ended pipeline (Capture → forgetAgent → per-connection dispose),
+  // the automatic and manual ownership transfers, the per-connection keep mark,
+  // the full gentle-reclaim chain, and the 30s reconcile + idle sweep that
+  // backstops a missed `agent/disposed` event. All rules default to the safe
+  // posture: reclaim switches OFF (D1), unowned connections never touched (D2),
+  // keep wins over everything (D3), transfer target must be alive (D4).
+
+  /**
+   * Whether the host registry still lists this agent as alive. dsh-agent's
+   * AgentRegistry.get returns undefined for a disposed agent, and the registry
+   * removes the entry BEFORE `agent/disposed` fires — so inside the event (and
+   * in the reconcile sweep) "not in the registry" is exactly "ended".
+   */
+  isAgentAlive(agentKey) {
+    if (!isAgentKey(agentKey)) return false;
+    try {
+      return this.ctx?.agents?.get?.(agentKey) !== undefined;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Liveness evidence for the reconcile backstop (M7): ONLY the owner's own
+   * in-flight borrowed calls, held write lease or working flag. Another agent's
+   * pending borrow request is never evidence for this owner; the three are
+   * combined so a resume gap (agent briefly absent but still working) is not
+   * mistaken for an end.
+   */
+  ownerHasOwnActivity(agentKey) {
+    const scope = this.agentScope();
+    if (scope.isWorking(agentKey)) return true;
+    for (const lease of scope.allLeases()) {
+      if (lease.holder === agentKey) return true;
+    }
+    const maxAge = this.revocationDrainMaxAgeMs();
+    for (const connectionId of this.connections?.keys?.() ?? []) {
+      if (scope.borrowedCallCount(connectionId, agentKey, { maxAgeMs: maxAge }) > 0) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Owner-ended handling (design §2.3, idempotent). Trigger: `agent/disposed`
+   * ∪ the reconcile backstop ∪ (future) sub-agent end events. A repeated
+   * trigger for the same key is a no-op: the capture finds nothing owned.
+   * Order is fixed by D7 — Capture BEFORE forgetAgent, so the transfer
+   * candidates are read while the permission rows still exist.
+   */
+  async handleAgentEnded(agentKey) {
+    if (!isAgentKey(agentKey)) return { ok: true, handled: 0 };
+    const scope = this.agentScope();
+    const owned = scope.ownedConnections().filter(([, owner]) => owner === agentKey);
+    // 1. Capture: per owned connection, the ACTIVE borrow grants sorted by
+    //    grant time ascending, filtered to borrowers the registry still lists
+    //    (D4: earliest live borrower wins; dead borrowers are skipped).
+    const candidates = new Map();
+    for (const [connectionId] of owned) {
+      const grants = scope.permissionsOfConnection(connectionId)
+        .filter((record) => record.status === "active" && record.agentKey !== agentKey)
+        .sort((left, right) => (left.grantedAt ?? 0) - (right.grantedAt ?? 0));
+      candidates.set(connectionId, grants.map((record) => record.agentKey).filter((key) => this.isAgentAlive(key)));
+    }
+    // 2. forgetAgent: the ENDED agent's defaults/cursors/directories/
+    //    permissions/queue/lease/working state go; Connections stay (the owner
+    //    field is untouched here — step 3 moves or unbinds it).
+    scope.forgetAgent(agentKey);
+    // 3. Per-connection disposition, each in its own try/catch: a failure must
+    //    never leave a connection locked by a dead owner (M1) — the fallback
+    //    unbinds the owner to null.
+    let handled = 0;
+    for (const [connectionId, aliveKeys] of candidates) {
+      try {
+        await this.disposeConnectionOfEndedOwner(connectionId, agentKey, aliveKeys);
+        handled += 1;
+      } catch {
+        try { scope.setOwner(connectionId, null); } catch { /* best effort */ }
+      }
+    }
+    // 4. Zombie-permission sweep (M2): forgetAgent only removed the ended
+    //    agent's own grants; borrowers that died earlier leave stale rows.
+    this.sweepZombiePermissions();
+    return { ok: true, handled };
+  }
+
+  /**
+   * One connection's disposition after its owner ended (§2.3 a–d, in priority
+   * order keep > auto-transfer > 结束即断 > unbind). Idempotent: a second event
+   * finds the owner already moved on, or the connection already recycled.
+   */
+  async disposeConnectionOfEndedOwner(connectionId, endedOwnerKey, candidateKeys) {
+    const scope = this.agentScope();
+    if (scope.ownerOf(connectionId) !== endedOwnerKey) return;
+    if (this.reclaimInFlight?.has?.(connectionId)) return;
+    const connection = this.connections?.get?.(connectionId);
+    if (connection === undefined) return;
+    // (a) keep wins over everything (D3): unbind, the connection stays (now
+    //     unowned — any agent may use it, v0.7.5 semantics).
+    if (scope.keepOf(connectionId)) {
+      scope.setOwner(connectionId, null);
+      void this.logUsage("owner-ended-keep-unbind", { agentKey: endedOwnerKey, connectionId, source: "keep" });
+      return;
+    }
+    // (b) auto-transfer to the earliest live borrower (D4, fixed rule — does
+    //     not depend on either reclaim switch).
+    if (candidateKeys.length > 0) {
+      await this.autoTransferOwnership(connectionId, endedOwnerKey, candidateKeys[0], "owner-ended");
+      return;
+    }
+    // (c) 结束即断 on → the full gentle-reclaim chain, ending in a disconnect.
+    if (this.reclaimEndDisconnect === true) {
+      await this.reclaimConnection(connectionId, { reason: "owner-ended", endedOwnerKey });
+      return;
+    }
+    // (d) default (switch off): unbind, the connection stays unowned.
+    scope.setOwner(connectionId, null);
+    void this.logUsage("owner-ended-unbind", { agentKey: endedOwnerKey, connectionId, source: "default" });
+  }
+
+  /**
+   * Auto-transfer (design §2.5): hand ownership to a live borrower, drop its
+   * borrow grant on this connection (D14 — an owner never self-borrows, and a
+   * kept grant would let the new owner "revoke" its own connection), remind the
+   * new owner (inject, never wake — D6), and audit. `transferFrom` is an AUDIT
+   * field only (D11): it rides the usage log's `source`, the ownership storage
+   * domain is NOT extended.
+   */
+  async autoTransferOwnership(connectionId, fromKey, toKey, source) {
+    const scope = this.agentScope();
+    if (!this.isAgentAlive(toKey)) return false;
+    if (scope.ownerOf(connectionId) === toKey) return true;
+    scope.transferOwner(connectionId, toKey); // also clears the old owner's default pointer
+    scope.deletePermission(toKey, connectionId); // D14
+    this.notifyOwnershipTransfer(connectionId, toKey, fromKey, source);
+    void this.logUsage("ownership-transfer", { agentKey: toKey, connectionId, source: `${source}:${fromKey ?? "unowned"}` });
+    return true;
+  }
+
+  /**
+   * Fixed-template notice to the NEW owner after a transfer (inject, never
+   * wake — D6). Only the new owner is told; a disposed old owner cannot be
+   * reached and is simply skipped.
+   */
+  notifyOwnershipTransfer(connectionId, toKey, fromKey, source) {
+    try {
+      const label = this.shortConnectionLabel(connectionId);
+      const from = fromKey === null || fromKey === undefined ? t("无主连接") : this.shortAgentLabel(fromKey);
+      const reason = source === "owner-ended" ? t("（原拥有者已结束）") : t("（操作者转交）");
+      this.injectOwnerNotice(connectionId, null, t(`连接 ${label} 已转给你${reason}，原属于 ${from}。你现在拥有它的全部能力；本条提醒不会唤醒你的会话。`));
+    } catch { /* the reminder is decoration; the transfer already succeeded */ }
+  }
+
+  /**
+   * Panel action 「转交…」 (design §2.6). Validation and the move happen in ONE
+   * synchronous tick — there is no await between check and transfer, so the
+   * window is atomic by construction and a borrow request cannot slip into a
+   * half-transferred state. Works on unowned (operator) connections too (D2:
+   * the operator initiates).
+   */
+  async ownershipTransfer(request) {
+    const connectionId = request?.connectionId;
+    const agentKey = request?.agentKey;
+    if (!isAgentKey(agentKey)) return { ok: false, error: fail("agent-required", t("请指定要转交拥有权的 Agent。")) };
+    const connection = this.connections?.get?.(connectionId);
+    if (connection === undefined) return { ok: false, error: fail("connection-gone", t(`连接 ${this.shortConnectionLabel(connectionId)} 已不存在，无法转交。`)) };
+    if (connection.dead || connection.closing) return { ok: false, error: fail("connection-lost", t(`连接 ${this.shortConnectionLabel(connectionId)} 已断开，无法转交。`)) };
+    // 1. target must be alive (same registry source as agentsList).
+    if (!this.isAgentAlive(agentKey)) return { ok: false, error: fail("agent-not-found", t(`目标 Agent ${this.shortAgentLabel(agentKey)} 已不存在或已结束。`)) };
+    const scope = this.agentScope();
+    // 3. conflict (D9): the target already owns ANOTHER restricted-host
+    //    connection to the SAME hostKey — a single-session host cannot serve
+    //    two owned logins. Restricted connections to different hosts never
+    //    conflict, and a non-restricted duplicate is not a conflict either.
+    const targetHostKey = hostKeyOf(connection);
+    for (const [otherId, other] of this.connections ?? []) {
+      if (otherId === connectionId) continue;
+      if (scope.ownerOf(otherId) !== agentKey) continue;
+      if (!this.isRestrictedHost(other.profileId)) continue;
+      if (hostKeyOf(other) !== targetHostKey) continue;
+      return { ok: false, error: fail("conflict-restricted-owner", t(`目标 Agent 已拥有同一受限主机的另一条连接（${this.shortConnectionLabel(otherId)}）；单会话主机不能同时拥有两条，转交未执行。`)) };
+    }
+    // 2. target is borrowing this connection → dissolve the grant into the
+    //    promotion (D14) and cancel its queued work on it (nothing of theirs
+    //    is interrupted; it is becoming the owner).
+    const perm = scope.rawPermissionOf(agentKey, connectionId);
+    const absorbedBorrow = perm !== undefined && (perm.status === "active" || perm.status === "revoking");
+    if (absorbedBorrow) {
+      scope.deletePermission(agentKey, connectionId);
+      this.cancelQueuedForBorrower(connectionId, agentKey);
+    }
+    const fromKey = scope.ownerOf(connectionId);
+    // The atomic move (same tick): transfer ownership, clear the old owner's
+    // per-connection directory (M3/D14 — the old owner stays alive so
+    // forgetAgent is NOT called; only its record on THIS connection goes),
+    // remind the new owner, audit.
+    scope.transferOwner(connectionId, agentKey);
+    scope.setDirectory(fromKey, connectionId, null);
+    this.notifyOwnershipTransfer(connectionId, agentKey, fromKey, "manual");
+    void this.logUsage("ownership-transfer", { agentKey, connectionId, source: `manual:${fromKey ?? "unowned"}` });
+    return { ok: true, value: { ok: true, connectionId, agentKey, absorbedBorrow } };
+  }
+
+  /**
+   * Panel action 「保留」 toggle (design §2.7, D3/D11). The mark lives ONLY in
+   * the in-memory scope connection entry (cleared on restart); while set, every
+   * automatic reclaim/transfer rule skips this connection.
+   */
+  async connectionKeepSet(request) {
+    const connectionId = request?.connectionId;
+    const connection = this.connections?.get?.(connectionId);
+    if (connection === undefined) return { ok: false, error: fail("connection-gone", t(`连接 ${this.shortConnectionLabel(connectionId)} 已不存在。`)) };
+    const keep = request?.keep === true;
+    this.agentScope().setKeep(connectionId, keep);
+    void this.logUsage(keep ? "connection-kept" : "connection-unkept", { connectionId, source: "panel" });
+    return { ok: true, value: { connectionId, keep } };
+  }
+
+  /**
+   * The full pre-reclaim disposal chain (design §2.8), shared by 结束即断,
+   * 空闲即断 and any future reclaim trigger. Gentle throughout: in-flight
+   * borrowed work finishes, queued work cancels, pending requests withdraw,
+   * tunnels/DB connections close, and the physical connection is torn down
+   * only after the drain. Re-entrancy is guarded by reclaimInFlight; the
+   * recycling flag rides the connection record and dies with it.
+   */
+  async reclaimConnection(connectionId, { reason, endedOwnerKey = null } = {}) {
+    const scope = this.agentScope();
+    const connection = this.connections?.get?.(connectionId);
+    if (connection === undefined) return false;
+    if (this.reclaimInFlight?.has?.(connectionId)) return false;
+    this.reclaimInFlight ??= new Set();
+    this.reclaimInFlight.add(connectionId);
+    connection.recycling = true;
+    try {
+      // 1. cancel queued exec (they have not started; nothing is interrupted).
+      this.cancelExecQueue(connectionId);
+      // 2. withdraw pending borrow requests — nobody will answer a card for a
+      //    connection about to die.
+      for (const record of scope.permissionsOfConnection(connectionId)) {
+        if (record.status !== "pending") continue;
+        scope.revokePermission(record.agentKey, connectionId, Date.now());
+        void this.logUsage("borrow-request-withdrawn", { agentKey: record.agentKey, connectionId, source: `reclaim:${reason}` });
+        this.settleBorrowWait(`${record.agentKey}\u0000${connectionId}`, { granted: false, reason: "connection-lost" });
+      }
+      // 3. gentle revocation of every live grant: mark revoking FIRST, then
+      //    settle each one (settleBorrowRevocation only processes `revoking`,
+      //    S1). In-flight work finishes; the lease returns at its natural point.
+      const borrowers = [];
+      for (const record of scope.permissionsOfConnection(connectionId)) {
+        const live = scope.permissionOf(record.agentKey, record.connectionId);
+        if (live?.status === "active") {
+          scope.beginPermissionRevocation(record.agentKey, connectionId, Date.now());
+          this.revocationSources ??= new Map();
+          this.revocationSources.set(`${record.agentKey}\u0000${connectionId}`, `reclaim:${reason}`);
+          borrowers.push(record.agentKey);
+        } else if (live?.status === "revoking") {
+          borrowers.push(record.agentKey);
+        }
+      }
+      for (const agentKey of borrowers) {
+        try { this.settleBorrowRevocation(agentKey, connectionId); } catch { /* the drain wait covers it */ }
+      }
+      // 4. close DB connections + borrower tunnels established on it, and tell
+      //    their creators (fixed template, inject never wake).
+      try { this.dbOps?.closeForSshConnection?.(connectionId); } catch { /* best effort */ }
+      for (const agentKey of borrowers) {
+        try { await this.closeBorrowerTunnels(connectionId, agentKey); } catch { /* best effort */ }
+        this.injectOwnerNotice(connectionId, agentKey, t(`连接 ${this.shortConnectionLabel(connectionId)} 正在被回收，你在其上建立的隧道与数据库连接已关闭。`));
+      }
+      // 5. wait for the in-flight drain (borrowed calls + working leases).
+      await this.waitForConnectionDrain(connectionId);
+      // 6. tear down the physical connection via the internal path — this
+      //    bypasses the borrower no-disconnect guard, which only guards
+      //    AGENT-initiated disconnectCurrentConnection. disconnect() clears
+      //    ownership, permissions, directories, queue and lease (forgetConnection).
+      await this.disconnect({ connectionId });
+      void this.logUsage("reclaim", { agentKey: endedOwnerKey, connectionId, source: reason });
+      return true;
+    } finally {
+      this.reclaimInFlight?.delete?.(connectionId);
+      const conn = this.connections?.get?.(connectionId);
+      if (conn !== undefined) conn.recycling = false;
+    }
+  }
+
+  /**
+   * Wait until nothing is in flight on `connectionId` anymore. Polls on a short
+   * interval with a hard ceiling (mirroring the revocation drain clock) so a
+   * leaked registry entry can never hang the reclaim forever. Returns true when
+   * drained, false on timeout. Test seams: timeoutMs / pollMs.
+   *
+   * The polling timer is deliberately NOT unref'd: this promise is awaited by
+   * the reclaim chain, and the timer is the only thing keeping the event loop
+   * alive until it resolves. An unref'd timer lets the loop drain while the
+   * promise is still pending — Node 22's test runner then reports the test as
+   * cancelledByParent (CI run 50669395894). The timer resolves on its own and
+   * ends, so it cannot leak; background timers (reclaim sweep, revocation
+   * settle, usage retention) keep their unref because nothing awaits them.
+   */
+  async waitForConnectionDrain(connectionId, { timeoutMs, pollMs } = {}) {
+    const ceiling = timeoutMs ?? this.revocationDrainMaxAgeMs() + 5_000;
+    const interval = pollMs ?? 250;
+    const deadline = Date.now() + ceiling;
+    while (Date.now() < deadline) {
+      if (!this.connectionHasInFlight(connectionId)) return true;
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, interval);
+        void timer; // ref'd on purpose — see the note above; do NOT unref.
+      });
+    }
+    return !this.connectionHasInFlight(connectionId);
+  }
+
+  /**
+   * Whether anything is still in flight on this connection: a borrowed call, or
+   * a lease whose holder is still working. The owner's own lease/working state
+   * counts too (the idle-reclaim path).
+   */
+  connectionHasInFlight(connectionId) {
+    const scope = this.agentScope();
+    const maxAge = this.revocationDrainMaxAgeMs();
+    for (const record of scope.permissionsOfConnection(connectionId)) {
+      if (record.status !== "active" && record.status !== "revoking") continue;
+      if (scope.borrowedCallCount(connectionId, record.agentKey, { maxAgeMs: maxAge }) > 0) return true;
+      if (scope.leaseHolder(connectionId) === record.agentKey && scope.isWorking(record.agentKey)) return true;
+    }
+    const owner = scope.ownerOf(connectionId);
+    if (isAgentKey(owner) && scope.leaseHolder(connectionId) === owner && scope.isWorking(owner)) return true;
+    return false;
+  }
+
+  /** Any pending borrow request still parked on this connection. */
+  connectionHasPendingBorrow(connectionId) {
+    for (const record of this.agentScope().permissionsOfConnection(connectionId)) {
+      if (record.status === "pending") return true;
+    }
+    return false;
+  }
+
+  /**
+   * OSC 133 overlay (design §2.2, D13): when a session's shell emits prompt
+   * markers AND is not sitting at a prompt, treat the connection as busy (a
+   * foreground command is running even if no fleet tool call is registered).
+   * When no shell-integration data exists — the common case, the operator never
+   * ran 「启用 shell 集成」— this returns false and the activity timestamp alone
+   * judges idleness.
+   */
+  connectionHasActiveTerminal(connectionId) {
+    const connection = this.connections?.get?.(connectionId);
+    if (connection === undefined) return false;
+    for (const sessionId of connection.sessions ?? []) {
+      const session = this.sessions?.get?.(sessionId);
+      const snapshot = session?.shellIntegration?.snapshot?.();
+      if (snapshot === undefined || snapshot === null) continue; // no OSC133 data
+      if (session.exited === null && snapshot.atPrompt === false) return true; // mid-command
+    }
+    return false;
+  }
+
+  /**
+   * Zombie-permission sweep (M2): drop every permission whose agent no longer
+   * exists in the host registry. forgetAgent only removes the ENDED agent's own
+   * grants; a borrower that died earlier would otherwise keep the connection
+   * looking shared forever.
+   */
+  sweepZombiePermissions() {
+    const scope = this.agentScope();
+    let removed = 0;
+    for (const record of scope.allPermissions()) {
+      if (this.isAgentAlive(record.agentKey)) continue;
+      scope.deletePermission(record.agentKey, record.connectionId);
+      removed += 1;
+    }
+    return removed;
+  }
+
+  /**
+   * Arm the 30s reconcile + idle-reclaim sweep (design §2.1/§2.4). Registered
+   * through ctx.effect so unload clears it; the timer is unref'd so it never
+   * holds the process open (same pattern as armRevocationSettle).
+   */
+  armReclaimSweeps() {
+    if (this.reclaimSweepTimer !== null && this.reclaimSweepTimer !== undefined) return;
+    this.reclaimSweepTimer = setInterval(() => {
+      try { void this.runReclaimSweep(); } catch { /* the next tick retries */ }
+    }, RECLAIM_SWEEP_INTERVAL_MS);
+    if (typeof this.reclaimSweepTimer.unref === "function") this.reclaimSweepTimer.unref();
+    try {
+      this.ctx.effect(() => () => {
+        if (this.reclaimSweepTimer !== null && this.reclaimSweepTimer !== undefined) {
+          clearInterval(this.reclaimSweepTimer);
+          this.reclaimSweepTimer = null;
+        }
+      }, "ssh-fleet: reclaim sweep timer");
+    } catch { /* a host without effect still runs the sweep for this session */ }
+  }
+
+  /** One sweep tick: owner reconcile (backstop) + idle-reclaim pass. */
+  async runReclaimSweep() {
+    this.runOwnerReconcile();
+    await this.runIdleReclaimSweep();
+    // v0.8.0 step 3d: async-queue timeout backstop (design §5). The async
+    // caller is gone, so the sweep is the only watch on the deadline.
+    this.sweepAsyncQueueTickets();
+  }
+
+  /**
+   * Reconcile backstop (design §2.1, D8): an owned connection whose owner the
+   * registry no longer lists is only treated as ENDED after consecutive misses.
+   * Liveness is judged by the owner's OWN activity (M7) — never another agent's
+   * pending borrow request.
+   */
+  runOwnerReconcile() {
+    const scope = this.agentScope();
+    this.reconcileMissing ??= new Map();
+    const seen = new Set();
+    for (const [, ownerKey] of scope.ownedConnections()) {
+      seen.add(ownerKey);
+      if (this.isAgentAlive(ownerKey)) {
+        this.reconcileMissing.delete(ownerKey);
+        continue;
+      }
+      if (this.ownerHasOwnActivity(ownerKey)) {
+        this.reconcileMissing.delete(ownerKey);
+        continue;
+      }
+      const misses = (this.reconcileMissing.get(ownerKey) ?? 0) + 1;
+      this.reconcileMissing.set(ownerKey, misses);
+      if (misses >= 2) {
+        this.reconcileMissing.delete(ownerKey);
+        void this.handleAgentEnded(ownerKey);
+      }
+    }
+    // Forget missing-counts for owners that no longer own anything.
+    for (const ownerKey of [...this.reconcileMissing.keys()]) {
+      if (!seen.has(ownerKey)) this.reconcileMissing.delete(ownerKey);
+    }
+  }
+
+  /**
+   * Idle-reclaim pass (design §2.4): owned, live-owner, non-keep, non-busy
+   * connections past the idle window are reclaimed when 空闲即断 is on. Unowned
+   * connections are never touched (D2 — the operator's own connections).
+   */
+  async runIdleReclaimSweep() {
+    const scope = this.agentScope();
+    const idleMs = this.reclaimIdleMinutes * 60_000;
+    const now = Date.now();
+    for (const [connectionId, ownerKey] of scope.ownedConnections()) {
+      if (!isAgentKey(ownerKey)) continue; // 无主豁免 (D2)
+      if (!this.isAgentAlive(ownerKey)) continue; // a dead owner is the reconcile's job
+      const connection = this.connections?.get?.(connectionId);
+      if (connection === undefined || connection.dead || connection.closing) continue;
+      if (this.reclaimInFlight?.has?.(connectionId)) continue;
+      if (scope.keepOf(connectionId)) continue; // keep wins (D3)
+      if (this.connectionHasInFlight(connectionId)) continue;
+      if (scope.queueOf(connectionId).length > 0) continue;
+      if (this.connectionHasPendingBorrow(connectionId)) continue;
+      if (this.connectionHasActiveTerminal(connectionId)) continue; // OSC133 overlay
+      const lastUsed = scope.lastUsedAt(connectionId);
+      if (lastUsed === null || now - lastUsed < idleMs) continue;
+      if (this.reclaimIdleDisconnect !== true) continue; // switch off → never disconnect (D1)
+      await this.reclaimConnection(connectionId, { reason: "idle", endedOwnerKey: ownerKey });
+    }
+  }
+
   /**
    * The tool-call wrapper around borrow-required: run the flow, and when a
    * permission now exists re-resolve so the body sees the same connection
@@ -8480,6 +9673,39 @@ export default class SshOpsService extends TypertRemoteService {
       signal: request?.signal ?? null
     });
     if (!slot.ok) return slot;
+    // v0.8.0 step 3d: async queue mode — the receipt goes straight back; the
+    // command runs on the caller's RE-INVOCATION after the wake (design §5).
+    // The host validates EVERY successful tool result against the tool's
+    // registered output schema (dsh-tools createSuccessResult), so the receipt
+    // carries neutral placeholders for the required execution fields — the
+    // same pattern blockedExecResult uses. The render path checks `queued`
+    // first, so these placeholders never surface as command output.
+    if (slot.queued === true) {
+      const now = new Date().toISOString();
+      return {
+        ok: true,
+        value: {
+          connectionId: selected.connectionId,
+          host: selected.connection.host,
+          queued: true,
+          ticket: slot.ticket,
+          position: slot.position,
+          queueLength: slot.queueLength,
+          message: slot.message,
+          exitCode: null,
+          stdout: "",
+          stderr: "",
+          cwd: null,
+          commandId: "",
+          startedAt: now,
+          finishedAt: now,
+          durationMs: 0,
+          truncated: false,
+          timedOut: false,
+          redacted: false
+        }
+      };
+    }
     try {
       const result = await this.execOnConnection(selected.connectionId, request.command, request.timeoutMs, false, request.approvalToken, agentKey);
       if (result.blocked) {
@@ -8695,6 +9921,8 @@ export default class SshOpsService extends TypertRemoteService {
         const acquired = scope.acquireLease(connectionId, agentKey, { maxHoldMs: this.leaseTimeoutMs ?? 600_000 });
         if (acquired !== null) {
           void this.logUsage("lease-acquired", { agentKey, connectionId });
+          // v0.8.0 step 3a (D13): taking the write lease is activity.
+          scope.touch(connectionId);
           // Step-two G: lazy idle recovery at a SAFE point — we hold the
           // lease ourselves now, so sweeping cannot steal it from under a
           // parked writer; other idle holders let go here.
@@ -8845,6 +10073,9 @@ export default class SshOpsService extends TypertRemoteService {
 
   appendSessionOutput(session, text, { capture = true, observePrompt = true } = {}) {
     this.terminalOutput(session).append(text);
+    // v0.8.0 step 3a (D13): terminal output is activity — refresh the idle
+    // clock (both operator and agent-driven output land here).
+    if (session.connectionId !== undefined && session.connectionId !== null) this.agentScope().touch(session.connectionId);
     // Recording must never influence the session: a broken log is swallowed.
     try {
       const store = this.sessionLogStore();

@@ -61,6 +61,27 @@ function captureNotices() {
   return agent.injected;
 }
 
+/**
+ * Capture the async-queue wake (v0.8.0 step 3d, design §5): the follow-up a
+ * contended caller receives when its FIFO turn comes. It travels through
+ * agent.followup (a WAKING delivery) but must carry the SAME producer-owned
+ * source kind as the inject reminders, or session format v4 would refuse it on
+ * the woken agent's next step.
+ */
+function captureWakeNotice() {
+  const TARGET = "wake-target-0001";
+  const CONN = "conn-aaaaaaaa";
+  const wakes = [];
+  const agent = { followup(input) { wakes.push(input); } };
+  const service = Object.create(SshOpsService.prototype);
+  service.ctx = { agents: new Map([[TARGET, agent]]) };
+  service.asyncWakeAt = new Map();
+  const record = { ticket: "q-smoke", agentKey: TARGET, connectionId: CONN, seq: 1, deadline: null, tool: "ssh_exec", wakes: 0, state: "queued" };
+  const delivered = service.wakeAsyncTicket(record, { now: Date.now() });
+  if (delivered !== true) throw new Error("host-admission-smoke: the async wake was not delivered (stub wiring is broken)");
+  return wakes;
+}
+
 /** One durable inbox row carrying `message`, shaped like the host's own log. */
 function inboxRow(message) {
   return { type: "agent/inbox/spliced", seq: 6, time: 1796746616468, data: { target: "next-step", start: 0, inserted: [message] } };
@@ -106,12 +127,12 @@ if (retiredVerdict.ok) {
   process.exit(0);
 }
 
-const notices = captureNotices();
-if (notices.length !== 2) {
-  console.error(`host-admission-smoke: the service injected ${notices.length} notices, expected 2 (stub wiring is broken)`);
+const notices = [...captureNotices(), ...captureWakeNotice()];
+if (notices.length !== 3) {
+  console.error(`host-admission-smoke: the service injected ${notices.length} notices, expected 3 (stub wiring is broken)`);
   process.exit(1);
 }
-const names = ["borrow-start reminder", "revocation-complete notice"];
+const names = ["borrow-start reminder", "revocation-complete notice", "async-queue wake"];
 let failed = false;
 notices.forEach((notice, index) => {
   const verdict = admit(host, notice);
@@ -126,4 +147,4 @@ notices.forEach((notice, index) => {
   }
 });
 if (failed) process.exit(1);
-console.log(`RESULT: PASS — the host admits both injected notices (source kind "${BORROW_REMINDER_SOURCE_KIND}")`);
+console.log(`RESULT: PASS — the host admits all ${notices.length} injected notices (source kind "${BORROW_REMINDER_SOURCE_KIND}")`);

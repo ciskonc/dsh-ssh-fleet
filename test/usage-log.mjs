@@ -139,18 +139,22 @@ test("service wiring: lease acquire and release ride the log", async () => {
   assert.equal(service.usageLog.list().some((item) => item.kind === "lease-released"), true, "the release is logged");
 });
 
-test("usageLogList: bounded limit, newest last, plain shape", async () => {
+test("usageLogList: newest first, bounded limit, plain shape (ring fallback)", async () => {
   const service = makeService({ allowBorrow: true });
   for (let index = 0; index < 5; index += 1) {
     const agent = `agent-list-${index}`;
     await service.acquireBorrow(CONN, agent, { command: `echo ${index}` });
     service.agentScope().revokePermission(agent, CONN, Date.now());
   }
-  const listed = service.usageLogList({ limit: 3 });
+  // v0.8.0 step 3b: this harness has no storage (usageTable null), so the
+  // query falls back to the in-memory ring — newest FIRST now (design §3).
+  const listed = await service.usageLogList({ limit: 3 });
   assert.equal(listed.ok, true);
   assert.equal(listed.value.events.length, 3, "the caller's limit wins");
-  assert.equal(service.usageLogList({}).value.events.length > 0, true, "the default limit still lists");
-  assert.equal(service.usageLogList({ limit: 9999 }).value.events.length <= 50, true, "the hard cap holds");
+  const stamps = listed.value.events.map((entry) => entry.at);
+  assert.deepEqual(stamps, [...stamps].sort().reverse(), "newest first");
+  assert.equal((await service.usageLogList({})).value.events.length > 0, true, "the default limit still lists");
+  assert.equal((await service.usageLogList({ limit: 9999 })).value.events.length <= 50, true, "the hard cap holds");
 });
 
 test("single-session chain: profileSave keeps the old flag unless told otherwise", async () => {

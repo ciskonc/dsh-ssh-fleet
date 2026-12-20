@@ -142,7 +142,11 @@ export const connectionInfoSchema = z.object({
   ownerWorking: z.boolean().nullable().optional(),
   restrictedHost: z.boolean().optional(),
   lastUsedAt: z.string().optional(),
-  lastUsedAgoMs: z.number().optional()
+  lastUsedAgoMs: z.number().optional(),
+  // v0.8.0 step 3a: the operator's per-connection "keep" mark (in-memory
+  // only, cleared on restart). Present as true only while set; absent or
+  // false otherwise. The panel renders the 保留 toggle from it.
+  keep: z.boolean().optional()
 });
 
 // A saved SSH resource as the agent sees it (issue #25): coordinates only —
@@ -199,6 +203,18 @@ export const agentSettingsResultSchema = resultSchema(z.object({
   // v0.7.4: "chat-only tool calls" — read-back only here (the settings page
   // does not render the switch; the disclosure strip owns the write path).
   disclosureStrictStandalone: z.boolean().optional(),
+  // v0.8.0 step 3a: reclaim switches read-back (both default OFF; minutes
+  // 1–120, default 5). Declared so the contract is explicit for the settings
+  // page; optional so an older panel keeps parsing a newer host.
+  reclaimEndDisconnect: z.boolean().optional(),
+  reclaimIdleDisconnect: z.boolean().optional(),
+  reclaimIdleMinutes: z.number().optional(),
+  // v0.8.0 step 3b: usage-log retention read-back (1–90 days, default 7).
+  usageRetentionDays: z.number().optional(),
+  // v0.8.0 step 3d: queue mode read-back ("sync" default / "async"). Declared
+  // so the contract is explicit for the settings page; optional so an older
+  // panel keeps parsing a newer host.
+  queueMode: z.enum(["sync", "async"]).optional(),
   // Runtime-only read-backs (allowBorrow, borrowReminders, the three
   // timeouts, borrowPermissions, borrowRequests) are deliberately NOT declared
   // here: the host gateway passes results through unstripped, and a panel from
@@ -227,7 +243,22 @@ export const agentSettingsSaveRequestSchema = z.object({
   borrowReminders: z.boolean().optional(),
   borrowRequestTimeoutMs: z.number().optional(),
   queueTimeoutMs: z.number().optional(),
-  leaseTimeoutMs: z.number().optional()
+  leaseTimeoutMs: z.number().optional(),
+  // v0.8.0 step 3a: connection reclaim switches. Both default OFF (decision
+  // D1: 默认关＝不断开); reclaimIdleMinutes bounds the idle judgment (1–120,
+  // default 5). MUST be listed here: the wire boundary strips undeclared
+  // request keys (the 0.6.0 / v0.7.2 borrowReminders regression class).
+  reclaimEndDisconnect: z.boolean().optional(),
+  reclaimIdleDisconnect: z.boolean().optional(),
+  reclaimIdleMinutes: z.number().optional(),
+  // v0.8.0 step 3b: usage-log retention window (design §3). Absent keeps the
+  // stored value; the host clamps to 1–90 days (default 7). MUST be listed
+  // here: the wire boundary strips undeclared request keys.
+  usageRetentionDays: z.number().optional(),
+  // v0.8.0 step 3d: queue mode (design §5). Absent keeps the stored value;
+  // the host clamps anything that is not exactly "async" to "sync". MUST be
+  // listed here: the wire boundary strips undeclared request keys.
+  queueMode: z.enum(["sync", "async"]).optional()
 });
 
 // ── progressive tool disclosure (goal ⑤; operator-only RPC) ─────────────────
@@ -360,14 +391,27 @@ export const setDefaultConnectionResultSchema = resultSchema(z.object({
   // the connection belongs to someone else and only the pointer moved.
   borrowed: z.boolean()
 }));
-export const usageLogListRequestSchema = z.object({ limit: z.number().int().positive().optional() });
+export const usageLogListRequestSchema = z.object({
+  limit: z.number().int().positive().optional(),
+  // v0.8.0 step 3b (design §3): millisecond timestamps compared against
+  // record.at (exclusive bounds), plus per-conversation / per-connection
+  // filters. agentKey covers conversations that have already ended — their
+  // events stay in the storage domain.
+  after: z.number().int().optional(),
+  before: z.number().int().optional(),
+  agentKey: z.string().min(1).optional(),
+  connectionId: z.string().min(1).optional()
+});
 export const usageLogEntrySchema = z.object({
   at: z.string(),
   kind: z.string(),
   agentKey: z.string().nullable().optional(),
   connectionId: z.string().nullable().optional(),
   digest: z.string().nullable().optional(),
-  source: z.string().nullable().optional()
+  source: z.string().nullable().optional(),
+  // v0.8.0 step 3b: best-effort conversation title (host-side cached fold);
+  // absent when the host has none — the panel falls back to the short label.
+  agentTitle: z.string().optional()
 });
 export const usageLogListResultSchema = resultSchema(z.object({ events: z.array(usageLogEntrySchema) }));
 export const ownershipConfirmRequestSchema = z.object({
@@ -389,6 +433,35 @@ export const ownershipPendingListResultSchema = resultSchema(z.object({
     staleAt: z.string(),
     liveConnectionId: z.string().nullable()
   }))
+}));
+
+// ── v0.8.0 step 3a: ownership transfer + per-connection keep ────────────────
+//
+// Both are panel-only RPCs (like the borrow ledger): an agent that could
+// transfer ownership of another conversation's connection, or exempt a
+// connection from reclaim, would be self-escalation. Errors travel through
+// the standard { ok:false, error } envelope (agent-not-found / agent-ended /
+// conflict-restricted-owner / connection-gone / ...).
+
+export const ownershipTransferRequestSchema = z.object({
+  connectionId: z.string().min(1),
+  agentKey: z.string().min(1)
+});
+export const ownershipTransferResultSchema = resultSchema(z.object({
+  ok: z.literal(true),
+  connectionId: z.string(),
+  agentKey: z.string(),
+  // true when the target held an active/revoking borrow on this connection
+  // and it was dissolved into the ownership promotion (D14).
+  absorbedBorrow: z.boolean()
+}));
+export const connectionKeepSetRequestSchema = z.object({
+  connectionId: z.string().min(1),
+  keep: z.boolean()
+});
+export const connectionKeepSetResultSchema = resultSchema(z.object({
+  connectionId: z.string(),
+  keep: z.boolean()
 }));
 
 // ── saved SSH resources ────────────────────────────────────────────────────
@@ -502,7 +575,12 @@ export const profileInfoSchema = profileMetadataSchema.extend({
   // host). Read-only for the panel: the operator confirms it by ticking
   // "single-session host", and only that tick enables sharing. Optional so a
   // hand-built profile shape still validates.
-  singleSessionDetected: z.boolean().optional()
+  singleSessionDetected: z.boolean().optional(),
+  // Signal C (v0.8.0 3c): the sshd-config evidence behind the detection and
+  // its check timestamp. Read-only for the panel; optional so a hand-built
+  // profile shape still validates. Never enables sharing on its own (D10).
+  singleSessionEvidence: z.string().nullable().optional(),
+  singleSessionCheckedAt: z.number().nullable().optional()
 });
 
 const credentialInfoSchema = z.object({ credentialId: credentialIdSchema, name: z.string(), authKind: profileAuthKindSchema, credentialConfigured: z.boolean(), passphraseConfigured: z.boolean(), secondaryConfigured: z.boolean() });

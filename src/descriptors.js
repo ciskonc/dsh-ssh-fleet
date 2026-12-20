@@ -149,4 +149,7 @@ export const DESCRIPTORS = [
   def("usageLogList", S.usageLogListRequestSchema, "SshUsageLogListRequest", S.usageLogListResultSchema, "SshUsageLogListResult"),
   def("ownershipConfirm", S.ownershipConfirmRequestSchema, "SshOwnershipConfirmRequest", S.ownershipConfirmResultSchema, "SshOwnershipConfirmResult"),
   def("ownershipPendingList", S.ownershipPendingListRequestSchema, "SshOwnershipPendingListRequest", S.ownershipPendingListResultSchema, "SshOwnershipPendingListResult"),
+  // v0.8.0 step 3a: ownership transfer + per-connection keep (panel-only).
+  def("ownershipTransfer", S.ownershipTransferRequestSchema, "SshOwnershipTransferRequest", S.ownershipTransferResultSchema, "SshOwnershipTransferResult"),
+  def("connectionKeepSet", S.connectionKeepSetRequestSchema, "SshConnectionKeepSetRequest", S.connectionKeepSetResultSchema, "SshConnectionKeepSetResult"),
 ];

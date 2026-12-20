@@ -59,7 +59,7 @@ try {
     },
     logLevel: "silent"
   });
-  const { OwnershipCard, DefaultTargetPickerDialog, ServerTabRow } = createRequire(import.meta.url)(bundle);
+  const { OwnershipCard, DefaultTargetPickerDialog, ServerTabRow, FleetSettingsGear } = createRequire(import.meta.url)(bundle);
   const { createRoot } = await import("react-dom/client");
 
   // ── 1. OwnershipCard ────────────────────────────────────────────────────────
@@ -135,7 +135,17 @@ try {
     assert.match(dialog.textContent, /帮我写周报的对话/, "the conversation title shows instead of the bare agent key");
     assert.ok(!dialog.textContent.includes("agent-title1"), "the titled conversation hides the bare agent label");
     assert.match(dialog.textContent, /agent-notit2/, "an untitled conversation still shows its agent label");
-    assert.match(dialog.textContent, /空闲/, "idle conversations carry an explicit marker");
+    // v0.7.6: the working/idle split is VISUAL, never a text suffix.
+    assert.ok(!dialog.textContent.includes("（工作中）"), "the working text suffix is gone");
+    assert.ok(!dialog.textContent.includes("（空闲）"), "the idle text suffix is gone");
+    const workingRow = dialog.querySelector("[data-dsh-ssh-fleet-agent-state='working']");
+    const idleRow = dialog.querySelector("[data-dsh-ssh-fleet-agent-state='idle']");
+    assert.ok(workingRow, "a running conversation carries the working state anchor");
+    assert.ok(idleRow, "an idle conversation carries the idle state anchor");
+    assert.match(workingRow.getAttribute("style") ?? "", /--dsh-ssh-fleet-working-border/, "the working row is boxed in the active colour");
+    assert.doesNotMatch(idleRow.getAttribute("style") ?? "", /--dsh-ssh-fleet-working-border/, "the idle row keeps the default style");
+    assert.equal(workingRow.getAttribute("title"), "工作中", "the hover tooltip carries the full state instead");
+    assert.equal(idleRow.getAttribute("title"), "空闲");
 
     const pickButton = [...dialog.querySelectorAll("button")].find((button) => button.textContent.includes("agent-notit2"));
     await act(async () => pickButton.click());
@@ -186,7 +196,7 @@ try {
       owner: "agent-00000001", ownerKey: ME, ownerRootKey: ME, ownerTitle: "舆情分析"
     };
     const mount = async (props) => {
-      const calls = { select: [], owner: [], setDefault: [], close: [] };
+      const calls = { select: [], owner: [], setDefault: [], close: [], aux: [] };
       await act(async () => {
         root = createRoot(document.getElementById("root"));
         root.render(React.createElement(ServerTabRow, {
@@ -194,6 +204,7 @@ try {
           onOwnerClick: (conn) => calls.owner.push(conn),
           onSetDefault: (id) => calls.setDefault.push(id),
           onClose: (id) => calls.close.push(id),
+          onAuxClose: (id) => calls.aux.push(id),
           ...props
         }));
       });
@@ -224,32 +235,32 @@ try {
       assert.equal(row.classList.contains("dsh-ssh-fleet-tab-foreign"), false);
       await act(async () => root.unmount());
     }
-    // other: the badge is a button that jumps (or notes) and never selects the tab
+    // other: v0.7.6 grey fill + solid grey badge; the badge is a button that
+    // jumps (or notes) and never selects the tab
     for (const ownerAction of ["jump", "note"]) {
       const { row, calls } = await mount({ conn: { ...base, connectionId: "conn-other", owner: "agent-00000002", ownerRootKey: "session-bbbb0002" }, tone: "other", ownerAction });
       assert.ok(row.classList.contains("dsh-ssh-fleet-tab-other") && !row.classList.contains("dsh-ssh-fleet-tab-own"), `${ownerAction}: other class`);
       assert.equal(row.getAttribute("data-dsh-ssh-fleet-owner-tone"), "other");
-      // Design G: the other tab carries NO fill / ink / edge-colour override —
-      // only a dashed edge. The native panel values must show through.
-      assert.doesNotMatch(styleText(row), /--dsh-ssh-fleet-other-(bg|fg|border|line)\b/, `${ownerAction}: no fill/ink/edge variable on an other tab (the native neutral tab shows through)`);
-      assert.match(styleText(row), /border-style: dashed/i, `${ownerAction}: the other tab's edge is dashed — its shape mark`);
-      assert.match(styleText(row), /background: var\(--dsh-ssh-fleet-tab,/, `${ownerAction}: the native tab fill shows through`);
-      assert.match(styleText(row), /color: var\(--dsh-ssh-fleet-muted,/, `${ownerAction}: so does the native muted ink`);
+      // v0.7.6: "other" is a grey FILL (the operator's final semantics) with
+      // matching ink and edge — no longer design G's neutral-plus-dashed cut.
+      assert.match(styleText(row), /--dsh-ssh-fleet-other-bg/, `${ownerAction}: the grey fill variable`);
+      assert.match(styleText(row), /--dsh-ssh-fleet-other-fg/, `${ownerAction}: the grey ink variable`);
+      assert.match(styleText(row), /--dsh-ssh-fleet-other-border/, `${ownerAction}: the grey edge variable`);
+      assert.doesNotMatch(styleText(row), /border-style: dashed/i, `${ownerAction}: a member other tab is solid-edged (only read-only tabs stay dashed)`);
       const badge = row.querySelector("[data-dsh-ssh-fleet-agent-owner='agent-00000002']");
       assert.equal(badge.tagName, "BUTTON", `${ownerAction}: the other badge is a real button (focusable, keyboard-clickable)`);
       assert.equal(badge.getAttribute("type"), "button");
       assert.equal(badge.getAttribute("data-dsh-ssh-fleet-owner-action"), ownerAction, "the anchor says which action the host allows");
-      assert.equal(badge.getAttribute("data-dsh-ssh-fleet-owner-badge"), "hollow", `${ownerAction}: the other badge is the hollow variant (shape channel, E2E anchor)`);
+      assert.equal(badge.getAttribute("data-dsh-ssh-fleet-owner-badge"), null, `${ownerAction}: the hollow marker is gone — the grey fill IS the mark`);
       assert.match(badge.getAttribute("aria-label"), ownerAction === "jump" ? /^跳转到/ : /^显示/, "assistive tech hears the action");
       await act(async () => badge.click());
       assert.equal(calls.owner.length, 1, `${ownerAction}: one click, one owner handler call`);
       assert.equal(calls.owner[0].connectionId, "conn-other", "the handler gets the whole row (it reads ownerRootKey to jump)");
       assert.deepEqual(calls.select, [], `${ownerAction}: clicking the badge does not select the tab — the label does that`);
-      assert.match(styleText(badge), /background: transparent/i, "the hollow badge has no fill");
-      assert.match(styleText(badge), /border-style: dashed/i, "and is dashed — hollow + dashed is the shape mark");
-      assert.match(styleText(badge), /border-width: 1\.5px/i, "a 1.5px stroke reads at 15px");
-      assert.match(styleText(badge), /--dsh-ssh-fleet-other-badge-fg/, "the stroke and icon colour come from the theme");
-      assert.doesNotMatch(styleText(badge), /--dsh-ssh-fleet-other-badge-bg/, "no badge fill variable for other (it is hollow)");
+      assert.match(styleText(badge), /--dsh-ssh-fleet-other-badge-bg/, "the badge is a solid grey chip from the theme");
+      assert.match(styleText(badge), /--dsh-ssh-fleet-other-badge-fg/, "and its icon/ink colour too");
+      assert.doesNotMatch(styleText(badge), /background: transparent/i, "no hollow fill any more");
+      assert.doesNotMatch(styleText(badge), /border-style: dashed/i, "no dashed stroke any more");
       assert.equal(row.querySelector("[data-dsh-ssh-fleet-owner-pill]"), null, "no pill — that was the rejected H design");
       await act(async () => root.unmount());
     }
@@ -279,17 +290,17 @@ try {
       assert.doesNotMatch(styleText(row), /background: var\(--dsh-ssh-fleet-bg,/, "the panel-coloured active fill does not leak through");
       await act(async () => root.unmount());
     }
-    // a selected other tab (design G): native active look + the shape marks
+    // a selected other tab (v0.7.6): the grey fill survives selection, the
+    // native accent rule stays (no other-line override) plus a faint brighten
     {
       const { row } = await mount({ conn: { ...base, connectionId: "conn-other", owner: "agent-00000002", ownerRootKey: "session-bbbb0002" }, tone: "other", ownerAction: "jump", isActive: true });
       assert.ok(row.classList.contains("dsh-ssh-fleet-tab-active"));
-      assert.match(styleText(row), /background: var\(--dsh-ssh-fleet-bg,/, "a selected other tab takes the native panel fill (no override)");
-      assert.match(styleText(row), /color: var\(--dsh-ssh-fleet-text,/, "and the native text ink");
+      assert.match(styleText(row), /--dsh-ssh-fleet-other-bg/, "a selected other tab keeps its grey fill");
+      assert.match(styleText(row), /--dsh-ssh-fleet-other-fg/, "and its grey ink");
       assert.match(styleText(row), /border-bottom: 2px solid (?:#2d6cdf|rgb\(45, 108, 223\))/i, "and keeps the native accent rule (no other-line override)");
-      assert.doesNotMatch(styleText(row), /--dsh-ssh-fleet-other-(bg|fg|border|line)\b/, "still no fill/ink/edge variable");
-      assert.match(styleText(row), /border-style: dashed/i, "the dashed edge survives selection");
+      assert.match(styleText(row), /box-shadow: inset/i, "the selected state adds the faint brightening");
       const badge = row.querySelector("[data-dsh-ssh-fleet-agent-owner='agent-00000002']");
-      assert.equal(badge.getAttribute("data-dsh-ssh-fleet-owner-badge"), "hollow", "so does the hollow badge");
+      assert.equal(badge.getAttribute("data-dsh-ssh-fleet-owner-badge"), null, "the hollow marker is gone");
       await act(async () => root.unmount());
     }
     // no tone: the pre-0.7.3 look (agent outline, panel-coloured when active)
@@ -303,7 +314,76 @@ try {
     }
   }
 
-  console.log("panel render: OwnershipCard mount/confirm/dismiss, DefaultTargetPickerDialog title/pick/cancel, ServerTabRow own/other(hollow)/foreign/active all passed");
+  // ── 4. v0.7.6 double-mark: the four fill × top-line states ────────────────
+  // FILL (own blue / other grey) and TOP LINE (an agent operating) are two
+  // orthogonal marks that stack. The top line is a class + data anchor; its
+  // colour comes from the theme variables in the ::before rule (pinned in
+  // ownership-tone.mjs), so here we pin the toggle and the stacking.
+  {
+    const ME = "session-aaaa0001-0000-4000-8000-000000000001";
+    const base = { connectionId: "c1", username: "root", host: "h", port: 22, owner: "agent-00000001", ownerKey: ME, ownerRootKey: ME };
+    const other = { ...base, connectionId: "c2", owner: "agent-00000002", ownerRootKey: "session-bbbb0002" };
+    const mountRow = async (props) => {
+      await act(async () => {
+        root = createRoot(document.getElementById("root"));
+        root.render(React.createElement(ServerTabRow, { ...props }));
+      });
+      return document.querySelector("[data-dsh-ssh-fleet-server-tab]");
+    };
+    let row = await mountRow({ conn: { ...base, agentActive: true }, tone: "own" });
+    assert.ok(row.classList.contains("dsh-ssh-fleet-tab-own") && row.classList.contains("dsh-ssh-fleet-tab-active-line"), "own + operating: blue fill AND top line");
+    assert.equal(row.getAttribute("data-dsh-ssh-fleet-agent-active"), "true");
+    await act(async () => root.unmount());
+    row = await mountRow({ conn: { ...base, agentActive: false }, tone: "own" });
+    assert.ok(row.classList.contains("dsh-ssh-fleet-tab-own") && !row.classList.contains("dsh-ssh-fleet-tab-active-line"), "own + quiet: blue fill, no top line");
+    assert.equal(row.getAttribute("data-dsh-ssh-fleet-agent-active"), null);
+    await act(async () => root.unmount());
+    row = await mountRow({ conn: { ...other, agentActive: true }, tone: "other" });
+    assert.ok(row.classList.contains("dsh-ssh-fleet-tab-other") && row.classList.contains("dsh-ssh-fleet-tab-active-line"), "other + operating: grey fill AND top line");
+    await act(async () => root.unmount());
+    row = await mountRow({ conn: { ...other, agentActive: false }, tone: "other" });
+    assert.ok(row.classList.contains("dsh-ssh-fleet-tab-other") && !row.classList.contains("dsh-ssh-fleet-tab-active-line"), "other + quiet: grey fill, no top line");
+    await act(async () => root.unmount());
+    row = await mountRow({ conn: base, tone: "own" });
+    assert.ok(!row.classList.contains("dsh-ssh-fleet-tab-active-line"), "a row without agentActive (older service) gets no top line — never guessed");
+    await act(async () => root.unmount());
+  }
+
+  // ── 5. v0.7.6 middle-click closes ─────────────────────────────────────────
+  // own mirrors the × (the caller wires the same disconnect handler); foreign
+  // only hides from this view. Both go through onAuxClick; other aux buttons
+  // (button !== 1) must not close anything.
+  {
+    const conn = { connectionId: "cm-1", username: "root", host: "h", port: 22 };
+    const calls = { aux: [] };
+    await act(async () => {
+      root = createRoot(document.getElementById("root"));
+      root.render(React.createElement(ServerTabRow, { conn, onAuxClose: (id) => calls.aux.push(id) }));
+    });
+    const row = document.querySelector("[data-dsh-ssh-fleet-server-tab]");
+    const fire = (button) => row.dispatchEvent(new dom.window.MouseEvent("auxclick", { bubbles: true, button }));
+    await act(async () => fire(1));
+    assert.deepEqual(calls.aux, ["cm-1"], "a middle click hands the connection to the close handler");
+    await act(async () => fire(2));
+    assert.deepEqual(calls.aux, ["cm-1"], "a right click (aux but not middle) closes nothing");
+    await act(async () => root.unmount());
+  }
+
+  // ── 6. v0.7.6 settings gear ───────────────────────────────────────────────
+  {
+    let opened = 0;
+    await act(async () => {
+      root = createRoot(document.getElementById("root"));
+      root.render(React.createElement(FleetSettingsGear, { onOpen: () => { opened += 1; } }));
+    });
+    const gear = document.querySelector("[data-dsh-ssh-fleet-settings-gear]");
+    assert.ok(gear, "the gear button renders");
+    await act(async () => gear.click());
+    assert.equal(opened, 1, "clicking the gear triggers the settings opener");
+    await act(async () => root.unmount());
+  }
+
+  console.log("panel render: OwnershipCard, DefaultTargetPickerDialog (de-textualised), ServerTabRow own/other/four-state/active, middle-click, settings gear all passed");
 } finally {
   if (root) await act(async () => root.unmount());
   dom.window.close();

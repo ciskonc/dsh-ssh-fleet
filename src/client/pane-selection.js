@@ -43,6 +43,8 @@ const views = new Map();
 const references = new Map();
 /** viewId → the chat session the pane belongs to ("" when the host gave none). */
 const viewSessions = new Map();
+/** viewId → Set<connectionId> hidden from this view's read-only tabs (v0.7.6 middle-click hide). */
+const hiddenForeign = new Map();
 const listeners = new Set();
 /** Bumped whenever a pane→session binding changes (see paneForeignRevision). */
 let foreignRevision = 0;
@@ -109,11 +111,45 @@ export function openInView(viewId, connectionId) {
     setView(viewId, { ...view, activeConnectionId: connectionId });
     return;
   }
+  // v0.7.6: explicitly opening a connection clears any read-only hide left on
+  // it — showing it on purpose outranks having hidden it by accident.
+  unhideForeign(viewId, connectionId);
   addReference(viewId, connectionId);
   setView(viewId, {
     connectionIds: [...view.connectionIds, connectionId],
     activeConnectionId: connectionId
   });
+}
+
+/**
+ * v0.7.6: hide one connection from this view's READ-ONLY tabs without touching
+ * its host session — the foreign tab's middle-click. The owner's connection
+ * keeps running for everyone; only this pane stops showing it as a read-only
+ * tab. `openInView` un-hides it. Bumps the foreign revision so a pane already
+ * subscribed to it re-renders (its own view snapshot is identity-stable).
+ * @returns true when this view had not hidden it before.
+ */
+export function hideForeignInView(viewId, connectionId) {
+  const hidden = hiddenForeign.get(viewId) ?? new Set();
+  if (hidden.has(connectionId)) return false;
+  hidden.add(connectionId);
+  hiddenForeign.set(viewId, hidden);
+  foreignRevision += 1;
+  emit();
+  return true;
+}
+
+/** Whether this view hides `connectionId` from its read-only tabs. */
+export function isForeignHiddenInView(viewId, connectionId) {
+  return hiddenForeign.get(viewId)?.has(connectionId) === true;
+}
+
+/** Drop one connection from a view's hide set (openInView). */
+function unhideForeign(viewId, connectionId) {
+  const hidden = hiddenForeign.get(viewId);
+  if (hidden === undefined || !hidden.delete(connectionId)) return;
+  if (hidden.size === 0) hiddenForeign.delete(viewId);
+  foreignRevision += 1;
 }
 
 /**
@@ -187,6 +223,7 @@ export function reconcileViews(connections) {
 export function forgetView(viewId) {
   const view = views.get(viewId);
   viewSessions.delete(viewId);
+  hiddenForeign.delete(viewId);
   foreignRevision += 1;
   if (view === undefined) {
     emit();
@@ -240,9 +277,11 @@ export function foreignPaneConnections(connections, viewId) {
   const sessionKey = sessionKeyOfView(viewId);
   if (sessionKey === "") return [];
   const view = viewSession(viewId);
+  const hidden = hiddenForeign.get(viewId);
   return connections.filter((connection) =>
     connection.connected !== false
     && !view.connectionIds.includes(connection.connectionId)
+    && !(hidden?.has(connection.connectionId) === true)
     && !heldBySameSession(connection.connectionId, viewId, sessionKey));
 }
 
@@ -274,6 +313,7 @@ export function resetPaneSessions() {
   views.clear();
   references.clear();
   viewSessions.clear();
+  hiddenForeign.clear();
   foreignRevision = 0;
   pendingOpens.length = 0;
   emit();

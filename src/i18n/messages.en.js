@@ -337,6 +337,7 @@ export const en = {
   "此页签出错：${this.state.error?.message ?? String(this.state.error)}": "This tab hit an error: ${this.state.error?.message ?? String(this.state.error)}",
   "打开失败：${err?.message ?? String(err)}": "Open failed: ${err?.message ?? String(err)}",
   "打开终端": "Open terminal",
+  "打开 SSH 设置": "Open the SSH settings",
   "当前 Desktop Profile 信息无效，请重启后重试。": "The current Desktop profile info is invalid; restart and retry.",
   "当前 DSH 未提供凭据服务，不能安全保存 SSH 认证信息": "This DSH build provides no credential service, so SSH credentials cannot be stored safely",
   "当前安装的插件版本": "Installed plugin version",

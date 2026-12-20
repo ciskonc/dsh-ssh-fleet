@@ -36,7 +36,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { OWNER_THEME, TONE_KEYS, fallbackHex, ownershipThemeVariables, ownershipTone } from "../src/client/ownership-tone.js";
+import { NEUTRAL_LINE, OWNER_THEME, TONE_KEYS, fallbackHex, ownershipThemeVariables, ownershipTone } from "../src/client/ownership-tone.js";
 
 const ME = "session-aaaa0001-0000-4000-8000-000000000001";
 const OTHER = "session-bbbb0002-0000-4000-8000-000000000002";
@@ -88,13 +88,21 @@ test("T2: both themes clear the contrast thresholds for fill, ink and top line",
     // own's top line is BRIGHT and stays clear on the blue fill (the line is
     // drawn on the tab, so the fill — not the panel — is what it must stand off).
     assert.ok(contrast(own.activeLine, own.bg) >= 3, `${theme}/own: top line ${own.activeLine} on the blue fill ${own.bg} = ${ratio(own.activeLine, own.bg)} (≥ 3)`);
-    // other: the v0.7.6 grey fill carries a full set.
+    // other: the v0.7.7 grey-500 fill carries a full set (plan §4.1).
     const other = resolve(entry.other);
     assert.ok(contrast(other.fg, other.bg) >= 4.5, `${theme}/other: tab ink ${other.fg} on the grey fill ${other.bg} = ${ratio(other.fg, other.bg)} (≥ 4.5)`);
     assert.ok(contrast(other.badgeFg, other.badgeBg) >= 4.5, `${theme}/other: badge ink ${other.badgeFg} on badge ${other.badgeBg} = ${ratio(other.badgeFg, other.badgeBg)} (≥ 4.5)`);
     assert.notEqual(other.bg, own.bg, `${theme}/other: the grey fill ${other.bg} is not own's blue ${own.bg}`);
-    // other's top line: dark on the light theme, accent on the dark theme —
-    // clear on the grey fill it is drawn on.
+    // v0.7.7 gap closures (plan §5.2): the fill, the badge and the foreign edge
+    // each stand off their physical neighbour by ≥3 — the pairs the v0.7.6 cut
+    // missed (other fill 1.79 dark / 1.17 light off the panel, badge 1.36/1.19
+    // off the fill, foreign edge 2.45/1.39 off the panel).
+    assert.ok(contrast(other.bg, panel) >= 3, `${theme}/other: the fill ${other.bg} stands off the panel ${panel} = ${ratio(other.bg, panel)} (≥ 3)`);
+    assert.ok(contrast(other.bg, tab) >= 3, `${theme}/other: the fill ${other.bg} stands off the native tab ${tab} = ${ratio(other.bg, tab)} (≥ 3)`);
+    assert.ok(contrast(other.badgeBg, other.bg) >= 3, `${theme}/other: the badge ${other.badgeBg} stands off the grey fill ${other.bg} = ${ratio(other.badgeBg, other.bg)} (≥ 3)`);
+    assert.ok(contrast(other.border, panel) >= 3, `${theme}/other: the foreign edge ${other.border} stands off the panel ${panel} = ${ratio(other.border, panel)} (≥ 3)`);
+    // other's top line: white on the dark theme, dark (#111827) on the light —
+    // clear on the grey-500 fill it is drawn on.
     assert.ok(contrast(other.activeLine, other.bg) >= 3, `${theme}/other: top line ${other.activeLine} on the grey fill ${other.bg} = ${ratio(other.activeLine, other.bg)} (≥ 3)`);
   }
 });
@@ -138,4 +146,43 @@ test("T3: the variable table names exactly what the panel reads, both directions
   assert.equal(ownershipThemeVariables("unknown-theme")[0][1], ownershipThemeVariables("dark")[0][1], "an unknown theme falls back to dark, never to undefined");
   assert.equal(fallbackHex("var(--dsw-static-blue-600, #2563eb)"), "#2563eb");
   assert.equal(fallbackHex("#FFFFFF"), "#ffffff");
+  // v0.7.7: the neutral top line is its own variable (written by
+  // applyWorkspaceTheme from NEUTRAL_LINE, read by PANEL_CSS) — lock both
+  // directions so neither side can drift away from the other.
+  for (const theme of ["dark", "light"]) assert.match(NEUTRAL_LINE[theme], /^#[0-9a-f]{6}$/, `${theme}: NEUTRAL_LINE[${theme}] is a literal hex`);
+  assert.notEqual(NEUTRAL_LINE.dark, NEUTRAL_LINE.light, "the neutral line is per theme (white on dark, accent blue on light)");
+  assert.ok(panel.includes("var(--dsh-ssh-fleet-neutral-line"), "SshPanel.jsx reads the neutral-line variable");
+  assert.ok(panel.includes('--dsh-ssh-fleet-neutral-line", NEUTRAL_LINE'), "applyWorkspaceTheme writes the neutral line from NEUTRAL_LINE");
+});
+
+test("T4: v0.7.7 neutral top line, serverTabAgent frame and the other corner mark", () => {
+  // Neutral top line (plan §4.3): the no-tone tab's 2px active line, per theme,
+  // each ≥3 off the native tab fill it is drawn on (the v0.7.6 hard-coded
+  // #ffffff stood only 1.13:1 off the light tab).
+  for (const theme of ["dark", "light"]) {
+    const { tab } = OWNER_THEME[theme].panel;
+    assert.match(NEUTRAL_LINE[theme], /^#[0-9a-f]{6}$/, `${theme}: the neutral line is a literal hex`);
+    assert.ok(contrast(fallbackHex(NEUTRAL_LINE[theme]), tab) >= 3, `${theme}: neutral top line ${NEUTRAL_LINE[theme]} stands off the tab ${tab} = ${ratio(fallbackHex(NEUTRAL_LINE[theme]), tab)} (≥ 3)`);
+  }
+  // serverTabAgent (plan §2.2/§4.5): the ownership-axis degraded sub-state —
+  // a NEUTRAL fill with the royal-blue frame + badge (v0.7.3 values kept).
+  // Frame off the panel (the frame's outside is the panel), badge ink off the
+  // badge fill (text, ≥4.5).
+  const AGENT_FRAME = "#3a5fcd";
+  const AGENT_BADGE_INK = "#ffffff";
+  for (const theme of ["dark", "light"]) {
+    const { bg: panelBg } = OWNER_THEME[theme].panel;
+    assert.ok(contrast(AGENT_FRAME, panelBg) >= 3, `${theme}/serverTabAgent: the blue frame ${AGENT_FRAME} stands off the panel ${panelBg} = ${ratio(AGENT_FRAME, panelBg)} (≥ 3)`);
+    assert.ok(contrast(AGENT_BADGE_INK, AGENT_FRAME) >= 4.5, `${theme}/serverTabAgent: badge ink ${AGENT_BADGE_INK} on the blue badge ${AGENT_FRAME} = ${ratio(AGENT_BADGE_INK, AGENT_FRAME)} (≥ 4.5)`);
+  }
+  // The frame colour is kept byte-for-byte in the panel source (v0.7.3 value).
+  const panelSource = readFileSync(new URL("../src/client/SshPanel.jsx", import.meta.url), "utf8");
+  assert.match(panelSource, /borderColor: "#3a5fcd"/, "serverTabAgent keeps its royal-blue frame");
+  // The other corner mark (D8): same ink as the other badge, ≥4.5 off the
+  // badge fill it sits on — the shape redundancy that keeps own/other apart
+  // without colour alone.
+  for (const theme of ["dark", "light"]) {
+    const other = resolve(OWNER_THEME[theme].other);
+    assert.ok(contrast(other.badgeFg, other.badgeBg) >= 4.5, `${theme}/other: the ↗ corner mark ${other.badgeFg} stands off the badge ${other.badgeBg} = ${ratio(other.badgeFg, other.badgeBg)} (≥ 4.5)`);
+  }
 });

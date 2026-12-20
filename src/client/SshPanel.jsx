@@ -33,7 +33,7 @@ import { createTerminalPool } from "./terminal-pool.js";
 import { createTerminalThemeWatcher } from "./terminal-theme.js";
 import { clampFontSize, createWheelZoom, loadTerminalFontSize, saveTerminalFontSize } from "./terminal-zoom.js";
 import { pickDefaultTarget } from "./default-target.js";
-import { ownershipTone, ownershipThemeVariables } from "./ownership-tone.js";
+import { NEUTRAL_LINE, ownershipTone, ownershipThemeVariables } from "./ownership-tone.js";
 import { TIER_ORDER, execPolicyLabel, execPolicyLooseningDetail } from "./exec-policy-ui.js";
 import {
   DEFAULT_VIEW_ID,
@@ -134,7 +134,7 @@ const PANEL_CSS = `
   left: 0;
   right: 0;
   height: 2px;
-  background: #ffffff;
+  background: var(--dsh-ssh-fleet-neutral-line, #ffffff);
   pointer-events: none;
 }
 .dsh-ssh-fleet-tab-own.dsh-ssh-fleet-tab-active-line::before {
@@ -144,6 +144,13 @@ const PANEL_CSS = `
   background: var(--dsh-ssh-fleet-other-active-line, #111827);
 }
 `;
+
+/**
+ * v0.7.7: the terminal pane a SELECTED server tab's aria-controls points at.
+ * Only the selected tab carries aria-controls — the pane area renders the
+ * active connection's pane alone, so an unselected tab would point at nothing.
+ */
+const serverTabPanelId = (connectionId) => `dsh-ssh-fleet-tabpanel-${connectionId}`;
 
 /**
  * Inject the xterm stylesheet and the workspace button styles once. Neither
@@ -236,6 +243,9 @@ function applyWorkspaceTheme(theme) {
   for (const [name, value] of ownershipThemeVariables(light ? "light" : "dark")) {
     document.documentElement.style.setProperty(name, value);
   }
+  // v0.7.7: the neutral top line (a no-tone tab's agent-active rule) rides the
+  // same switch too, per theme so it always stands off the neutral tab fill.
+  document.documentElement.style.setProperty("--dsh-ssh-fleet-neutral-line", NEUTRAL_LINE[light ? "light" : "dark"]);
 }
 
 /** One xterm view bound to one host session via long-poll reads / stream push. */
@@ -1655,7 +1665,8 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
 
   return (
     <div style={panelStyles.workspace}>
-      <div style={panelStyles.serverTabs}>
+      {/* v0.7.7 ARIA (plan §8.1): the server strip is a tablist; each row a tab. */}
+      <div style={panelStyles.serverTabs} role="tablist" aria-label={t("服务器标签")}>
         {paneConnections.map((conn) => {
           return (
             <ServerTabRow
@@ -1778,6 +1789,7 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
                 return (
                   <div
                     key={conn.connectionId}
+                    id={serverTabPanelId(conn.connectionId)}
                     style={{ ...panelStyles.terminalPaneWrap, display: isActive ? "flex" : "none" }}
                     // Clicking into a pane is the operator saying "work here":
                     // a text-selection click hits this too, which is why
@@ -2109,7 +2121,13 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
   // v0.7.6 top line: the connection row carries `agentActive` (host-computed
   // in-flight / borrowed / owner-running signal, see connectionAgentActive).
   // The ::before rule paints the 2px through-line; the class only toggles it.
-  const agentActive = conn.agentActive === true;
+  // v0.7.7 tri-state (plan §6.2): true → draw; false → host confirmed idle,
+  // don't draw; undefined (older host / RPC miss / row absent from list) →
+  // "unknown", DON'T draw either (never guessed) but keep the anchor so a
+  // missed report stays traceable instead of masquerading as "idle".
+  const agentActiveRaw = conn.agentActive;
+  const agentActive = agentActiveRaw === true;
+  const agentActiveAnchor = agentActiveRaw === true ? "true" : agentActiveRaw === false ? "false" : "unknown";
   // v0.7.3: the badge tooltip ends at "是其默认连接。" — the sentence about
   // every agent using its own default moved out (the operator asked for a
   // shorter tooltip; the "设默认" button keeps its own explanation).
@@ -2119,11 +2137,19 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
   return (
     <div
       className={`dsh-ssh-fleet-tab${tone ? ` dsh-ssh-fleet-tab-${tone}` : ""}${foreign ? " dsh-ssh-fleet-tab-foreign" : ""}${isActive ? " dsh-ssh-fleet-tab-active" : ""}${agentActive ? " dsh-ssh-fleet-tab-active-line" : ""}`}
+      // v0.7.7 ARIA (plan §8.1): role on the row keeps the host Sidebar's tab
+      // semantics untouched; only the SELECTED tab carries aria-controls (the
+      // pane area renders the active connection's pane alone). Risk R1: move
+      // role to the inner button only if the host a11y tree objects.
+      role="tab"
+      aria-selected={isActive ? "true" : "false"}
+      aria-controls={isActive ? serverTabPanelId(conn.connectionId) : undefined}
+      aria-label={`${conn.name || `${conn.username}@${conn.host}`}${agentActive ? t("，Agent 正在操作") : ""}`}
       // `server-tab`, not `tab`: the conversation strip's injected SSH button
       // already owns `data-dsh-ssh-fleet-tab="true"` (index.jsx).
       data-dsh-ssh-fleet-server-tab={conn.connectionId}
       data-dsh-ssh-fleet-owner-tone={tone ?? undefined}
-      data-dsh-ssh-fleet-agent-active={agentActive ? "true" : undefined}
+      data-dsh-ssh-fleet-agent-active={agentActiveAnchor}
       onAuxClick={(event) => {
         // v0.7.6 middle-click closes a server tab. Own tabs mirror the × (the
         // caller passes the same disconnect handler); foreign tabs only hide
@@ -2157,6 +2183,17 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
             onClick={(event) => { event.stopPropagation(); onOwnerClick?.(conn); }}
           >
             <IconRobot16 size={15} />
+            {/* v0.7.7 shape redundancy (D8): a "↗" corner mark so own/other
+                differ by SHAPE, not colour alone. Decorative — the badge's
+                aria-label carries the meaning. */}
+            <span
+              aria-hidden="true"
+              className="dsh-ssh-fleet-owner-jump-mark"
+              data-dsh-ssh-fleet-badge-jump="other"
+              style={{ position: "absolute", top: -2, right: -2, fontSize: 9, lineHeight: 1, color: "var(--dsh-ssh-fleet-other-badge-fg, #374151)" }}
+            >
+              ↗
+            </span>
           </button>
         ) : (
           <span
@@ -2357,15 +2394,17 @@ const panelStyles = {
     color: "var(--dsh-ssh-fleet-own-badge-fg)"
   },
   /**
-   * The "other" badge (v0.7.6): still the jump/note BUTTON, now a solid grey
-   * chip matching the tab fill — own's is solid white-on-blue, other's solid
-   * grey-on-grey-ink, so the two read apart by fill colour alone.
+   * The "other" badge (v0.7.6, shape-marked in v0.7.7): still the jump/note
+   * BUTTON, now a solid light-grey chip with dark ink; own's stays solid
+   * white-on-blue. v0.7.7 adds a "↗" corner mark (D8) so the two also read
+   * apart by SHAPE — position:relative anchors that mark.
    */
   agentBadgeOther: {
     background: "var(--dsh-ssh-fleet-other-badge-bg)",
     borderColor: "var(--dsh-ssh-fleet-other-badge-bg)",
     color: "var(--dsh-ssh-fleet-other-badge-fg)",
-    cursor: "pointer"
+    cursor: "pointer",
+    position: "relative"
   },
   /** The on-screen note a badge click shows when the host cannot navigate. */
   ownerBubble: {

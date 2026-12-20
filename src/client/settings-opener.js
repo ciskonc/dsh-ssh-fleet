@@ -50,6 +50,12 @@ export function findAccountMenuTrigger(doc) {
   return doc?.querySelector?.('button[aria-haspopup="menu"]') ?? null;
 }
 
+/** A menuitem labelled like "settings" inside any open menu, or null. */
+export function findSettingsMenuItem(doc) {
+  const items = [...(doc?.querySelectorAll?.('[role="menuitem"]') ?? [])];
+  return items.find((el) => /(设置|settings)/i.test(String(el.textContent ?? ""))) ?? null;
+}
+
 /**
  * Open the settings dialog on the fleet section. Returns true once a click
  * chain has been started (the dialog may still be settling); `onFail` fires
@@ -87,16 +93,25 @@ export function openFleetSettingsSection(doc, label, options = {}) {
     waitForNav();
     return true;
   }
-  const menu = findAccountMenuTrigger(doc);
-  if (menu === null) { onFail(); return false; }
-  menu.click();
-  // The account menu opens on its own tick; click its settings item once it
-  // appears (idempotent — the dialog nav wait below is the real gate).
-  schedule(() => {
-    const items = [...(doc.querySelectorAll?.('[role="menuitem"]') ?? [])];
-    const item = items.find((el) => /(设置|settings)/i.test(String(el.textContent ?? "")));
-    item?.click();
-  }, pollMs);
-  waitForNav();
+  // No direct trigger: walk every menu launcher until one opens a menu that
+  // carries the settings item. The account plugin renders the launcher, but
+  // other plugins add menu buttons too, so a single first-match selector is
+  // not enough — click each in turn and stop at the one whose menu has it.
+  const triggers = [...(doc.querySelectorAll?.('button[aria-haspopup="menu"]') ?? [])];
+  if (triggers.length === 0) { onFail(); return false; }
+  let cursor = 0;
+  const attempt = () => {
+    if (cursor >= triggers.length) { onFail(); return; }
+    triggers[cursor].click();
+    cursor += 1;
+    // The menu portal appears on its own tick; look for the settings item,
+    // and when this trigger's menu has none, move to the next trigger.
+    schedule(() => {
+      const item = findSettingsMenuItem(doc);
+      if (item !== null) { item.click(); waitForNav(); return; }
+      attempt();
+    }, pollMs);
+  };
+  attempt();
   return true;
 }

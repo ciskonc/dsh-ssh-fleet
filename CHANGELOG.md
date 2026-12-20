@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.7.6 - 2026-12-20
+
+- **服务器标签双记号（填充 = 归属，顶横线 = Agent 正在操作）**：标签上现在叠两枚正交的记号，互不混淆：
+  - **填充色 = 这条连接属于谁**。own（当前对话，含其子 Agent 归根）保持深蓝底白字 + 实心白浮标不变；other（其他对话）**改为灰色填充**（暗灰 `#374151` / 亮灰 `#e5e7eb`，配同系字色与边框、实心灰浮标），取代 0.7.3 设计 G 的「原生中性 + 空心虚线浮标 + 虚线边」——灰色读作「别人的连接」而不借用 own 的蓝。无主连接（操作者自己开的）维持原样中性。
+  - **顶部 2px 贯通亮线 = 一个 Agent 正在操作这条连接**（VS Code activeBorderTop 式）。信号口径（host 侧新增 `connectionAgentActive`，经面板 list RPC 以 `agentActive` 字段下发，**面板专用**——agent 侧视图经输出 schema 投影不含此键，决策 51 边界不变）：满足任一即亮顶线——① 执行租约被持有（调用正在串行槽上跑）；② 执行 FIFO 有等待者；③ 有借用调用在途（SFTP / 隧道 / 终端写入这类不走租约的操作）；④ 连接被借出且借用者 Agent 处于 running；⑤ **fallback**：owner Agent 处于 running 且该连接是其默认连接（owner 大概率即将操作自己的服务器）。前三项是「在途操作」，第四项是「被借出且借用者 running」，第五项为宿主拿不到 Agent 状态时的兜底。
+  - **顶横线颜色**（明暗两主题对各自底色对比均 ≥ 3:1，实算见 `test/ownership-tone.mjs`）：own 蓝底用**亮线** `#ffffff`；other 灰底亮主题用**深色** `#111827`、暗主题用 **accent** `#93c5fd`（宿主 static-blue-300，与 own 的蓝呼应）。
+  - 两记号可叠加：own + 操作中 = 蓝底 + 顶线；other + 操作中 = 灰底 + 顶线。**用户正点着的标签**（活动标签）沿用现状 active 样式——归属色决定填充、active 加底部高亮线 + 一层微提亮（inset 半透明白），叠在归属色之上。
+- **跳转后自动展开面板**：点 other 标签的浮标跳转（`uiWorkspace.openSession`）到建立该连接的对话后，自动在该对话展开右栏并打开 SSH 标签页，使目标会话的终端可见。宿主 `sidebarRight.mounted` 在 React 渲染切换**之前**就变化，故 `revealSshTabAfterJump` 先立即检查、再轮询 mounted 到达目标会话后才 `openTab` + 展开（`isExpanded` 守卫，绝不折叠已展开的栏）——绝不对着被离开的旧会话操作。
+- **中键关闭标签**：每个服务器标签支持中键（auxclick，仅 `button === 1`）关闭，语义镜像现有 ×：**own 标签**中键 = 同 ×（断开连接）；**foreign 只读标签**中键 = 仅从当前视图移除（viewer-local hide，`pane-selection` 新增 per-view 隐藏集 `hideForeignInView`），**不动 owner 的连接**；显式打开（`openInView`）会取消隐藏。
+- **右上角设置齿轮**：SSH 面板右上角新增齿轮按钮，点击打开设置并定位到「SSH 资源」section。**宿主调查结论**：DSH 0.3.0 没有插件侧「打开设置并定位某 section」的 API——shell 的 `openSettings` / `openSection` 是组件内部 store action，只交给它自己的 slot（launcher / notice / onboarding）；`configForms` 管配置表单、不管对话框导航。故 `src/client/settings-opener.js` 以 DOM best-effort 驱动：设置对话框已开则直接点 fleet 导航行；否则点设置触发器（shell 的 fallback `aria-haspopup="dialog"` 按钮，或 account 插件的 `aria-haspopup="menu"` 触发器 → 菜单「设置」项），等对话框出现后按本地化标签点 fleet 导航行；全部死路经面板错误条如实报告，不静默 no-op、不硬造 API。
+- **「选择目标对话」对话框去文字化**：会话名后的文字后缀「（工作中）/（空闲）」删除，改用视觉区分——**工作中**（agent running）的会话整行加 1.5px emerald 边框 + 同色微底（暗 `#34d399` / 亮 `#059669`，与 own 蓝和顶线语义不冲突、明暗两主题对比清晰），**空闲**会话保持默认样式无标记；完整状态移入 hover tooltip。测试断言全列表不含「（工作中）」「（空闲）」字面。
+- **实现落点**：`src/index.js` 新增 `connectionAgentActive` / `agentHostRunning`，`list()` 下发 `agentActive`；`src/client/ownership-tone.js` 的 `OWNER_THEME` 扩展（own 加 `activeLine`，other 从单键 `badgeFg` 扩为完整灰套 + `activeLine`，`TONE_KEYS` 加 `activeLine`）；`src/client/SshPanel.jsx` 的 `ServerTabRow` 加顶线 class（`dsh-ssh-fleet-tab-active-line`，::before 贯通线）/ 灰填充 / 实心灰浮标 / 中键 onAuxClick / 对话框去文字化 / 导出 `FleetSettingsGear`；`src/client/pane-selection.js` 新增 `hiddenForeign` 集与 `hideForeignInView` / `isForeignHiddenInView`（`openInView` / `forgetView` / `resetPaneSessions` 同步清理）；新模块 `src/client/sidebar-reveal.js`（`revealSshTabAfterJump`）、`src/client/settings-opener.js`（DOM 打开器）、`src/client/IconSettings16.jsx`（齿轮图标）；`src/client/index.jsx` 接线 `openSettings` / `wrapWithReveal` 与降级 locale 条目；`src/i18n/messages.en.js` 补「打开 SSH 设置」。
+- **测试**：新增 `test/agent-active.mjs`（顶线信号判定：租约 / 队列 / 借用调用 / 借用者 running / owner-default fallback / 安静 / 无注册表退化）、`test/sidebar-reveal.mjs`（跳转展开：立即 / 已展开守卫 / 延迟 mounted / 超时 / 惰性输入 / 抛错吸收）；`test/ownership-tone.mjs` 改口径（other 灰套对比度 + 顶线色 vs 底色 ≥ 3 + 变量表双向含 activeLine）；`test/panel-render.mjs` 新增四态组合（own/other × 顶线有无）、中键（中键交付、右键不关）、齿轮（点击触发 opener）、对话框去文字化（working 框 / idle 无 / 无文字后缀）；`test/pane-selection.mjs` 新增中键隐藏用例。全量 521 个全绿；变异验证（撤顶线信号判定、撤中键 handler）按预期变红并恢复。
+- **真机 E2E**：（待补——见 0.7.6 实施记录）
+
 ## 0.7.5 - 2026-12-17
 
 - **重启后归属自动清除（安全语义变化，操作者须知）**：此前插件重启后，Agent 建立过的已保存服务器会进入「归属待确认」状态——任何 Agent（包括原拥有者）重新绑定前，必须先在 SSH 面板点「确认归属」。本版按 2026-12-17 用户裁决改为**启动时自动清空归属记录**：重启后任何开启「AI 自动连接」的 Agent 都可以直接 `ssh_connect_profile` 绑定已保存服务器，不再有确认卡、不再有 `ownership-unconfirmed` 拒绝。**理由**：重启后所有物理连接都已消失，账本上的归属确认没有保护对象；操作者作为知情方自行选择全局清除。归属记录仍会在连接时写入（运行时簿记），但下次启动即被清空。

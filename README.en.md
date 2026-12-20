@@ -8,7 +8,7 @@ Without it, agents share one connection: whoever switches servers drags everyone
 
 <p align="center">
   <a href="LICENSE"><img alt="GitHub license" src="https://img.shields.io/github/license/ciskonc/dsh-ssh-fleet"></a>
- <img alt="version" src="https://img.shields.io/badge/version-0.7.5-blue">
+ <img alt="version" src="https://img.shields.io/badge/version-0.7.6-blue">
   <a href="https://github.com/ciskonc/dsh-ssh-fleet"><img alt="GitHub last commit" src="https://img.shields.io/github/last-commit/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/issues"><img alt="GitHub issues" src="https://img.shields.io/github/issues/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/graphs/contributors"><img alt="GitHub contributors" src="https://img.shields.io/github/contributors/ciskonc/dsh-ssh-fleet"></a>
@@ -37,6 +37,8 @@ With it, you save the server under "SSH Resources" first. The password lives onl
 - **Deleted things can be recovered**: a deletion you approve goes to a trash folder on the server, where it stays for 24 hours. A dropped table is renamed and kept first.
 - **The agent only sees the tools it needs**: 6 everyday tools are visible by default; the other 45 show up when they are needed.
 - **One panel for everyday work**: six pages for the terminal, files, port forwarding, databases, logs and snippets.
+- **Server tab fills and top lines show ownership and activity**: a blue fill is this conversation's own connection, a grey fill another conversation's, and the 2px bright line across a tab's top means an agent is operating on it right now. Left-click switches terminals; **middle-click closes** — on your own connection that disconnects it, on another conversation's read-only tab it only hides it from this view and leaves the owner's connection alone.
+- **The gear at the top right opens settings; the target picker boxes instead of labelling**: the gear at the panel's top right opens "Settings → SSH Resources" directly. When picking a target conversation for "set as default connection", a working conversation gets a green box around the whole row and idle ones carry no mark; hovering shows the full state.
 - **7 databases, connected directly**: MySQL, PostgreSQL, openGauss, SQLite, ClickHouse, Redis and MongoDB, including internal databases behind a jump server.
 - **Run on several servers at once**: pick the targets and confirm, and up to 4 servers run in parallel.
 - **Servers in one place**: groups, one shared credential, jump chains of up to 8 hops, host key checks and encrypted export and import.
@@ -334,8 +336,8 @@ Environment variables are set on the DSH process itself and apply after a restar
 
 | Plugin version | Tested on DSH | Notes |
 | --- | --- | --- |
-| 0.7.5 | 0.2.2-rc.5, 0.3.0-rc.1 | Current version |
-| 0.7.4, 0.7.3, 0.7.2 | 0.2.2-rc.5, 0.3.0-rc.1 | Previous version |
+| 0.7.6 | 0.2.2-rc.5, 0.3.0-rc.1 | Current version |
+| 0.7.5, 0.7.4, 0.7.3, 0.7.2 | 0.2.2-rc.5, 0.3.0-rc.1 | Previous version |
 | 0.6.4, 0.7.0 | 0.2.2-rc.5 | Earlier usable versions |
 | 0.6.0–0.6.3 | — | Do not use: reading terminal output failed on every call, and listing connections failed as a whole while a connection was borrowed |
 

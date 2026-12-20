@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="GitHub license" src="https://img.shields.io/github/license/ciskonc/dsh-ssh-fleet"></a>
- <img alt="version" src="https://img.shields.io/badge/version-0.7.5-blue">
+ <img alt="version" src="https://img.shields.io/badge/version-0.7.6-blue">
   <a href="https://github.com/ciskonc/dsh-ssh-fleet"><img alt="GitHub last commit" src="https://img.shields.io/github/last-commit/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/issues"><img alt="GitHub issues" src="https://img.shields.io/github/issues/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/graphs/contributors"><img alt="GitHub contributors" src="https://img.shields.io/github/contributors/ciskonc/dsh-ssh-fleet"></a>
@@ -37,6 +37,8 @@
 - **删掉的东西找得回来**：你批准的删除先进服务器回收站，24 小时内能搬回去；删表时先改名留着。
 - **Agent 一次只看到用得上的工具**：平时只有 6 个常用工具，其余 45 个用到时才出现。
 - **一个面板管完日常操作**：终端、文件、端口转发、数据库、日志、快捷命令六个页签。
+- **服务器标签的底色和顶线说明归属与活动**：蓝底是当前对话自己的连接，灰底是别的对话的连接，标签顶上一条 2px 亮线表示有 Agent 正在操作这条连接。左键点标签切换终端，**中键点标签关闭**——自己的连接中键即断开，别的对话的只读标签中键只从当前视图隐藏、不动对方的连接。
+- **右上角齿轮直达设置，选对话靠框不看字**：面板右上角的齿轮直接打开「设置 → SSH 资源」。「设为默认连接」选目标对话时，正在工作的对话整行套一圈绿色框、空闲的对话无标记，鼠标悬停可看完整状态。
 - **7 种数据库直连**：MySQL、PostgreSQL、openGauss、SQLite、ClickHouse、Redis、MongoDB，跳板机后面的内网库也能连。
 - **多台服务器一起执行**：你勾选目标并确认后同时下发，最多 4 台并行。
 - **服务器集中管理**：分组、共用一份凭据、最多 8 跳的跳板链、主机指纹校验、加密导出导入。
@@ -334,8 +336,8 @@ Agent 发出的命令碰到下面 8 类收不回来的操作时不会直接跑�
 
 | 插件版本 | 实测 DSH 版本 | 说明 |
 | --- | --- | --- |
-| 0.7.5 | 0.2.2-rc.5、0.3.0-rc.1 | 当前版本 |
-| 0.7.4、0.7.3、0.7.2 | 0.2.2-rc.5、0.3.0-rc.1 | 上一版本 |
+| 0.7.6 | 0.2.2-rc.5、0.3.0-rc.1 | 当前版本 |
+| 0.7.5、0.7.4、0.7.3、0.7.2 | 0.2.2-rc.5、0.3.0-rc.1 | 上一版本 |
 | 0.6.4、0.7.0 | 0.2.2-rc.5 | 更早的可用版本 |
 | 0.6.0–0.6.3 | — | 别用：读终端输出每次都失败，连接被借用时列连接也整次失败 |
 

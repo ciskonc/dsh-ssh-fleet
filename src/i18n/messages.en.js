@@ -1099,5 +1099,13 @@ export const en = {
   "当前生效的危险命令策略：${policy}": "Dangerous-command policy in force: ${policy}",
   // ── borrow reminder noise reduction (0.7.2) ──
   "借用提醒": "Borrow reminders",
-  "其他 Agent 借用你的连接、以及你收回借用完成时，提醒你的会话（每个借用者对同一条连接只提醒首次，不唤醒会话）。关闭后这两类提醒不再投递；面板徽标与使用日志不受影响，单会话主机被挤下线的通知也不受影响。": "Remind your session when another agent borrows your connection and when a revocation you asked for has completed (each borrower is announced once per connection; the reminder never wakes the session). Switching this off stops both; panel badges and the usage log are unaffected, and so is the notice that a single-session host squeezed your connection off."
+  "其他 Agent 借用你的连接、以及你收回借用完成时，提醒你的会话（每个借用者对同一条连接只提醒首次，不唤醒会话）。关闭后这两类提醒不再投递；面板徽标与使用日志不受影响，单会话主机被挤下线的通知也不受影响。": "Remind your session when another agent borrows your connection and when a revocation you asked for has completed (each borrower is announced once per connection; the reminder never wakes the session). Switching this off stops both; panel badges and the usage log are unaffected, and so is the notice that a single-session host squeezed your connection off.",
+  // ── v0.7.7 orthogonal state model: tab-state legend + server-tab ARIA ──
+  "标签状态图例": "Tab state legend",
+  "归属：蓝 = 本对话建立，灰（带 ↗ 角标）= 其他对话建立，无标记 = 无主": "Ownership: blue = this conversation, grey (with ↗ badge) = another conversation, none = unowned",
+  "激活：底部横线 = 你正在查看的标签": "Selected: the bottom line marks the tab you are viewing",
+  "活跃：顶部横线 = Agent 正在操作此连接（需宿主 ≥0.7.6）": "Active: the top line means an agent is operating this connection (host ≥0.7.6)",
+  "跨栏：虚线边 = 其他对话的连接，不可在本栏断开；可点击在此栏打开、可设默认、中键仅隐藏": "Cross-pane: the dashed edge is another conversation's connection; it cannot be disconnected from this pane, but you can open it here, set it as default, or middle-click to hide",
+  "服务器标签": "Server tabs",
+  "，Agent 正在操作": ", an agent is operating"
 };

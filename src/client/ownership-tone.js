@@ -44,31 +44,54 @@ const OWN_BG = blue(600, "#2563eb");
  *   FILL  = who the connection belongs to:
  *     own   — blue-600 with white ink (5.2:1), SOLID white badge. Unchanged
  *             since the first cut.
- *     other — a GREY fill (grey-700 dark / grey-200 light) with matching ink
- *             and a solid grey badge, replacing design G's hollow dashed one.
- *             Grey reads as "another conversation" without borrowing own's
- *             blue, and the fill stands off the panel by border + badge.
+ *     other — a GREY fill (v0.7.7: grey-500 #6b7280 on BOTH themes, replacing
+ *             the v0.7.6 grey-700/grey-200 split that stood only 1.79:1 / 1.17:1
+ *             off the panel) with WHITE ink, a solid light-grey badge (#f3f4f6)
+ *             with dark ink (#374151), and a "↗" corner mark so own/other differ
+ *             by SHAPE too, not colour alone. Grey reads as "another
+ *             conversation" without borrowing own's blue.
  *   TOP LINE = an agent is operating on it right now (2px through-line,
  *     VS Code activeBorderTop style), drawn by the panel's ::before rule:
  *     own   — a BRIGHT line (#ffffff) so it stays clear on the blue fill;
- *     other — a DARK line on the light theme (#111827) and an ACCENT line on
- *             the dark theme (static-blue-300), each ≥ 3:1 off the grey fill.
+ *     other — a WHITE line on the dark theme and a DARK line (#111827) on the
+ *             light theme, each ≥ 3:1 off the grey-500 fill;
+ *     none  — the NEUTRAL line below (v0.7.7: a per-theme variable, was
+ *             hard-coded #ffffff — invisible on the light theme at 1.13:1).
  * The two marks stack: own + active = blue fill AND top line; other + active
  * = grey fill AND top line. The selected tab keeps the native active rule
  * (bottom underline) plus a faint brightening, on top of whichever fill.
+ *
+ * v0.7.7 (orthogonal state model): ownership→fill, selection→bottom rule,
+ * agent-active→top line and membership→edge style each own exactly one
+ * primary channel; every indicator's contrast against its physical neighbour
+ * is asserted in test/ownership-tone.mjs (WCAG 1.4.11, ≥3:1 non-text).
  */
 export const OWNER_THEME = Object.freeze({
   dark: {
     own: { bg: OWN_BG, fg: "#ffffff", line: blue(300, "#93c5fd"), border: OWN_BG, badgeBg: "#ffffff", badgeFg: OWN_BG, activeLine: "#ffffff" },
-    other: { bg: "#374151", fg: "#d1d5db", border: "#4b5563", badgeBg: "#4b5563", badgeFg: "#d1d5db", activeLine: "#93c5fd" },
+    // v0.7.7 grey-500 set (was #374151/#d1d5db/#4b5563/#4b5563/#d1d5db/#93c5fd;
+    // the old fill stood only 1.79:1 off the dark panel). Plan §4.1/§5.3.
+    other: { bg: "#6b7280", fg: "#ffffff", border: "#9ca3af", badgeBg: "#f3f4f6", badgeFg: "#374151", activeLine: "#ffffff" },
     panel: { bg: "#101418", tab: "#1a1f26" }
   },
   light: {
     own: { bg: OWN_BG, fg: "#ffffff", line: blue(800, "#1e40af"), border: OWN_BG, badgeBg: "#ffffff", badgeFg: OWN_BG, activeLine: "#ffffff" },
-    other: { bg: "#e5e7eb", fg: "#1f2937", border: "#d1d5db", badgeBg: "#d1d5db", badgeFg: "#374151", activeLine: "#111827" },
+    // v0.7.7 grey-500 set (was #e5e7eb/#1f2937/#d1d5db/#d1d5db/#374151/#111827;
+    // the old fill stood only 1.17:1 off the light panel). Plan §4.1/§5.3.
+    other: { bg: "#6b7280", fg: "#ffffff", border: "#4b5563", badgeBg: "#f3f4f6", badgeFg: "#374151", activeLine: "#111827" },
     panel: { bg: "#f7f8fa", tab: "#eef1f5" }
   }
 });
+
+/**
+ * v0.7.7 neutral top line: the 2px active line a NO-TONE tab draws (PANEL_CSS
+ * default, formerly hard-coded #ffffff — 1.13:1 off the light tab, invisible).
+ * Per theme so the line always stands off the neutral tab fill: dark keeps
+ * white (16.56:1 off the tab), light uses the accent blue (4.56:1). Written by
+ * applyWorkspaceTheme as --dsh-ssh-fleet-neutral-line; the panel's ::before
+ * rule reads it with a #ffffff fallback.
+ */
+export const NEUTRAL_LINE = Object.freeze({ dark: "#ffffff", light: "#2563eb" });
 
 /**
  * Keys of the `own` entry; the panel reads exactly these as CSS variables.

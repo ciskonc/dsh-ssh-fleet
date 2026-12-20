@@ -593,6 +593,61 @@ function HostKeyPopup({ host, port, known, copied, onCopy, onForget, forgetBusy,
   );
 }
 
+/**
+ * v0.7.7 「标签状态图例」(plan §7): a static reference card in the SSH
+ * resources settings — one row per axis of the panel's server tabs, each with
+ * a small swatch and the plain-language reading. Swatches read the palette CSS
+ * variables (ownership-tone.js stays the single source of truth) with literal
+ * fallbacks, so the card is legible even before the panel has mounted and
+ * injected them. Membership is worded 「不可在本栏断开」 rather than 「只读」:
+ * foreign tabs can still be opened here, defaulted and jumped to (§1.4).
+ */
+export function TabStateLegend() {
+  const row = { display: "flex", alignItems: "center", gap: 10, fontSize: 12, lineHeight: 1.5 };
+  const swatches = { flex: "none", display: "inline-flex", alignItems: "center", gap: 3 };
+  const chip = { width: 16, height: 14, borderRadius: 3, boxSizing: "border-box", flex: "none" };
+  // A mini server-tab outline the selection / agent-active / membership rows
+  // draw their single indicator on.
+  const miniTab = {
+    flex: "none", width: 46, height: 20, boxSizing: "border-box", position: "relative", overflow: "hidden",
+    display: "inline-flex", alignItems: "center", justifyContent: "center",
+    borderRadius: "4px 4px 0 0",
+    border: "1px solid var(--dsh-ssh-fleet-border, #9ca3af)",
+    background: "var(--dsh-ssh-fleet-tab, #1a1f26)"
+  };
+  return (
+    <section style={styles.groupPanel} data-dsh-ssh-fleet-tab-legend>
+      <h3 style={styles.sectionTitle}>{t("标签状态图例")}</h3>
+      <div style={{ display: "grid", gap: 9, marginTop: 2 }}>
+        <div style={row} data-dsh-ssh-fleet-legend-axis="ownership">
+          <span style={swatches}>
+            <span style={{ ...chip, background: "var(--dsh-ssh-fleet-own-bg, #2563eb)" }} />
+            <span style={{ ...chip, background: "var(--dsh-ssh-fleet-other-bg, #6b7280)", position: "relative" }}>
+              <span aria-hidden="true" style={{ position: "absolute", top: -4, right: -4, fontSize: 8, lineHeight: 1, color: "var(--dsh-ssh-fleet-other-badge-fg, #374151)" }}>↗</span>
+            </span>
+            <span style={{ ...chip, border: "1px solid var(--dsh-ssh-fleet-border, #9ca3af)" }} />
+          </span>
+          <span>{t("归属：蓝 = 本对话建立，灰（带 ↗ 角标）= 其他对话建立，无标记 = 无主")}</span>
+        </div>
+        <div style={row} data-dsh-ssh-fleet-legend-axis="selection">
+          <span style={{ ...miniTab, borderBottom: "2px solid #2d6cdf" }} />
+          <span>{t("激活：底部横线 = 你正在查看的标签")}</span>
+        </div>
+        <div style={row} data-dsh-ssh-fleet-legend-axis="agent-active">
+          <span style={miniTab}>
+            <span aria-hidden="true" style={{ position: "absolute", top: 0, left: 0, right: 0, height: 2, background: "var(--dsh-ssh-fleet-neutral-line, #2563eb)" }} />
+          </span>
+          <span>{t("活跃：顶部横线 = Agent 正在操作此连接（需宿主 ≥0.7.6）")}</span>
+        </div>
+        <div style={row} data-dsh-ssh-fleet-legend-axis="membership">
+          <span style={{ ...miniTab, borderStyle: "dashed" }} />
+          <span>{t("跨栏：虚线边 = 其他对话的连接，不可在本栏断开；可点击在此栏打开、可设默认、中键仅隐藏")}</span>
+        </div>
+      </div>
+    </section>
+  );
+}
+
 export function SshResources({ api, credentials, pluginManager, openPluginManager }) {
   // Repaint on language change: every t() call below re-evaluates per render.
   useLanguage();
@@ -1298,6 +1353,7 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
             })}</div>
           </section>
         )}
+        <TabStateLegend />
       </div>}
 
       {updateOpen && (

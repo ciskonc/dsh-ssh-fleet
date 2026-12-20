@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.7 - 2026-12-20
+
+- **服务器标签四轴正交状态模型**：标签承载的四类信息各占一条专属视觉通道，互不串扰——**归属 → 填充色**（own 蓝底白字 / other 灰底白字 / 无主中性底）；**激活态（你正查看的标签）→ 底部指示器**（+ `aria-selected`）；**活跃指示（Agent 正在操作）→ 顶部 2px 指示器**；**成员身份（本栏成员 / 跨栏）→ 边框线型**（实线 / 虚线）。每轴恰一条主通道，改一轴不再牵动其余轴的视觉；四态可自由叠加（如 own + 选中 + 活跃 + 实线）。
+- **对比度修复（WCAG 1.4.11 非文本 ≥ 3:1，实算见 `test/ownership-tone.mjs`）**：v0.7.6 的 other 灰填充（暗 `#374151` / 亮 `#e5e7eb`）对面板底仅 **1.79:1 / 1.17:1**（均不达标），本版改为 **grey-500 `#6b7280` 统一明暗两主题**（对面板底暗 3.83 / 亮 4.55），配白字、浅灰徽章底 `#f3f4f6` + 深字 `#374151`、灰边框。中性标签的顶线原硬编码 `#ffffff`（亮色下对标签底仅 1.13:1、几乎不可见，缺陷），改为**分主题变量** `NEUTRAL_LINE`：暗 `#ffffff`（16.56:1）/ 亮 `#2563eb`（4.56:1），经 `--dsh-ssh-fleet-neutral-line` 注入、`::before` 读取。
+- **形状冗余（不靠颜色单独区分）**：other 徽章加「↗ 跳转」角标（`aria-hidden`，语义由 `aria-label` 承载），own 无角标——own/other 去掉颜色也能凭形状区分；跨栏成员身份凭虚线边 + × 按钮有无区分。落实「所有状态指示器须有非颜色冗余线索」的硬要求。
+- **ARIA 无障碍**：服务器标签栏 `role="tablist"` + `aria-label`；每个标签 `role="tab"` + `aria-selected`；`aria-controls` **仅对选中标签**设置（指向其终端 pane 的 id，未选中不挂——避免指向不可见面板）。读屏经 `aria-selected` / `aria-label` / `title` 可完整获知四轴状态，不依赖颜色。
+- **活跃指示三值 fallback（宁可漏报、绝不误报）**：host 信号 `true` → 画顶线；`false` → 不画（host 确认空闲）；**缺失 / 未知 → 按 idle 外观不画，但打 `data-dsh-ssh-fleet-agent-active="unknown"` 锚点**供诊断追溯（v0.7.6 只有画 / 不画两态，无法区分「确认空闲」与「拿不到状态」）。
+- **设置页新增「标签状态图例」**：「SSH 资源」设置新增静态图例卡 `TabStateLegend`——每轴一行（归属 / 激活 / 活跃 / 跨栏成员身份），各配迷你标签示意与一句话读法；色块读调色板 CSS 变量（`ownership-tone.js` 仍是唯一真源），面板未挂载时也有字面回退。跨栏行措辞为「**不可在本栏断开**」而非「只读」（foreign 标签仍可在此打开、设默认、跳转、中键隐藏）。主图例放设置页、面板内**不加**常驻图例入口（避免噪音）。
+- **实现落点**：`src/client/ownership-tone.js`（other 灰套改 grey-500、新增 `NEUTRAL_LINE` 分主题顶线、变量表扩展）；`src/client/SshPanel.jsx`（`role="tablist"` / `role="tab"` / `aria-selected` / `aria-controls` 仅选中、↗ 角标、活跃三值 `data-` 锚点、`aria-label` 追加活跃状态）；`src/client/SshResources.jsx`（新增 `TabStateLegend`）；`src/i18n/messages.en.js` +7 条。
+- **审查**：方案经两席 qwen 对抗审查（席 A 正交性 / 语义、席 B 可行性 / 对比度），**无阻断项**，重要与建议意见全部吸收（逐条对照见方案附录 C）。
+- **测试**：`test/ownership-tone.mjs` 扩口径（grey-500 套对比度、中性顶线分主题、变量表双向）；`test/panel-render.mjs` 扩四轴状态矩阵 jsdom 断言（class / data 锚点 / aria 属性、unknown 态、图例可达）。全量 **522/522** 全绿；lint / leak-scan / build / host:admission / i18n:extract 全过；变异验证 3 项按预期变红并恢复。
+- **E2E**：隔离实例真机跑「状态 × 明暗」视觉回归矩阵——**16 张状态矩阵截图**（s1–s8 × light/dark：own 未选中 / 选中 / 活跃、other 未选中、跨栏 foreign、无主、空面板、own 选中+活跃）+ 2 个连接场景（connect-a / b），**控制台全程 0 错误**；无障碍树实测读屏可完整获知四轴状态。证据 `demo/e2e-v0.7.7/state-matrix/`（16 png + page.json + 索引 README）。
+- **键盘导航列为可选后续项**：本版保留 `aria-selected` + 底部指示器，←/→/Home/End 标签导航未落地（lead 拍板不强制）。
+
 ## 0.7.6 - 2026-12-20
 
 - **服务器标签双记号（填充 = 归属，顶横线 = Agent 正在操作）**：标签上现在叠两枚正交的记号，互不混淆：

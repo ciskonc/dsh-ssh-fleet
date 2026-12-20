@@ -15,7 +15,7 @@
 // external so the test and the bundle share one React instance.
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { build } from "esbuild";
 import { JSDOM } from "jsdom";
@@ -333,19 +333,28 @@ try {
     let row = await mountRow({ conn: { ...base, agentActive: true }, tone: "own" });
     assert.ok(row.classList.contains("dsh-ssh-fleet-tab-own") && row.classList.contains("dsh-ssh-fleet-tab-active-line"), "own + operating: blue fill AND top line");
     assert.equal(row.getAttribute("data-dsh-ssh-fleet-agent-active"), "true");
+    assert.match(row.getAttribute("aria-label"), /，Agent 正在操作$/, "v0.7.7: an operating tab says so in its accessible name");
     await act(async () => root.unmount());
     row = await mountRow({ conn: { ...base, agentActive: false }, tone: "own" });
     assert.ok(row.classList.contains("dsh-ssh-fleet-tab-own") && !row.classList.contains("dsh-ssh-fleet-tab-active-line"), "own + quiet: blue fill, no top line");
-    assert.equal(row.getAttribute("data-dsh-ssh-fleet-agent-active"), null);
+    // v0.7.7 tri-state (plan §6.2/§10.3): host-confirmed idle anchors "false"
+    // (the v0.7.6 cut left it null, indistinguishable from "never told").
+    assert.equal(row.getAttribute("data-dsh-ssh-fleet-agent-active"), "false");
+    assert.doesNotMatch(row.getAttribute("aria-label"), /Agent 正在操作/, "a quiet tab adds no active suffix");
     await act(async () => root.unmount());
     row = await mountRow({ conn: { ...other, agentActive: true }, tone: "other" });
     assert.ok(row.classList.contains("dsh-ssh-fleet-tab-other") && row.classList.contains("dsh-ssh-fleet-tab-active-line"), "other + operating: grey fill AND top line");
+    assert.equal(row.getAttribute("data-dsh-ssh-fleet-agent-active"), "true");
     await act(async () => root.unmount());
     row = await mountRow({ conn: { ...other, agentActive: false }, tone: "other" });
     assert.ok(row.classList.contains("dsh-ssh-fleet-tab-other") && !row.classList.contains("dsh-ssh-fleet-tab-active-line"), "other + quiet: grey fill, no top line");
+    assert.equal(row.getAttribute("data-dsh-ssh-fleet-agent-active"), "false");
     await act(async () => root.unmount());
     row = await mountRow({ conn: base, tone: "own" });
     assert.ok(!row.classList.contains("dsh-ssh-fleet-tab-active-line"), "a row without agentActive (older service) gets no top line — never guessed");
+    // v0.7.7 tri-state: a MISSING field anchors "unknown" — the same idle look,
+    // but a missed report stays distinguishable from a host-confirmed one.
+    assert.equal(row.getAttribute("data-dsh-ssh-fleet-agent-active"), "unknown");
     await act(async () => root.unmount());
   }
 
@@ -369,7 +378,109 @@ try {
     await act(async () => root.unmount());
   }
 
-  console.log("panel render: OwnershipCard, DefaultTargetPickerDialog (de-textualised), ServerTabRow own/other/four-state/active, middle-click all passed");
+  // ── 6. v0.7.7 ARIA, corner mark and the serverTabAgent degraded state ─────
+  // The four-axis model makes the selection axis audible (role/aria-selected),
+  // keeps own/other apart by SHAPE (the ↗ corner mark), and pins the ownership
+  // axis's degraded sub-state (a pane without a session id shows an agent's
+  // connection as a neutral fill + royal-blue FRAME, never own's blue FILL).
+  {
+    const ME = "session-aaaa0001-0000-4000-8000-000000000001";
+    const base = { connectionId: "aria-1", username: "root", host: "h", port: 22, name: "aria-tab", owner: "agent-00000001", ownerKey: ME, ownerRootKey: ME };
+    const mountRow = async (props) => {
+      await act(async () => {
+        root = createRoot(document.getElementById("root"));
+        root.render(React.createElement(ServerTabRow, { ...props }));
+      });
+      return document.querySelector("[data-dsh-ssh-fleet-server-tab]");
+    };
+    // role=tab + aria-selected on every row; aria-controls ONLY on the selected
+    // (the pane area renders the active connection's pane alone).
+    let row = await mountRow({ conn: base, tone: "own", isActive: true });
+    assert.equal(row.getAttribute("role"), "tab", "each server row is a tab");
+    assert.equal(row.getAttribute("aria-selected"), "true", "the selected tab says so");
+    assert.equal(row.getAttribute("aria-controls"), "dsh-ssh-fleet-tabpanel-aria-1", "the selected tab points at its pane");
+    await act(async () => root.unmount());
+    row = await mountRow({ conn: base, tone: "own", isActive: false });
+    assert.equal(row.getAttribute("role"), "tab");
+    assert.equal(row.getAttribute("aria-selected"), "false");
+    assert.equal(row.getAttribute("aria-controls"), null, "an unselected tab points at nothing — its pane is not rendered");
+    await act(async () => root.unmount());
+    // foreign tabs are never selected (plan §2.1: foreign ⇒ unselected).
+    row = await mountRow({ conn: { ...base, connectionId: "aria-foreign" }, tone: "other", ownerAction: "jump", foreign: true });
+    assert.equal(row.getAttribute("aria-selected"), "false");
+    assert.equal(row.getAttribute("aria-controls"), null);
+    await act(async () => root.unmount());
+    // the corner mark (D8): other's badge carries the ↗, own's does not.
+    row = await mountRow({ conn: { ...base, owner: "agent-00000002", ownerRootKey: "session-bbbb0002" }, tone: "other", ownerAction: "jump" });
+    const otherBadge = row.querySelector("[data-dsh-ssh-fleet-agent-owner='agent-00000002']");
+    const otherMark = otherBadge.querySelector("[data-dsh-ssh-fleet-badge-jump='other']");
+    assert.ok(otherMark, "the other badge carries the ↗ corner mark");
+    assert.equal(otherMark.getAttribute("aria-hidden"), "true", "the mark is decorative — the badge's aria-label carries the meaning");
+    assert.match(otherMark.textContent, /↗/);
+    await act(async () => root.unmount());
+    row = await mountRow({ conn: base, tone: "own", ownerAction: "jump" });
+    const ownBadge = row.querySelector("[data-dsh-ssh-fleet-agent-owner='agent-00000001']");
+    assert.equal(ownBadge.querySelector("[data-dsh-ssh-fleet-badge-jump]"), null, "own's badge has no corner mark — the shape difference is other-only");
+    await act(async () => root.unmount());
+    // serverTabAgent (plan §2.2/§4.5): a pane WITHOUT a session id shows an
+    // agent's connection as a neutral fill + royal-blue frame — the ownership
+    // axis's degraded sub-state, kept apart from own's blue FILL by frame vs fill.
+    row = await mountRow({ conn: base, tone: null, isActive: false });
+    const rowStyle = row.getAttribute("style") ?? "";
+    assert.match(rowStyle, /border-color: (?:#3a5fcd|rgb\(58, 95, 205\))/i, "the degraded agent tab keeps its royal-blue frame");
+    assert.match(rowStyle, /box-shadow: inset/i, "and the inner shadow that frames it");
+    assert.doesNotMatch(rowStyle, /--dsh-ssh-fleet-own-bg/, "it is NOT own's blue fill — frame, not fill");
+    const agentBadge = row.querySelector("[data-dsh-ssh-fleet-agent-owner='agent-00000001']");
+    assert.match(agentBadge.getAttribute("style"), /background: (?:#3a5fcd|rgb\(58, 95, 205\))/i, "the degraded badge is the royal-blue chip");
+    await act(async () => root.unmount());
+    // the tablist container and the pane ids live in the panel body, not this
+    // row — pin them at the source so the row-level contract stays honest.
+    const panelSource = readFileSync(new URL("../src/client/SshPanel.jsx", import.meta.url), "utf8");
+    assert.ok(panelSource.includes('role="tablist"'), "the server strip is a tablist");
+    assert.ok(panelSource.includes('aria-label={t("服务器标签")}'), "the tablist is labelled");
+    assert.ok(panelSource.includes("id={serverTabPanelId(conn.connectionId)}"), "each terminal pane carries the id a selected tab's aria-controls points at");
+  }
+
+  // ── 7. v0.7.7 tab-state legend (settings page) ────────────────────────────
+  // The legend is the panel's user-facing key to the four axes (plan §7). It
+  // lives in the settings surface, so it is bundled and mounted on its own.
+  {
+    const legendBundle = join(temp, "ssh-resources.cjs");
+    await build({
+      entryPoints: ["src/client/SshResources.jsx"],
+      outfile: legendBundle,
+      bundle: true,
+      platform: "node",
+      format: "cjs",
+      external: ["react"],
+      alias: {
+        "@xterm/xterm": join(temp, "xterm.js"),
+        "@xterm/addon-fit": join(temp, "fit.js"),
+        "@xterm/addon-search": join(temp, "search.js")
+      },
+      logLevel: "silent"
+    });
+    const { TabStateLegend } = createRequire(import.meta.url)(legendBundle);
+    await act(async () => {
+      root = createRoot(document.getElementById("root"));
+      root.render(React.createElement(TabStateLegend));
+    });
+    const legend = document.querySelector("[data-dsh-ssh-fleet-tab-legend]");
+    assert.ok(legend, "the settings page carries the tab-state legend");
+    assert.match(legend.textContent, /标签状态图例/, "the legend is titled");
+    // One row per axis of the four-axis model (plan §7.2).
+    for (const axis of ["ownership", "selection", "agent-active", "membership"]) {
+      assert.ok(legend.querySelector(`[data-dsh-ssh-fleet-legend-axis='${axis}']`), `the legend has a ${axis} row`);
+    }
+    // Membership is worded "cannot be disconnected from this pane", never the
+    // blanket "read-only" (plan §1.4, seat A①: foreign tabs can still be
+    // opened, defaulted and jumped to).
+    assert.match(legend.textContent, /不可在本栏断开/);
+    assert.doesNotMatch(legend.textContent, /只读/, "the legend never calls foreign tabs read-only");
+    await act(async () => root.unmount());
+  }
+
+  console.log("panel render: OwnershipCard, DefaultTargetPickerDialog (de-textualised), ServerTabRow own/other/four-state/active, middle-click, v0.7.7 ARIA/corner-mark/serverTabAgent, tab-state legend all passed");
 } finally {
   if (root) await act(async () => root.unmount());
   dom.window.close();

@@ -11,6 +11,9 @@
 //   2. DefaultTargetPickerDialog: prefers the conversation title over the
 //      bare agent label, delivers the picked agent object, honours cancel
 //      and backdrop dismissal.
+//   3. ServerTabRow and TabActionsMenu (v0.8.1): the tab's three text action
+//      buttons collapse into one ⋯ key; the menu itself mounts in the panel
+//      root, wired to the original callbacks.
 // @xterm/* is aliased to inert stubs (jsdom has no canvas); react stays
 // external so the test and the bundle share one React instance.
 import assert from "node:assert/strict";
@@ -196,13 +199,13 @@ try {
       owner: "agent-00000001", ownerKey: ME, ownerRootKey: ME, ownerTitle: "舆情分析"
     };
     const mount = async (props) => {
-      const calls = { select: [], owner: [], setDefault: [], close: [], aux: [] };
+      const calls = { select: [], owner: [], setDefault: [], actionsOpen: [], close: [], aux: [] };
       await act(async () => {
         root = createRoot(document.getElementById("root"));
         root.render(React.createElement(ServerTabRow, {
           onSelect: (id) => calls.select.push(id),
           onOwnerClick: (conn) => calls.owner.push(conn),
-          onSetDefault: (id) => calls.setDefault.push(id),
+          onActionsOpen: (conn, el) => calls.actionsOpen.push({ id: conn.connectionId, el }),
           onClose: (id) => calls.close.push(id),
           onAuxClose: (id) => calls.aux.push(id),
           ...props
@@ -231,7 +234,8 @@ try {
       assert.doesNotMatch(styleText(badge), /transparent/i, "and no transparent fill");
       assert.doesNotMatch(styleText(row), /border-style: dashed/i, "own's tab edge is solid");
       assert.ok(byLabel(row, /^关闭此栏的/), "a member tab has a close button");
-      assert.ok(byLabel(row, /设为默认连接$/), "and 设默认");
+      assert.ok(row.querySelector("[data-dsh-ssh-fleet-more='true']"), "the tab carries the ⋯ actions key");
+      assert.equal(byLabel(row, /设为默认连接$/), undefined, "设默认 no longer sits in the row — it lives in the ⋯ menu");
       assert.equal(row.classList.contains("dsh-ssh-fleet-tab-foreign"), false);
       await act(async () => root.unmount());
     }
@@ -275,7 +279,8 @@ try {
       const { row, calls } = await mount({ conn: { ...base, connectionId: "conn-foreign" }, tone: "other", ownerAction: "jump", foreign: true });
       assert.ok(row.classList.contains("dsh-ssh-fleet-tab-foreign"), "read-only tabs carry their own class");
       assert.equal(byLabel(row, /^关闭此栏的/), undefined, "a read-only tab is not in this pane, so it has no close button");
-      assert.ok(byLabel(row, /设为默认连接$/), "设默认 stays: pointing a default does not need pane membership");
+      assert.ok(row.querySelector("[data-dsh-ssh-fleet-more='true']"), "the ⋯ actions key stays: pointing a default does not need pane membership");
+      assert.equal(byLabel(row, /设为默认连接$/), undefined, "设默认 no longer sits in the row — it lives in the ⋯ menu");
       await act(async () => row.querySelector("button").click());
       assert.deepEqual(calls.select, ["conn-foreign"], "clicking the label opens it in this pane (that is when it becomes a member)");
       assert.match(row.querySelector("button").getAttribute("title"), /未在此栏打开/, "and its tooltip says so");
@@ -480,7 +485,168 @@ try {
     await act(async () => root.unmount());
   }
 
-  console.log("panel render: OwnershipCard, DefaultTargetPickerDialog (de-textualised), ServerTabRow own/other/four-state/active, middle-click, v0.7.7 ARIA/corner-mark/serverTabAgent, tab-state legend all passed");
+  // ── 8. v0.8.1 actions menu: three text buttons → one ⋯ key ──────────────
+  // v0.8.0 put 设默认 / 保留 / 转交… as always-on text buttons in every tab;
+  // together they took ~136px of a tab capped at 190px, squeezed the name to
+  // zero and clipped the × (overflow: hidden). What must hold:
+  //   - the row has NO text action button any more; its resident children are
+  //     the name, status marks, the ⋯ key and the ×;
+  //   - the ⋯ key hands the row and itself to the panel, says menu/expanded,
+  //     and carries the keep anchor (shape: pin vs dots — never colour alone);
+  //   - the menu itself renders outside the tab (in the panel root) with all
+  //     three items wired to the original callbacks, focus and keys.
+  {
+    const base = { connectionId: "menu-1", username: "root", host: "10.0.0.9", port: 22, name: "menu-tab" };
+    const mountRow = async (props) => {
+      await act(async () => {
+        root = createRoot(document.getElementById("root"));
+        root.render(React.createElement(ServerTabRow, { ...props }));
+      });
+      return document.querySelector("[data-dsh-ssh-fleet-server-tab]");
+    };
+    const styleText = (el) => el.getAttribute("style") ?? "";
+
+    // resident children: name, ⋯, × — nothing else; no text action button
+    const calls = { actionsOpen: [] };
+    let row = await mountRow({ conn: { ...base, owner: "agent-00000001" }, onActionsOpen: (conn, el) => calls.actionsOpen.push({ id: conn.connectionId, el }), onClose: () => {} });
+    const buttonTexts = [...row.querySelectorAll("button")].map((button) => button.textContent);
+    assert.deepEqual(buttonTexts, ["menu-tab", "", "×"], "only the name, the ⋯ key and the × are buttons in the row");
+    assert.doesNotMatch(row.textContent, /设默认|保留|转交/, "no action label is rendered inside the tab");
+    // jsdom serialises `flex: none` to its normalised form `flex: 0 0 auto`
+    // (the two are equal per the CSS flexbox spec), so accept both.
+    assert.match(row.querySelector("[data-dsh-ssh-fleet-more='true']").getAttribute("style"), /flex: (?:none|0 0 auto)/i, "the ⋯ key cannot shrink");
+    assert.match(row.querySelector("button[aria-label^='关闭此栏的']").getAttribute("style"), /flex: (?:none|0 0 auto)/i, "the × cannot be squeezed by the flex algorithm");
+    assert.match(row.querySelector("button").getAttribute("style"), /min-width: 68px/i, "the name keeps a minimum visible width: a 68px border-box = 52px of text + 16px padding");
+    const more = row.querySelector("[data-dsh-ssh-fleet-more='true']");
+    assert.equal(more.getAttribute("aria-haspopup"), "menu");
+    assert.equal(more.getAttribute("aria-expanded"), "false");
+    assert.equal(more.getAttribute("data-dsh-ssh-fleet-keep"), "false");
+    assert.ok(more.querySelector("[data-dsh-ssh-fleet-more-dots='true']"), "an unkept tab shows the three dots");
+    assert.equal(more.querySelector("[data-dsh-ssh-fleet-keep-mark]"), null, "and no pin");
+    assert.equal(more.getAttribute("aria-label"), "连接操作");
+    await act(async () => more.click());
+    assert.deepEqual(calls.actionsOpen.map((entry) => entry.id), ["menu-1"], "clicking ⋯ hands the row to the panel");
+    assert.equal(calls.actionsOpen[0].el, more, "and itself, for the menu to anchor to");
+    assert.equal(row.parentElement, document.getElementById("root"), "the row mounts without the menu — the menu lives in the panel root");
+    await act(async () => root.unmount());
+
+    // kept: shape (pin) + anchor + accessible name
+    row = await mountRow({ conn: { ...base, keep: true }, onActionsOpen: () => {}, actionsOpen: true });
+    const keptKey = row.querySelector("[data-dsh-ssh-fleet-more='true']");
+    assert.equal(keptKey.getAttribute("data-dsh-ssh-fleet-keep"), "true", "the keep anchor moved onto the ⋯ key, value unchanged");
+    assert.ok(keptKey.querySelector("[data-dsh-ssh-fleet-keep-mark='true']"), "a kept tab shows the pin");
+    assert.equal(keptKey.querySelector("[data-dsh-ssh-fleet-more-dots]"), null, "and not the dots — the two states differ by shape");
+    assert.equal(keptKey.getAttribute("aria-label"), "连接操作，已保留", "assistive tech hears the kept state without opening the menu");
+    assert.ok(keptKey.classList.contains("dsh-ssh-fleet-tab-more-kept"), "the kept wash comes from the class, not an inline style");
+    assert.doesNotMatch(styleText(keptKey), /background/i, "no inline background: it would beat the :hover rule");
+    assert.equal(keptKey.getAttribute("aria-expanded"), "true");
+    await act(async () => root.unmount());
+
+    // no handler → no key (backward compatible)
+    row = await mountRow({ conn: base });
+    assert.equal(row.querySelector("[data-dsh-ssh-fleet-more]"), null, "without an actions handler the tab renders no ⋯ key");
+    await act(async () => root.unmount());
+
+    // the menu itself
+    const { TabActionsMenu } = createRequire(import.meta.url)(bundle);
+    const mountMenu = async (overrides = {}) => {
+      const seen = { set: [], keep: [], transfer: [], close: [] };
+      const menuRef = { current: null };
+      await act(async () => {
+        root = createRoot(document.getElementById("root"));
+        root.render(React.createElement(TabActionsMenu, {
+          conn: { ...base, keep: false },
+          anchorRect: { left: 700, bottom: 40 },
+          containerRect: { left: 400, top: 0, width: 600, height: 600 },
+          menuRef,
+          onSetDefault: (id) => seen.set.push(id),
+          onKeepToggle: (conn) => seen.keep.push(conn),
+          onTransfer: (id) => seen.transfer.push(id),
+          onClose: (flag) => seen.close.push(flag),
+          ...overrides
+        }));
+      });
+      return { seen, menu: document.querySelector("[data-dsh-ssh-fleet-tab-menu]") };
+    };
+    const item = (menu, key) => menu.querySelector(`[data-dsh-ssh-fleet-menu-item='${key}']`);
+    let { seen, menu } = await mountMenu();
+    assert.ok(menu, "the menu renders (in whatever root the caller mounted it — the panel root, never the tab)");
+    assert.equal(menu.getAttribute("role"), "menu");
+    assert.equal(menu.getAttribute("aria-label"), "连接操作");
+    assert.equal(menu.getAttribute("data-dsh-ssh-fleet-tab-menu"), "menu-1");
+    assert.deepEqual([...menu.querySelectorAll("[role='menuitem']")].map((el) => el.getAttribute("data-dsh-ssh-fleet-menu-item")), ["set-default", "keep", "transfer"], "the three actions, in order");
+    assert.match(menu.getAttribute("style"), /left: 300px/i, "anchored under the ⋯ key, relative to the panel root (700 − 400)");
+    assert.match(menu.getAttribute("style"), /top: 44px/i, "just below the key (bottom 40 + 4)");
+    assert.match(menu.getAttribute("style"), /max-height: 548px/i, "capped so it never leaves the panel root (600 − 44 − 8)");
+    assert.equal(document.activeElement, item(menu, "set-default"), "focus lands on the first item when the menu opens");
+    assert.equal(item(menu, "transfer").getAttribute("data-dsh-ssh-fleet-transfer"), "true", "the transfer anchor survives on the menu item");
+    await act(async () => root.unmount());
+    // a narrow panel root clamps the menu to its right edge instead of
+    // letting it overflow (700 − 400 = 300, but 520 − 240 − 8 = 272)
+    ({ seen, menu } = await mountMenu({ containerRect: { left: 400, top: 0, width: 520, height: 600 } }));
+    assert.match(menu.getAttribute("style"), /left: 272px/i, "the menu is clamped inside the panel root's right edge");
+    await act(async () => item(menu, "set-default").click());
+    assert.deepEqual(seen.set, ["menu-1"], "设默认 hands over the connection id");
+    assert.deepEqual(seen.close, [true], "and closes the menu with focus returned");
+    await act(async () => root.unmount());
+    ({ seen, menu } = await mountMenu());
+    await act(async () => item(menu, "keep").click());
+    assert.equal(seen.keep.length, 1, "保留 hands over the whole connection row");
+    assert.equal(seen.keep[0].connectionId, "menu-1");
+    assert.deepEqual(seen.close, [true]);
+    await act(async () => root.unmount());
+    ({ seen, menu } = await mountMenu());
+    await act(async () => item(menu, "transfer").click());
+    assert.deepEqual(seen.transfer, ["menu-1"], "转交… hands over the connection id");
+    await act(async () => root.unmount());
+    // kept: the item reads as the action that removes the mark
+    ({ seen, menu } = await mountMenu({ conn: { ...base, keep: true } }));
+    assert.match(item(menu, "keep").textContent, /^取消保留/, "a kept connection offers the removing action");
+    assert.equal(item(menu, "keep").getAttribute("aria-label"), "取消保留 menu-tab");
+    // keys: ArrowDown moves focus, Escape closes with focus return, Tab closes
+    assert.equal(document.activeElement, item(menu, "set-default"));
+    await act(async () => menu.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+    assert.equal(document.activeElement, item(menu, "keep"), "ArrowDown moves to the next item");
+    await act(async () => menu.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "End", bubbles: true })));
+    assert.equal(document.activeElement, item(menu, "transfer"), "End jumps to the last item");
+    await act(async () => menu.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })));
+    assert.equal(document.activeElement, item(menu, "keep"), "ArrowUp moves back");
+    await act(async () => menu.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    assert.deepEqual(seen.close, [true], "Escape closes with focus return");
+    await act(async () => root.unmount());
+    ({ seen, menu } = await mountMenu());
+    await act(async () => menu.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Tab", bubbles: true })));
+    assert.deepEqual(seen.close, [false], "Tab closes without stealing focus back");
+    await act(async () => root.unmount());
+    // a middle click inside the menu never reaches the tab's close handler
+    ({ seen, menu } = await mountMenu());
+    const propagated = [];
+    // Listen on BODY, not on #root: React's delegated listeners sit on #root
+    // itself, and stopPropagation does not cancel same-element listeners.
+    const onBodyAux = (event) => propagated.push(event.button);
+    document.body.addEventListener("auxclick", onBodyAux);
+    await act(async () => item(menu, "set-default").dispatchEvent(new dom.window.MouseEvent("auxclick", { bubbles: true, button: 1 })));
+    assert.deepEqual(propagated, [], "an auxclick inside the menu is stopped at the menu root");
+    document.body.removeEventListener("auxclick", onBodyAux);
+    await act(async () => root.unmount());
+
+    // the wiring lives in the panel body — pin it at the source
+    const panelSource = readFileSync(new URL("../src/client/SshPanel.jsx", import.meta.url), "utf8");
+    assert.match(panelSource, /export function TabActionsMenu\(/, "the menu is a named export so it can be mounted on its own");
+    assert.equal((panelSource.match(/onActionsOpen=\{openTabMenu\}/g) ?? []).length, 2, "both the member and the read-only rows open the menu");
+    assert.match(panelSource, /<div ref=\{workspaceRef\} style=\{panelStyles\.workspace\}>/, "the panel root is the menu's positioning root");
+    assert.match(panelSource, /window\.addEventListener\("scroll", onScroll, true\)/, "scroll goes through the anchor check, not straight to dismiss");
+    assert.match(panelSource, /Math\.abs\(rect\.left - tabMenu\.anchorRect\.left\) > 1/, "only a scroll that moves the ⋯ key dismisses the menu — a terminal printing under it must not");
+    assert.doesNotMatch(panelSource, /addEventListener\("scroll", dismiss/, "a bare scroll never dismisses: an open menu beside a busy terminal would close at once");
+    assert.match(panelSource, /tabMenu !== null && tabMenu\.trigger === trigger/, "clicking the ⋯ key of the menu that is already open closes it (toggle)");
+    const rowSignature = panelSource.match(/export function ServerTabRow\(\{[^}]*\}\)/)?.[0] ?? "";
+    assert.ok(rowSignature.length > 0, "the ServerTabRow signature was located");
+    assert.doesNotMatch(rowSignature, /onSetDefault|onKeepToggle|onTransfer/, "the row no longer takes the three action callbacks — they belong to the menu");
+    assert.doesNotMatch(panelSource, /setDefaultBtn/, "the shared text-button style is retired with the buttons");
+    assert.doesNotMatch(panelSource, /from "react-dom"/, "no react-dom import: the menu is positioned in the panel root, not portalled");
+  }
+
+  console.log("panel render: OwnershipCard, DefaultTargetPickerDialog (de-textualised), ServerTabRow own/other/four-state/active, middle-click, v0.7.7 ARIA/corner-mark/serverTabAgent, tab-state legend, v0.8.1 actions menu all passed");
 } finally {
   if (root) await act(async () => root.unmount());
   dom.window.close();

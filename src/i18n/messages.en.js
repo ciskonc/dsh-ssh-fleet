@@ -1123,7 +1123,6 @@ export const en = {
   "保留此连接：自动回收与自动转交都会跳过它（保留随连接走，转交后仍有效）。仅内存标记，插件重启后清空。": "Keep this connection: automatic reclaim and transfer both skip it (the mark rides the connection and survives a transfer). In-memory only; cleared on plugin restart.",
   "取消保留 ${conn.name || conn.host}": "Remove the keep mark from ${conn.name || conn.host}",
   "保留 ${conn.name || conn.host}": "Keep ${conn.name || conn.host}",
-  "已保留": "Kept",
   "保留": "Keep",
   "把此连接的拥有权转交给另一个对话。转交后新拥有者获得全部能力；无主连接（操作者自建）也可转交。": "Hand this connection's ownership to another conversation. After the transfer the new owner gains full capability; unowned (operator-created) connections can be transferred too.",
   "转交 ${conn.name || conn.host} 的拥有权": "Transfer ownership of ${conn.name || conn.host}",
@@ -1173,5 +1172,9 @@ export const en = {
   "异步唤醒": "Async wake",
   "连接 ${this.shortConnectionLabel(connectionId)} 的执行请求已排队（第 ${position} 位，共 ${queueLength} 个等待）。轮到时会唤醒你，请重新调用 ssh_exec；本次调用不阻塞。": "The execution request for connection ${this.shortConnectionLabel(connectionId)} is queued (position ${position} of ${queueLength} waiting). You will be woken when your turn comes; re-invoke ssh_exec then. This call does not block.",
   "连接 ${this.shortConnectionLabel(connectionId)} 已轮到你的排队请求（${tool}），请重新调用该工具。": "Connection ${this.shortConnectionLabel(connectionId)}: your queued request (${tool}) has come up. Please re-invoke that tool.",
-  "执行请求已排队，轮到时会唤醒你，请重新调用 ssh_exec。": "The execution request is queued; you will be woken when your turn comes. Please re-invoke ssh_exec."
+  "执行请求已排队，轮到时会唤醒你，请重新调用 ssh_exec。": "The execution request is queued; you will be woken when your turn comes. Please re-invoke ssh_exec.",
+  // ── v0.8.1: server-tab action menu ──
+  "连接操作": "Connection actions",
+  "连接操作，已保留": "Connection actions, kept",
+  "取消保留": "Remove keep"
 };

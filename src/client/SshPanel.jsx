@@ -21,7 +21,7 @@ import { getDisplaySettings, subscribeDisplaySettings } from "./terminal-display
 import { terminalTheme, subscribeHostTheme, getHostTheme } from "./terminal-display/theme.js";
 import { isMacPlatform, runFind, searchResultLabel, searchShortcutLabel, searchShortcutMatches } from "./terminal-search.js";
 import { XTERM_CSS } from "./xterm-css.js";
-import { getSshUiSnapshot, useSshUi, sshUiSetActiveConnection, sshUiSetBusy, sshUiSetConnections, sshUiSetError, sshUiSetFeatures, sshUiAnnounceAgentConnections, sshUiSetBorrowBook, sshUiSetOwnershipPending } from "./store.js";
+import { getSshUiSnapshot, useSshUi, sshUiClearPollError, sshUiSetActiveConnection, sshUiSetBusy, sshUiSetConnections, sshUiSetError, sshUiSetFeatures, sshUiAnnounceAgentConnections, sshUiSetBorrowBook, sshUiSetOwnershipPending, sshUiSetPollError } from "./store.js";
 import { IconRobot16 } from "./IconRobot16.jsx";
 import { SshFiles } from "./SshFiles.jsx";
 import { SshTunnels } from "./SshTunnels.jsx";
@@ -977,8 +977,11 @@ async function refreshConnections(api) {
     // The panel's own poll is the fast path for agent-connected servers while
     // the SSH surface is open; the plugin-root poll covers the closed case.
     sshUiAnnounceAgentConnections(connections);
+    // v0.8.1: the list is back — drop the stale "cannot refresh" bar this
+    // poll's own failure put up, and only that one.
+    sshUiClearPollError();
   } catch (error) {
-    sshUiSetError(t(`无法刷新 SSH 连接列表：${error?.message ?? String(error)}`));
+    sshUiSetPollError(t(`无法刷新 SSH 连接列表：${error?.message ?? String(error)}`));
   }
 }
 

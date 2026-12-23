@@ -2437,9 +2437,20 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
   // v0.7.3: the badge tooltip ends at "是其默认连接。" — the sentence about
   // every agent using its own default moved out (the operator asked for a
   // shorter tooltip; the "设默认" button keeps its own explanation).
-  const ownerTitle = conn.ownerTitle
-    ? t(`由对话「${conn.ownerTitle}」建立，是其默认连接。`)
-    : t(`由 Agent（${conn.owner}）建立，是其默认连接。`);
+  // v0.8.1: a connection opened by a conversation BELOW this one — a forked
+  // session or a sub-agent — reads as "own" here (ownership follows the root
+  // conversation, see ownershipTone). The old tooltip named that lower
+  // conversation ("由对话「X」建立") and read as someone else's connection;
+  // say what it is.
+  const ownerBelowRoot = typeof conn.ownerRootKey === "string" && conn.ownerRootKey !== ""
+    && typeof conn.ownerKey === "string" && conn.ownerKey !== "" && conn.ownerKey !== conn.ownerRootKey;
+  const ownerTitle = tone === "own" && ownerBelowRoot
+    ? (conn.ownerTitle
+      ? t(`由本对话的分支「${conn.ownerTitle}」建立，是其默认连接。`)
+      : t(`由本对话的子代理（${conn.owner}）建立，是其默认连接。`))
+    : (conn.ownerTitle
+      ? t(`由对话「${conn.ownerTitle}」建立，是其默认连接。`)
+      : t(`由 Agent（${conn.owner}）建立，是其默认连接。`));
   return (
     <div
       className={`dsh-ssh-fleet-tab${tone ? ` dsh-ssh-fleet-tab-${tone}` : ""}${foreign ? " dsh-ssh-fleet-tab-foreign" : ""}${isActive ? " dsh-ssh-fleet-tab-active" : ""}${agentActive ? " dsh-ssh-fleet-tab-active-line" : ""}`}
@@ -2507,9 +2518,7 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
             data-dsh-ssh-fleet-agent-owner={conn.owner}
             role="img"
             title={ownerTitle}
-            aria-label={conn.ownerTitle
-              ? t(`由对话「${conn.ownerTitle}」建立`)
-              : t(`由 Agent ${conn.owner} 建立`)}
+            aria-label={ownerTitle}
           >
             <IconRobot16 size={15} />
           </span>

@@ -8,7 +8,7 @@ Without it, agents share one connection: whoever switches servers drags everyone
 
 <p align="center">
   <a href="LICENSE"><img alt="GitHub license" src="https://img.shields.io/github/license/ciskonc/dsh-ssh-fleet"></a>
- <img alt="version" src="https://img.shields.io/badge/version-0.8.1-blue">
+ <img alt="version" src="https://img.shields.io/badge/version-0.8.2-blue">
   <a href="https://github.com/ciskonc/dsh-ssh-fleet"><img alt="GitHub last commit" src="https://img.shields.io/github/last-commit/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/issues"><img alt="GitHub issues" src="https://img.shields.io/github/issues/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/graphs/contributors"><img alt="GitHub contributors" src="https://img.shields.io/github/contributors/ciskonc/dsh-ssh-fleet"></a>
@@ -336,8 +336,8 @@ Environment variables are set on the DSH process itself and apply after a restar
 
 | Plugin version | Tested on DSH | Notes |
 | --- | --- | --- |
-| 0.8.1 | 0.2.2-rc.5, 0.3.0-rc.1 | Current version |
-| 0.8.0, 0.7.7, 0.7.6, 0.7.5, 0.7.4, 0.7.3, 0.7.2 | 0.2.2-rc.5, 0.3.0-rc.1 | Previous version |
+| 0.8.2 | 0.2.2-rc.5, 0.3.0-rc.1 | Current version |
+| 0.8.1, 0.8.0, 0.7.7, 0.7.6, 0.7.5, 0.7.4, 0.7.3, 0.7.2 | 0.2.2-rc.5, 0.3.0-rc.1 | Previous version |
 | 0.6.4, 0.7.0 | 0.2.2-rc.5 | Earlier usable versions |
 | 0.6.0–0.6.3 | — | Do not use: reading terminal output failed on every call, and listing connections failed as a whole while a connection was borrowed |
 

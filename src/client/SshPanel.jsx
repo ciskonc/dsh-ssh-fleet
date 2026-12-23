@@ -50,6 +50,7 @@ import {
   reconcileViews,
   resolvePaneActiveConnection,
   revealInView,
+  stripRows,
   subscribePaneSessions,
   visiblePaneConnections,
   viewSession
@@ -1840,35 +1841,24 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
       )}
       {/* v0.7.7 ARIA (plan §8.1): the server strip is a tablist; each row a tab. */}
       <div style={panelStyles.serverTabs} role="tablist" aria-label={t("服务器标签")}>
-        {paneConnections.map((conn) => {
-          return (
-            <ServerTabRow
-              conn={conn}
-              isActive={conn.connectionId === resolvedActiveConnectionId}
-              tone={ownershipTone(conn, chatSessionId)}
-              ownerAction={ownerAction}
-              onSelect={openConnectionInPane}
-              onOwnerClick={openOwnerTab}
-              onActionsOpen={openTabMenu}
-              actionsOpen={tabMenu?.connectionId === conn.connectionId}
-              onClose={closePaneTab}
-              onAuxClose={closePaneTab}
-            />
-          );
-        })}
-        {foreignConnections.map((conn) => (
+        {stripRows(
+          ui.connections,
+          paneConnections.map((conn) => conn.connectionId),
+          foreignConnections.map((conn) => conn.connectionId)
+        ).map(({ connection: conn, foreign }) => (
           <ServerTabRow
-            key={`foreign:${conn.connectionId}`}
+            key={conn.connectionId}
             conn={conn}
-            isActive={false}
+            isActive={conn.connectionId === resolvedActiveConnectionId}
             tone={ownershipTone(conn, chatSessionId)}
             ownerAction={ownerAction}
-            foreign
+            foreign={foreign}
             onSelect={openConnectionInPane}
             onOwnerClick={openOwnerTab}
             onActionsOpen={openTabMenu}
             actionsOpen={tabMenu?.connectionId === conn.connectionId}
-            onAuxClose={hideForeignTab}
+            onClose={closePaneTab}
+            onAuxClose={foreign ? hideForeignTab : closePaneTab}
           />
         ))}
         {paneConnections.length === 0 && foreignConnections.length === 0 && <span style={panelStyles.connEmpty}>{t("还没有连接。")}</span>}

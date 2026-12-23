@@ -656,7 +656,10 @@ try {
     // the wiring lives in the panel body — pin it at the source
     const panelSource = readFileSync(new URL("../src/client/SshPanel.jsx", import.meta.url), "utf8");
     assert.match(panelSource, /export function TabActionsMenu\(/, "the menu is a named export so it can be mounted on its own");
-    assert.equal((panelSource.match(/onActionsOpen=\{openTabMenu\}/g) ?? []).length, 2, "both the member and the read-only rows open the menu");
+    // v0.8.2: member and read-only rows share ONE render branch (stripRows),
+    // so a single wiring covers both — the count was 2 while they were two blocks.
+    assert.equal((panelSource.match(/onActionsOpen=\{openTabMenu\}/g) ?? []).length, 1, "every strip row — member or read-only — opens the menu through the one shared ServerTabRow wiring");
+    assert.match(panelSource, /onAuxClose=\{foreign \? hideForeignTab : closePaneTab\}/, "member and read-only rows really share that branch (the middle-click handler is chosen per row)");
     assert.match(panelSource, /<div ref=\{workspaceRef\} style=\{panelStyles\.workspace\}>/, "the panel root is the menu's positioning root");
     assert.match(panelSource, /window\.addEventListener\("scroll", onScroll, true\)/, "scroll goes through the anchor check, not straight to dismiss");
     assert.match(panelSource, /Math\.abs\(rect\.left - tabMenu\.anchorRect\.left\) > 1/, "only a scroll that moves the ⋯ key dismisses the menu — a terminal printing under it must not");

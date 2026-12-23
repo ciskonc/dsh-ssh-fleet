@@ -124,6 +124,24 @@ export function sshUiSetError(error) {
   set({ error });
 }
 
+// v0.8.1: the message the connection-list poll last wrote. A poll that failed
+// once used to leave "无法刷新 SSH 连接列表" on screen forever — the next
+// successful poll replaced the list but never the error. The store remembers
+// which message is the poll's, so recovery clears exactly that one and an
+// action's own error ("转交连接拥有权失败：…") is never wiped by a poll.
+let pollError = null;
+
+export function sshUiSetPollError(message) {
+  pollError = typeof message === "string" && message !== "" ? message : null;
+  set({ error: pollError });
+}
+
+export function sshUiClearPollError() {
+  if (pollError === null || snapshot.error !== pollError) return;
+  pollError = null;
+  set({ error: null });
+}
+
 /** Replace the borrow account book (pending requests + active grants). */
 export function sshUiSetBorrowBook(pending, permissions) {
   set({ borrowPending: Array.isArray(pending) ? pending : [], borrowPermissions: Array.isArray(permissions) ? permissions : [] });

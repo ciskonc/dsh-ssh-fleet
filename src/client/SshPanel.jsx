@@ -143,6 +143,23 @@ const PANEL_CSS = `
 .dsh-ssh-fleet-tab-other.dsh-ssh-fleet-tab-active-line::before {
   background: var(--dsh-ssh-fleet-other-active-line, #111827);
 }
+.dsh-ssh-fleet-tab-more {
+  background: transparent;
+}
+/* Kept: a faint green wash under the pin. Decoration only — the SHAPE
+   (pin vs three dots) and the aria-label carry the meaning, so nothing is
+   lost if the wash is hard to see on an own-blue or other-grey tab. */
+.dsh-ssh-fleet-tab-more-kept {
+  background: rgba(5, 150, 105, 0.18);
+}
+.dsh-ssh-fleet-tab-more:hover,
+.dsh-ssh-fleet-tab-more:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.18));
+}
+.dsh-ssh-fleet-tab-menu-item:hover,
+.dsh-ssh-fleet-tab-menu-item:focus-visible {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,.14));
+}
 `;
 
 /**
@@ -1744,8 +1761,83 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
     }
   };
 
+  /**
+   * v0.8.1: one action menu for the server strip. The three text buttons that
+   * used to sit in every tab (设默认 / 保留 / 转交…) took ~136px of a tab
+   * capped at 190px and squeezed the name to nothing, clipping the ×. They
+   * now live behind each tab's ⋯ key. The menu renders in the panel ROOT —
+   * the tab itself is `overflow: hidden` — and closes on an outside press,
+   * a scroll that moves its anchor, a window resize, and whenever its
+   * connection disappears.
+   */
+  const workspaceRef = useRef(null);
+  const tabMenuRef = useRef(null);
+  const [tabMenu, setTabMenu] = useState(null);
+  const openTabMenu = (conn, trigger) => {
+    // Toggle: clicking the ⋯ key of the already-open menu closes it. The
+    // outside-click check skips the trigger, so the click lands here.
+    if (tabMenu !== null && tabMenu.trigger === trigger) { setTabMenu(null); return; }
+    const root = workspaceRef.current;
+    if (!root) return;
+    // Read both rects now, synchronously, while the event is being handled.
+    const anchorRect = trigger.getBoundingClientRect();
+    const containerRect = root.getBoundingClientRect();
+    setTabMenu({
+      connectionId: conn.connectionId,
+      trigger,
+      anchorRect: { left: anchorRect.left, bottom: anchorRect.bottom },
+      containerRect: { left: containerRect.left, top: containerRect.top, width: containerRect.width, height: containerRect.height }
+    });
+  };
+  const closeTabMenu = (returnFocus = false) => {
+    if (returnFocus && tabMenu?.trigger?.isConnected) tabMenu.trigger.focus();
+    setTabMenu(null);
+  };
+  useEffect(() => {
+    if (tabMenu === null) return undefined;
+    const dismiss = () => setTabMenu(null);
+    // Only a scroll that MOVES the ⋯ key dismisses the menu: a busy terminal
+    // fires scroll events constantly, and closing on any of them would shut
+    // the menu the moment it opens beside a printing pane.
+    const onScroll = () => {
+      const rect = tabMenu.trigger?.getBoundingClientRect();
+      if (!rect) return;
+      if (Math.abs(rect.left - tabMenu.anchorRect.left) > 1 || Math.abs(rect.bottom - tabMenu.anchorRect.bottom) > 1) dismiss();
+    };
+    const onDocMouseDown = (event) => {
+      if (tabMenuRef.current?.contains(event.target) || tabMenu.trigger?.contains(event.target)) return;
+      dismiss();
+    };
+    document.addEventListener("mousedown", onDocMouseDown);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", dismiss);
+    return () => {
+      document.removeEventListener("mousedown", onDocMouseDown);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", dismiss);
+    };
+  }, [tabMenu]);
+  // The connection the open menu belongs to; null once it is gone.
+  const tabMenuConn = tabMenu === null ? null
+    : [...paneConnections, ...foreignConnections].find((conn) => conn.connectionId === tabMenu.connectionId) ?? null;
+  useEffect(() => {
+    if (tabMenu !== null && tabMenuConn === null) setTabMenu(null);
+  }, [tabMenu, tabMenuConn]);
+
   return (
-    <div style={panelStyles.workspace}>
+    <div ref={workspaceRef} style={panelStyles.workspace}>
+      {tabMenu !== null && tabMenuConn !== null && (
+        <TabActionsMenu
+          conn={tabMenuConn}
+          anchorRect={tabMenu.anchorRect}
+          containerRect={tabMenu.containerRect}
+          menuRef={tabMenuRef}
+          onSetDefault={(connectionId) => { void setAsDefaultConnection(connectionId); }}
+          onKeepToggle={(conn) => { void toggleConnectionKeep(conn); }}
+          onTransfer={(connectionId) => { void startOwnershipTransfer(connectionId); }}
+          onClose={closeTabMenu}
+        />
+      )}
       {/* v0.7.7 ARIA (plan §8.1): the server strip is a tablist; each row a tab. */}
       <div style={panelStyles.serverTabs} role="tablist" aria-label={t("服务器标签")}>
         {paneConnections.map((conn) => {
@@ -1757,9 +1849,8 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
               ownerAction={ownerAction}
               onSelect={openConnectionInPane}
               onOwnerClick={openOwnerTab}
-              onSetDefault={(connectionId) => { void setAsDefaultConnection(connectionId); }}
-              onKeepToggle={(conn) => { void toggleConnectionKeep(conn); }}
-              onTransfer={(connectionId) => { void startOwnershipTransfer(connectionId); }}
+              onActionsOpen={openTabMenu}
+              actionsOpen={tabMenu?.connectionId === conn.connectionId}
               onClose={closePaneTab}
               onAuxClose={closePaneTab}
             />
@@ -1775,9 +1866,8 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
             foreign
             onSelect={openConnectionInPane}
             onOwnerClick={openOwnerTab}
-            onSetDefault={(connectionId) => { void setAsDefaultConnection(connectionId); }}
-            onKeepToggle={(conn) => { void toggleConnectionKeep(conn); }}
-            onTransfer={(connectionId) => { void startOwnershipTransfer(connectionId); }}
+            onActionsOpen={openTabMenu}
+            actionsOpen={tabMenu?.connectionId === conn.connectionId}
             onAuxClose={hideForeignTab}
           />
         ))}
@@ -2162,6 +2252,121 @@ function ExecPolicyPill({ api, connectionId }) {
   );
 }
 
+/** Width of the server-tab action menu (px). */
+const TAB_ACTIONS_MENU_WIDTH = 240;
+
+/**
+ * v0.8.1: the server tab's action menu (设默认 / 保留 / 转交…). It renders in
+ * the panel ROOT, never inside the tab: the tab is `overflow: hidden` and
+ * would clip it. The caller passes the ⋯ key's viewport rect and the panel
+ * root's viewport rect; the menu derives its absolute position from the two.
+ * `menuRef` is the caller's ref (no forwardRef — the host React version is
+ * not pinned) and is what the caller's outside-click check reads.
+ */
+export function TabActionsMenu({ conn, anchorRect, containerRect, menuRef, onSetDefault, onKeepToggle, onTransfer, onClose }) {
+  const left = Math.max(8, Math.min(anchorRect.left - containerRect.left, containerRect.width - TAB_ACTIONS_MENU_WIDTH - 8));
+  const top = anchorRect.bottom - containerRect.top + 4;
+  const maxHeight = Math.max(96, containerRect.height - top - 8);
+  const kept = conn.keep === true;
+
+  const items = () => (menuRef.current ? [...menuRef.current.querySelectorAll('[role="menuitem"]')] : []);
+
+  useEffect(() => {
+    // preventScroll: a focus-induced scroll would trip the caller's
+    // scroll-to-dismiss listener the moment the menu opens.
+    items()[0]?.focus({ preventScroll: true });
+  }, []);
+
+  const choose = (action) => (event) => {
+    event.stopPropagation();
+    action();
+    onClose(true);
+  };
+
+  const onKeyDown = (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      onClose(true);
+      return;
+    }
+    if (event.key === "Tab") { onClose(false); return; }
+    const list = items();
+    if (list.length === 0) return;
+    const index = list.indexOf(document.activeElement);
+    let next = null;
+    if (event.key === "ArrowDown") next = (index + 1) % list.length;
+    else if (event.key === "ArrowUp") next = (index - 1 + list.length) % list.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = list.length - 1;
+    if (next === null) return;
+    event.preventDefault();
+    list[next]?.focus();
+  };
+
+  return (
+    <div
+      ref={menuRef}
+      role="menu"
+      aria-label={t("连接操作")}
+      data-dsh-ssh-fleet-tab-menu={conn.connectionId}
+      style={{ ...panelStyles.tabActionsMenu, left, top, maxHeight }}
+      onKeyDown={onKeyDown}
+      // A middle click inside the menu must never read as the tab's own
+      // middle-click-to-close.
+      onAuxClick={(event) => event.stopPropagation()}
+    >
+      {onSetDefault !== undefined && (
+        <button
+          type="button"
+          role="menuitem"
+          className="dsh-ssh-fleet-tab-menu-item"
+          data-dsh-ssh-fleet-menu-item="set-default"
+          style={panelStyles.policyMenuItem}
+          aria-label={t(`把 ${conn.name || conn.host} 设为默认连接`)}
+          onClick={choose(() => onSetDefault(conn.connectionId))}
+        >
+          <div style={panelStyles.policyMenuItemTitle}>{t("设默认")}</div>
+          <div style={panelStyles.policyMenuItemDesc}>{t("把当前对话的默认连接指向此服务器；指向别人建立的连接时，Agent 后续调用会走借用流程（操作者批准后生效）。")}</div>
+        </button>
+      )}
+      {onKeepToggle !== undefined && (
+        <button
+          type="button"
+          role="menuitem"
+          className="dsh-ssh-fleet-tab-menu-item"
+          data-dsh-ssh-fleet-menu-item="keep"
+          style={panelStyles.policyMenuItem}
+          aria-label={kept ? t(`取消保留 ${conn.name || conn.host}`) : t(`保留 ${conn.name || conn.host}`)}
+          onClick={choose(() => onKeepToggle(conn))}
+        >
+          <div style={panelStyles.policyMenuItemTitle}>{kept ? t("取消保留") : t("保留")}</div>
+          <div style={panelStyles.policyMenuItemDesc}>
+            {kept
+              ? t("已保留：自动回收与自动转交都会跳过此连接。点击取消保留。")
+              : t("保留此连接：自动回收与自动转交都会跳过它（保留随连接走，转交后仍有效）。仅内存标记，插件重启后清空。")}
+          </div>
+        </button>
+      )}
+      {onTransfer !== undefined && (
+        <button
+          type="button"
+          role="menuitem"
+          className="dsh-ssh-fleet-tab-menu-item"
+          data-dsh-ssh-fleet-menu-item="transfer"
+          data-dsh-ssh-fleet-transfer="true"
+          style={panelStyles.policyMenuItem}
+          aria-label={t(`转交 ${conn.name || conn.host} 的拥有权`)}
+          onClick={choose(() => onTransfer(conn.connectionId))}
+        >
+          <div style={panelStyles.policyMenuItemTitle}>{t("转交…")}</div>
+          <div style={panelStyles.policyMenuItemDesc}>{t("把此连接的拥有权转交给另一个对话。转交后新拥有者获得全部能力；无主连接（操作者自建）也可转交。")}</div>
+        </button>
+      )}
+    </div>
+  );
+}
+
 /**
  * One server tab in the strip (v0.7.3, named export so the render test can
  * mount it). The strip's member tabs and its read-only tabs share it: a
@@ -2186,8 +2391,16 @@ function ExecPolicyPill({ api, connectionId }) {
  * → uiWorkspace.openSession); without one the click still names the
  * conversation in an on-screen note. On "own" tabs it stays a solid image —
  * the owning conversation is the one being looked at.
+ *
+ * v0.8.1: the three action buttons that used to sit in every tab (设默认 /
+ * 保留 / 转交…) collapse into the ⋯ key — together they took ~136px of a tab
+ * capped at 190px, squeezed the name to nothing and clipped the ×. The row's
+ * width budget (maxWidth 224) is: name ≥52 + padding 16, owner badge 27,
+ * borrower badge ≥38, queue badge ≥34, ⋯ 20, × 19.4, gaps 10, borders 2 →
+ * 218.4 ≤ 224. The actions render in the panel root (TabActionsMenu), never
+ * inside this `overflow: hidden` tab.
  */
-export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note", foreign = false, onSelect, onOwnerClick, onSetDefault, onKeepToggle, onTransfer, onClose, onAuxClose }) {
+export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note", foreign = false, onSelect, onOwnerClick, onActionsOpen, actionsOpen = false, onClose, onAuxClose }) {
   // Multi-agent scoping: every agent has its own default connection, so
   // there is no single "the agent's connection" any more. The badge
   // marks a connection an AGENT opened (its owner); which terminal the
@@ -2324,41 +2537,34 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
           {t(`排队 ${queue.depth}`)}
         </span>
       )}
-      {onSetDefault !== undefined && (
+      {onActionsOpen !== undefined && (
         <button
           type="button"
-          style={{ ...panelStyles.setDefaultBtn, ...(tone ? { color: "inherit", opacity: 0.85 } : {}) }}
-          onClick={() => onSetDefault(conn.connectionId)}
-          title={t("把当前对话的默认连接指向此服务器；指向别人建立的连接时，Agent 后续调用会走借用流程（操作者批准后生效）。")}
-          aria-label={t(`把 ${conn.name || conn.host} 设为默认连接`)}
-        >
-          {t("设默认")}
-        </button>
-      )}
-      {onKeepToggle !== undefined && (
-        <button
-          type="button"
-          style={{ ...panelStyles.setDefaultBtn, ...(conn.keep === true ? { borderColor: "var(--dsh-ssh-fleet-working-border, #059669)", color: "var(--dsh-ssh-fleet-working-border, #059669)" } : {}), ...(tone ? { opacity: 0.85 } : {}) }}
-          onClick={() => onKeepToggle(conn)}
-          title={conn.keep === true
-            ? t("已保留：自动回收与自动转交都会跳过此连接。点击取消保留。")
-            : t("保留此连接：自动回收与自动转交都会跳过它（保留随连接走，转交后仍有效）。仅内存标记，插件重启后清空。")}
-          aria-label={conn.keep === true ? t(`取消保留 ${conn.name || conn.host}`) : t(`保留 ${conn.name || conn.host}`)}
+          className={`dsh-ssh-fleet-tab-more${conn.keep === true ? " dsh-ssh-fleet-tab-more-kept" : ""}`}
+          style={panelStyles.tabMoreBtn}
+          data-dsh-ssh-fleet-more="true"
+          // v0.8.1: the keep anchor moves from the old text button to this
+          // key; the value contract ("true" / "false") is unchanged.
           data-dsh-ssh-fleet-keep={conn.keep === true ? "true" : "false"}
+          aria-haspopup="menu"
+          aria-expanded={actionsOpen}
+          aria-label={conn.keep === true ? t("连接操作，已保留") : t("连接操作")}
+          title={t("连接操作")}
+          onClick={(event) => { event.stopPropagation(); onActionsOpen(conn, event.currentTarget); }}
         >
-          {conn.keep === true ? t("已保留") : t("保留")}
-        </button>
-      )}
-      {onTransfer !== undefined && (
-        <button
-          type="button"
-          style={{ ...panelStyles.setDefaultBtn, ...(tone ? { color: "inherit", opacity: 0.85 } : {}) }}
-          onClick={() => onTransfer(conn.connectionId)}
-          title={t("把此连接的拥有权转交给另一个对话。转交后新拥有者获得全部能力；无主连接（操作者自建）也可转交。")}
-          aria-label={t(`转交 ${conn.name || conn.host} 的拥有权`)}
-          data-dsh-ssh-fleet-transfer="true"
-        >
-          {t("转交…")}
+          {/* Shape, not colour, says "kept": a pin replaces the three dots. */}
+          {conn.keep === true ? (
+            <svg data-dsh-ssh-fleet-keep-mark="true" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M6 2.5h4l-.8 4.2 2.5 2.3H4.3l2.5-2.3z" />
+              <path d="M8 9v4.5" />
+            </svg>
+          ) : (
+            <svg data-dsh-ssh-fleet-more-dots="true" width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <circle cx="3" cy="8" r="1.4" />
+              <circle cx="8" cy="8" r="1.4" />
+              <circle cx="13" cy="8" r="1.4" />
+            </svg>
+          )}
         </button>
       )}
       {!foreign && (
@@ -2387,6 +2593,7 @@ const panelStyles = {
     display: "flex",
     flexDirection: "column",
     overflow: "hidden",
+    position: "relative",
     background: "var(--dsh-ssh-fleet-bg, #101418)",
     fontFamily: "var(--dsw-font-family, system-ui, sans-serif)",
     color: "var(--dsh-ssh-fleet-text, #d7dbe2)"
@@ -2433,7 +2640,7 @@ const panelStyles = {
     color: "var(--dsh-ssh-fleet-muted, #8b93a1)",
     overflow: "hidden",
     flex: "none",
-    maxWidth: 190
+    maxWidth: 224
   },
   serverTabActive: {
     background: "var(--dsh-ssh-fleet-bg, #101418)",
@@ -2542,11 +2749,14 @@ const panelStyles = {
    * the gentle revocation drains — the badge shows for the permission's whole
    * life so the operator always sees who is on their connection. */
   borrowerBadge: {
-    display: "inline-flex",
-    alignItems: "center",
-    flex: "none",
+    display: "inline-block",
+    flex: "0 1 auto",
     marginRight: 2,
     padding: "1px 5px",
+    minWidth: 24,
+    maxWidth: 96,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
     borderRadius: 999,
     fontSize: 10,
     lineHeight: "14px",
@@ -2562,11 +2772,14 @@ const panelStyles = {
     color: "#8b93a1"
   },
   queueBadge: {
-    display: "inline-flex",
-    alignItems: "center",
-    flex: "none",
+    display: "inline-block",
+    flex: "0 1 auto",
     marginRight: 2,
     padding: "1px 5px",
+    minWidth: 20,
+    maxWidth: 72,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
     borderRadius: 999,
     fontSize: 10,
     lineHeight: "14px",
@@ -2576,23 +2789,41 @@ const panelStyles = {
     cursor: "default",
     whiteSpace: "nowrap"
   },
-  setDefaultBtn: {
+  /** v0.8.1: the ⋯ key of a server tab. Geometry only — the fill (including
+   * the kept wash) lives in the .dsh-ssh-fleet-tab-more class so :hover can
+   * override it; an inline background would win over the class. */
+  tabMoreBtn: {
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
     flex: "none",
+    width: 18,
     height: 18,
     marginRight: 2,
-    padding: "0 6px",
+    padding: 0,
     borderRadius: 4,
     border: "1px solid transparent",
-    background: "transparent",
-    color: "var(--dsh-ssh-fleet-muted, #8b93a1)",
-    cursor: "pointer",
-    fontSize: 11,
-    lineHeight: "16px",
-    whiteSpace: "nowrap"
+    color: "inherit",
+    cursor: "pointer"
   },
+  /** v0.8.1: the tab action menu. Position (left/top/maxHeight) is supplied
+   * inline by TabActionsMenu; it follows the host theme via the same dsw
+   * tokens as the policy menu. */
+  tabActionsMenu: {
+    position: "absolute",
+    zIndex: 900,
+    width: 240,
+    overflowY: "auto",
+    background: "var(--dsw-alias-bg-layer-3, #181c22)",
+    border: "1px solid var(--dsw-alias-border-l3, rgba(127,127,127,.35))",
+    borderRadius: 8,
+    boxShadow: "0 12px 32px rgba(0,0,0,.28)",
+    padding: 6,
+    display: "flex",
+    flexDirection: "column",
+    gap: 2
+  },
+  // 68px box = 52px of visible name + 16px padding (a <button> is border-box in every browser), so a squeezed tab still reads ~6 characters before the ellipsis.
   serverTabLabel: {
     background: "transparent",
     border: "none",
@@ -2604,7 +2835,7 @@ const panelStyles = {
     textOverflow: "ellipsis",
     whiteSpace: "nowrap",
     flex: 1,
-    minWidth: 0,
+    minWidth: 68,
     textAlign: "left"
   },
   serverTabClose: {
@@ -2614,6 +2845,7 @@ const panelStyles = {
     fontSize: 14,
     lineHeight: 1,
     padding: "0 7px 0 2px",
+    flex: "none",
     cursor: "pointer",
     opacity: 0.8
   },

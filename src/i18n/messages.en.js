@@ -212,8 +212,6 @@ export const en = {
   "由对话「${conn.ownerTitle}」建立，是其默认连接。": "Opened by the conversation “${conn.ownerTitle}”; it is that agent's default connection.",
   "对话「${agentTitle}」": "The conversation “${agentTitle}”",
   "由 Agent（${conn.owner}）建立，是其默认连接。": "Opened by agent ${conn.owner}; it is that agent's default connection.",
-  "由对话「${conn.ownerTitle}」建立": "Opened by the conversation “${conn.ownerTitle}”",
-  "由 Agent ${conn.owner} 建立": "Opened by agent ${conn.owner}",
   "跳转到建立此连接的对话": "Jump to the conversation that opened this connection",
   "显示建立此连接的对话": "Show the conversation that opened this connection",
   "跳转到对话失败：${error}": "Could not open the conversation: ${error}",
@@ -1176,5 +1174,8 @@ export const en = {
   // ── v0.8.1: server-tab action menu ──
   "连接操作": "Connection actions",
   "连接操作，已保留": "Connection actions, kept",
-  "取消保留": "Remove keep"
+  "取消保留": "Remove keep",
+  // ── v0.8.1: own-tab tooltip for a connection opened below the root ──
+  "由本对话的分支「${conn.ownerTitle}」建立，是其默认连接。": "Opened by this conversation's branch 「${conn.ownerTitle}」; it is that branch's default connection.",
+  "由本对话的子代理（${conn.owner}）建立，是其默认连接。": "Opened by this conversation's sub-agent (${conn.owner}); it is that sub-agent's default connection."
 };

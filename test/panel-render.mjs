@@ -274,6 +274,29 @@ try {
       assert.equal(row.querySelector("[data-dsh-ssh-fleet-agent-owner]").getAttribute("title"), "由 Agent（agent-00000001）建立，是其默认连接。", "the fallback tooltip is shortened too");
       await act(async () => root.unmount());
     }
+    // v0.8.1: a connection opened by a conversation BELOW this one (a forked
+    // session or a sub-agent) reads as own here; the tooltip must say so
+    // instead of naming the lower conversation as if it were someone else's.
+    {
+      const { row } = await mount({ conn: { ...base, connectionId: "conn-branch", ownerKey: "session-cccc0003-0000-4000-8000-000000000003" }, tone: "own", ownerAction: "jump" });
+      const badge = row.querySelector("[data-dsh-ssh-fleet-agent-owner='agent-00000001']");
+      assert.equal(badge.tagName, "SPAN", "a branch-opened connection is still an image on its root's tab");
+      assert.equal(badge.getAttribute("title"), "由本对话的分支「舆情分析」建立，是其默认连接。", "own + opened below the root: the tooltip names it as this conversation's branch");
+      assert.equal(badge.getAttribute("aria-label"), badge.getAttribute("title"), "assistive tech hears the same sentence as the tooltip");
+      await act(async () => root.unmount());
+    }
+    {
+      const { row } = await mount({ conn: { ...base, connectionId: "conn-subagent", ownerTitle: undefined, ownerKey: "session-cccc0003-0000-4000-8000-000000000003" }, tone: "own", ownerAction: "note" });
+      assert.equal(row.querySelector("[data-dsh-ssh-fleet-agent-owner]").getAttribute("title"), "由本对话的子代理（agent-00000001）建立，是其默认连接。", "an untitled lower conversation is called a sub-agent");
+      await act(async () => root.unmount());
+    }
+    {
+      // another conversation's connection keeps the v0.7.3 wording, even when
+      // its owner sits below that conversation's root
+      const { row } = await mount({ conn: { ...base, connectionId: "conn-other2", owner: "agent-00000002", ownerRootKey: "session-bbbb0002" }, tone: "other", ownerAction: "jump" });
+      assert.equal(row.querySelector("[data-dsh-ssh-fleet-agent-owner='agent-00000002']").getAttribute("title"), "由对话「舆情分析」建立，是其默认连接。", "another conversation's connection: wording unchanged");
+      await act(async () => root.unmount());
+    }
     // read-only tab: no close, opens here on click, keeps 设默认
     {
       const { row, calls } = await mount({ conn: { ...base, connectionId: "conn-foreign" }, tone: "other", ownerAction: "jump", foreign: true });

@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="GitHub license" src="https://img.shields.io/github/license/ciskonc/dsh-ssh-fleet"></a>
- <img alt="version" src="https://img.shields.io/badge/version-0.8.0-blue">
+ <img alt="version" src="https://img.shields.io/badge/version-0.8.1-blue">
   <a href="https://github.com/ciskonc/dsh-ssh-fleet"><img alt="GitHub last commit" src="https://img.shields.io/github/last-commit/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/issues"><img alt="GitHub issues" src="https://img.shields.io/github/issues/ciskonc/dsh-ssh-fleet"></a>
   <a href="https://github.com/ciskonc/dsh-ssh-fleet/graphs/contributors"><img alt="GitHub contributors" src="https://img.shields.io/github/contributors/ciskonc/dsh-ssh-fleet"></a>
@@ -285,7 +285,7 @@ Agent 发出的命令碰到下面 8 类收不回来的操作时不会直接跑�
 
 **Agent 说它没有连接，或者连不上我要的那台服务器。**
 
-默认它不能动你保存过的服务器。到 **设置 → SSH 资源 → AI 命令执行策略** 打开「AI 自动连接」，再说出服务器名字让它连。不想开这个开关，就在右侧面板手动连上，点这条连接上的「设默认」，选一个对话，之后这个对话里的 Agent 都走这条连接。
+默认它不能动你保存过的服务器。到 **设置 → SSH 资源 → AI 命令执行策略** 打开「AI 自动连接」，再说出服务器名字让它连。不想开这个开关，就在右侧面板手动连上，点这条连接标签上的「⋯」，再点「设默认」，选一个对话，之后这个对话里的 Agent 都走这条连接。
 
 **Agent 要用另一个对话的连接，停住不动了。**
 
@@ -336,8 +336,8 @@ Agent 发出的命令碰到下面 8 类收不回来的操作时不会直接跑�
 
 | 插件版本 | 实测 DSH 版本 | 说明 |
 | --- | --- | --- |
-| 0.8.0 | 0.2.2-rc.5、0.3.0-rc.1 | 当前版本 |
-| 0.7.7、0.7.6、0.7.5、0.7.4、0.7.3、0.7.2 | 0.2.2-rc.5、0.3.0-rc.1 | 上一版本 |
+| 0.8.1 | 0.2.2-rc.5、0.3.0-rc.1 | 当前版本 |
+| 0.8.0、0.7.7、0.7.6、0.7.5、0.7.4、0.7.3、0.7.2 | 0.2.2-rc.5、0.3.0-rc.1 | 上一版本 |
 | 0.6.4、0.7.0 | 0.2.2-rc.5 | 更早的可用版本 |
 | 0.6.0–0.6.3 | — | 别用：读终端输出每次都失败，连接被借用时列连接也整次失败 |
 

@@ -286,6 +286,30 @@ export function foreignPaneConnections(connections, viewId) {
 }
 
 /**
+ * v0.8.2: the server strip's rows in ONE stable order — the host list's —
+ * instead of "members first, read-only tabs after". Clicking a read-only tab
+ * makes it a member (openInView); under the two-block layout that moved it
+ * from the end of the strip to the end of the member block, so the tab the
+ * operator had just clicked jumped to another row. Membership now decides
+ * only how a row looks and behaves (dashed edge, no ×), never where it sits.
+ *
+ * `memberIds` / `readableIds` are the ids of the two already-filtered row
+ * lists; both are order-preserving subsets of `connections`, so walking
+ * `connections` once yields their union in the host's order.
+ */
+export function stripRows(connections, memberIds, readableIds) {
+  const members = new Set(memberIds);
+  const readable = new Set(readableIds);
+  const rows = [];
+  for (const connection of connections) {
+    const id = connection.connectionId;
+    if (members.has(id)) rows.push({ connection, foreign: false });
+    else if (readable.has(id)) rows.push({ connection, foreign: true });
+  }
+  return rows;
+}
+
+/**
  * Revision of the pane→session bindings. A pane subscribes to it beside its
  * own view snapshot, which is identity-stable and would not re-render when
  * another pane's binding changes what this pane's read-only set is.

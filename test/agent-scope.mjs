@@ -579,7 +579,7 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   assert.doesNotMatch(panel, /isAgentTarget/, "no badge is derived from the viewing pointer any more");
   // Scope the next check to the server-tab block only: the viewing pointer is
   // still legitimately read elsewhere in the panel (e.g. to avoid a no-op switch).
-  const tabsStart = panel.indexOf("{paneConnections.map((conn) => {");
+  const tabsStart = panel.indexOf('role="tablist"');
   const tabsEnd = panel.indexOf("</div>", panel.indexOf("serverTabClose", tabsStart));
   const tabsBlock = panel.slice(tabsStart, tabsEnd);
   assert.ok(tabsStart > 0 && tabsEnd > tabsStart, "the server-tab block was located");

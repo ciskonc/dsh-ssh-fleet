@@ -4,6 +4,7 @@
 // survive that remount, a genuinely new pane must start empty, and the last
 // pane to close a server must be the one that disconnects it.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   adoptIntoView,
   anyViewShowsConnections,
@@ -312,4 +313,39 @@ assert.deepEqual(viewSession("tab-left").connectionIds, []);
   forgetView("pane-h");
   assert.equal(isForeignHiddenInView("pane-h", "foreign"), false, "forgetView drops the hide set");
   resetPaneSessions();
+}
+
+// ── v0.8.2: the strip's rows keep the host list's order ─────────────────────
+// The strip used to be two blocks — members first, read-only tabs after —
+// so clicking a read-only tab (which makes it a member) moved it to the end
+// of the member block and the tab jumped to another row. What must hold:
+//   - rows come out in the host list's order, members and read-only interleaved;
+//   - turning a read-only row into a member changes its flag, never its place;
+//   - connections in neither list are absent; nothing listed → no rows.
+{
+  const { stripRows } = await import("../src/client/pane-selection.js");
+  const row = (connectionId) => ({ connectionId, connected: true });
+  const connections = [row("A"), row("B"), row("C"), row("D"), row("E")];
+
+  let rows = stripRows(connections, ["A", "C"], ["B", "D"]);
+  assert.deepEqual(rows.map(({ connection, foreign }) => `${connection.connectionId}:${foreign ? "ro" : "member"}`),
+    ["A:member", "B:ro", "C:member", "D:ro"],
+    "rows follow the host list's order with members and read-only interleaved (not members first)");
+
+  // the click that used to move the tab: B becomes a member
+  rows = stripRows(connections, ["A", "C", "B"], ["D"]);
+  assert.deepEqual(rows.map(({ connection }) => connection.connectionId), ["A", "B", "C", "D"],
+    "a read-only tab that became a member stays exactly where it was");
+  assert.equal(rows[1].foreign, false, "and is no longer read-only");
+
+  assert.deepEqual(stripRows(connections, [], []), [], "nothing member, nothing readable → no rows");
+  assert.deepEqual(stripRows([], ["A"], ["B"]), [], "no host connections → no rows");
+
+  const panel = readFileSync(new URL("../src/client/SshPanel.jsx", import.meta.url), "utf8");
+  assert.match(panel, /stripRows\(\s*ui\.connections,\s*paneConnections\.map/, "the strip renders stripRows over the host list");
+  assert.equal((panel.match(/\{foreignConnections\.map\(\(/g) ?? []).length, 0, "the read-only block is gone — no second map after the members");
+  const stripStart = panel.indexOf('role="tablist"');
+  const stripEnd = panel.indexOf("</div>", panel.indexOf("onAuxClose={foreign ? hideForeignTab : closePaneTab}", stripStart));
+  const stripBlock = panel.slice(stripStart, stripEnd);
+  assert.match(stripBlock, /key=\{conn\.connectionId\}/, "every strip row carries a stable key");
 }

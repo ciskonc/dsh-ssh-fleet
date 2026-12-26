@@ -140,6 +140,13 @@ const { Client } = ssh2;
 
 const RECONNECT_BASE_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30000;
+// A local tunnel whose transport is gone keeps accepting but every accept's
+// forwardOut fails — a half-dead port that invites callers to hunt down the
+// "process holding the port" (which IS this host process, since ssh2 tunnels
+// are in-process). After this many consecutive rejections the listener shuts
+// itself down so the port is released honestly instead of lingering (#20261226
+// crash: an agent traced the half-dead port to the DSH pid and killed it).
+const TUNNEL_FORWARD_FAILURE_LIMIT = 3;
 // v0.8.0 step 3a: the reconcile backstop + idle-reclaim sweep cadence (design
 // §2.1/§2.4: 30s). Unref'd and effect-owned, so it never holds the process.
 const RECLAIM_SWEEP_INTERVAL_MS = 30_000;
@@ -2729,7 +2736,7 @@ export default class SshOpsService extends TypertRemoteService {
    * only the tcp-connection bridge is detached. DB tunnel listeners live in
    * DbOpsManager rather than conn.tunnels and need the same lifecycle.
    */
-  closeConnectionTunnels(conn) {
+  closeConnectionTunnels(conn, { keepRecords = false } = {}) {
     for (const tunnel of conn.tunnels.values()) {
       tunnel.active = false;
       if (tunnel.bridgeInfo?.bridge) {
@@ -2741,8 +2748,18 @@ export default class SshOpsService extends TypertRemoteService {
         // listeners — that throws and kills the host (#32).
         try { tunnel.server.on("error", () => {}); } catch {}
       }
+      if (keepRecords) {
+        // Transport loss keeps the entries (paused) so the auto-reconnect can
+        // rebuild local/dynamic listeners and re-arm remote bridges — the
+        // operator's tunnels survive a network blip instead of silently
+        // vanishing into a manual rebuild cycle.
+        tunnel.server = null;
+        tunnel.bridgeInfo = null;
+        tunnel.forwardFailures = 0;
+        tunnel.lastForwardError = null;
+      }
     }
-    conn.tunnels.clear();
+    if (!keepRecords) conn.tunnels.clear();
     try { this.dbOps?.closeForSshConnection?.(conn.id); } catch {}
   }
 
@@ -2784,7 +2801,7 @@ export default class SshOpsService extends TypertRemoteService {
       this.sessions.delete(sessionId);
     }
     record.sessions.clear();
-    this.closeConnectionTunnels(record);
+    this.closeConnectionTunnels(record, { keepRecords: true });
     // Step two F: with the transport gone, suspended borrow calls stop
     // waiting (their pending cards are withdrawn — nobody approves a borrow
     // of a dead connection) and a held write lease is torn down so parked
@@ -2845,6 +2862,26 @@ export default class SshOpsService extends TypertRemoteService {
             record.client.prependListener("tcp connection", tunnel.bridgeInfo.bridge);
           }
           tunnel.active = true;
+        }
+        // Local/dynamic listeners died with the old transport: rebuild them
+        // on the restored connection instead of leaving either a dead entry
+        // or a half-dead port that invites a port-holder hunt (the holder is
+        // THIS process — killing it kills DSH). A busy port (TIME_WAIT or a
+        // manual placeholder) surfaces as a degradedReason, never a crash.
+        for (const tunnel of record.tunnels.values()) {
+          if (tunnel.kind === "local") {
+            this.recreateLocalTunnelListener(record, tunnel).catch((error) => {
+              tunnel.active = false;
+              tunnel.degradedReason = t(`重连后重建本地监听失败（端口 ${tunnel.bindPort} 可能仍被占用，等其释放后重新 tunnel_start）：${error.message}`);
+              try { console.warn(`[dsh-ssh-fleet] tunnel ${tunnel.id} listener rebuild failed: ${error.message}`); } catch {}
+            });
+          } else if (tunnel.kind === "dynamic") {
+            this.recreateDynamicTunnelListener(record, tunnel).catch((error) => {
+              tunnel.active = false;
+              tunnel.degradedReason = t(`重连后重建 SOCKS5 监听失败（端口 ${tunnel.bindPort}）：${error.message}`);
+              try { console.warn(`[dsh-ssh-fleet] tunnel ${tunnel.id} listener rebuild failed: ${error.message}`); } catch {}
+            });
+          }
         }
         const waiters = record.reconnectWaiters.splice(0);
         for (const waiter of waiters) waiter(true);
@@ -7592,40 +7629,26 @@ export default class SshOpsService extends TypertRemoteService {
     const bindAddr = request.bindAddr ?? "127.0.0.1";
     const bindPort = request.bindPort ?? 0;
     const net = await import("node:net");
+    // The tunnel record is created before the server so the accept callback
+    // can track forward failures on it (degraded-tunnel self-shutdown below).
+    const tunnelRecord = {
+      id: tunnelId,
+      kind: "local",
+      bindAddr,
+      bindPort,
+      remoteHost: request.remoteHost,
+      remotePort: request.remotePort,
+      // Who opened it (0.6.4): a completed revocation closes the tunnels
+      // its borrower opened; the panel's own tunnels carry null.
+      openedByAgent: isAgentKey(request.agentKey) ? request.agentKey : null,
+      server: null,
+      active: true,
+      forwardFailures: 0,
+      lastForwardError: null,
+      degradedReason: null
+    };
     try {
-      const server = net.createServer((socket) => {
-        // A late accept after the transport died must only cost this socket,
-        // never the host process. Two guards:
-        // 1. ssh2's forwardOut THROWS synchronously ('Not connected') when the
-        //    underlying socket is gone instead of reporting through the
-        //    callback — uncaught, that throw escapes this event callback and
-        //    crashes DSH (#32). The lifecycle paths now close the listener,
-        //    but accepts already in flight when a connection drops can still
-        //    race in here, so every call site catches.
-        // 2. pipe() installs no error handlers: an 'error' event with zero
-        //    listeners throws (ECONNRESET from a reset local client is the
-        //    classic Windows case, #32). Each side tears the other down.
-        if (conn.dead || conn.closing) {
-          socket.destroy();
-          return;
-        }
-        try {
-          conn.client.forwardOut(bindAddr, bindPort, request.remoteHost, request.remotePort, (error, channel) => {
-            // A channel arriving for a socket that is already gone is
-            // discarded instead of piped into a dead object.
-            if (error || socket.destroyed) {
-              socket.destroy();
-              channel?.destroy?.();
-              return;
-            }
-            channel.on("error", () => socket.destroy());
-            socket.on("error", () => channel.destroy());
-            socket.pipe(channel).pipe(socket);
-          });
-        } catch {
-          socket.destroy();
-        }
-      });
+      const server = net.createServer((socket) => this.localTunnelAccept(conn, tunnelRecord, bindAddr, bindPort, request.remoteHost, request.remotePort, socket));
       await new Promise((resolve, reject) => {
         server.once("error", reject);
         server.listen(bindPort, bindAddr, () => resolve());
@@ -7635,19 +7658,9 @@ export default class SshOpsService extends TypertRemoteService {
       server.on("error", () => {});
       const address = server.address();
       const actualPort = typeof address === "object" && address !== null ? address.port : bindPort;
-      conn.tunnels.set(tunnelId, {
-        id: tunnelId,
-        kind: "local",
-        bindAddr,
-        bindPort: actualPort,
-        remoteHost: request.remoteHost,
-        remotePort: request.remotePort,
-        // Who opened it (0.6.4): a completed revocation closes the tunnels
-        // its borrower opened; the panel's own tunnels carry null.
-        openedByAgent: isAgentKey(request.agentKey) ? request.agentKey : null,
-        server,
-        active: true
-      });
+      tunnelRecord.bindPort = actualPort;
+      tunnelRecord.server = server;
+      conn.tunnels.set(tunnelId, tunnelRecord);
       return {
         ok: true,
         value: {
@@ -7656,7 +7669,12 @@ export default class SshOpsService extends TypertRemoteService {
           bindAddr,
           bindPort: actualPort,
           remoteHost: request.remoteHost,
-          remotePort: request.remotePort
+          remotePort: request.remotePort,
+          // The listener belongs to THIS process (ssh2 tunnels are in-process).
+          // Agents tracing a half-dead port have killed this pid believing it
+          // a leftover ssh.exe — that kills the whole DSH host. Say it loud.
+          listenerPid: process.pid,
+          listenerNote: t(`本地监听由 DSH 主进程（pid ${process.pid}）持有——这是正常现象，绝不要 Stop-Process/kill 该 pid（等于终止整个 DSH）。隧道异常请用 tunnel_stop 释放，连接丢失后 fleet 会自动重建监听。`)
         }
       };
     } catch (error) {
@@ -7776,10 +7794,139 @@ export default class SshOpsService extends TypertRemoteService {
       record.bindPort = typeof address === "object" && address !== null ? address.port : bindPort;
       record.server = server;
       conn.tunnels.set(tunnelId, record);
-      return { ok: true, value: { tunnelId, kind: "dynamic", bindAddr, bindPort: record.bindPort } };
+      return { ok: true, value: { tunnelId, kind: "dynamic", bindAddr, bindPort: record.bindPort, listenerPid: process.pid, listenerNote: t(`本地监听由 DSH 主进程（pid ${process.pid}）持有——绝不要 kill 该 pid（等于终止整个 DSH）。`) } };
     } catch (error) {
       return { ok: false, error: fail("tunnel-start-failed", error.message) };
     }
+  }
+
+  /**
+   * Shared accept handler for local tunnels (tunnelStartLocal and the
+   * post-reconnect listener rebuild): one late accept after the transport
+   * died must only cost this socket, never the host process. Two guards:
+   * 1. ssh2's forwardOut THROWS synchronously ('Not connected') when the
+   *    underlying socket is gone instead of reporting through the callback —
+   *    uncaught, that throw escapes this event callback and crashes DSH
+   *    (#32). The lifecycle paths now close the listener, but accepts already
+   *    in flight when a connection drops can still race in here, so every
+   *    call site catches.
+   * 2. pipe() installs no error handlers: an 'error' event with zero
+   *    listeners throws (ECONNRESET from a reset local client is the classic
+   *    Windows case, #32). Each side tears the other down.
+   *
+   * Degraded-tunnel self-shutdown: when the transport is gone (or the server
+   * refuses forwarding, e.g. AllowTcpForwarding no), every accept fails and
+   * the port lingers as a half-dead listener. Callers then hunt for "the
+   * process holding the port" — which is THIS host process, and killing it
+   * kills DSH. After TUNNEL_FORWARD_FAILURE_LIMIT consecutive rejections the
+   * listener closes itself, the port is released, and the reason is recorded
+   * for tunnel_list to surface.
+   */
+  localTunnelAccept(conn, record, bindAddr, bindPort, remoteHost, remotePort, socket) {
+    if (conn.dead || conn.closing) {
+      socket.destroy();
+      return;
+    }
+    const noteFailure = (message) => {
+      record.forwardFailures = (record.forwardFailures ?? 0) + 1;
+      record.lastForwardError = message;
+      if (record.forwardFailures >= TUNNEL_FORWARD_FAILURE_LIMIT && record.server) {
+        record.degradedReason = t(`数据面连续 ${record.forwardFailures} 次转发失败，监听已自动关闭以免留下半死端口。最后一次失败：${message}`);
+        record.active = false;
+        this.log(`SSH tunnel ${record.id} (${record.bindAddr}:${record.bindPort} -> ${remoteHost}:${remotePort}) degraded: ${message} — shutting down its listener.`);
+        try { record.server.close(() => {}); } catch {}
+      }
+    };
+    try {
+      conn.client.forwardOut(bindAddr, bindPort, remoteHost, remotePort, (error, channel) => {
+        // A channel arriving for a socket that is already gone is
+        // discarded instead of piped into a dead object.
+        if (error || socket.destroyed) {
+          socket.destroy();
+          channel?.destroy?.();
+          if (error) noteFailure(error.message);
+          return;
+        }
+        record.forwardFailures = 0;
+        record.lastForwardError = null;
+        channel.on("error", () => socket.destroy());
+        socket.on("error", () => channel.destroy());
+        socket.pipe(channel).pipe(socket);
+      });
+    } catch (error) {
+      socket.destroy();
+      noteFailure(`transport already closed (synchronous throw: ${error.message})`);
+    }
+  }
+
+  /**
+   * Recreate the listener of a local tunnel after the transport came back.
+   * Transport loss closed the old server (closeConnectionTunnels); without
+   * this the tunnel entry stays active=true with no port — or worse, an
+   * operator re-running tunnel_start hits the old entry. A port still parked
+   * in TIME_WAIT is owned by the OS, not by any process we may touch: an
+   * EADDRINUSE surfaces honestly as a degradedReason instead of anyone
+   * killing the holder process (which would be DSH itself).
+   */
+  async recreateLocalTunnelListener(conn, tunnel) {
+    if (tunnel.server) {
+      try { tunnel.server.close(() => {}); } catch {}
+      tunnel.server = null;
+    }
+    const net = await import("node:net");
+    const server = net.createServer((socket) => this.localTunnelAccept(conn, tunnel, tunnel.bindAddr, tunnel.bindPort, tunnel.remoteHost, tunnel.remotePort, socket));
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(tunnel.bindPort, tunnel.bindAddr, () => resolve());
+    });
+    server.on("error", () => {});
+    const address = server.address();
+    tunnel.bindPort = typeof address === "object" && address !== null ? address.port : tunnel.bindPort;
+    tunnel.server = server;
+    tunnel.active = true;
+    tunnel.forwardFailures = 0;
+    tunnel.lastForwardError = null;
+    tunnel.degradedReason = null;
+    this.log(`SSH tunnel ${tunnel.id} (${tunnel.bindAddr}:${tunnel.bindPort} -> ${tunnel.remoteHost}:${tunnel.remotePort}) listener rebuilt after reconnect.`);
+  }
+
+  /**
+   * Recreate the listener of a dynamic (SOCKS5) tunnel after the transport
+   * came back — same rationale as recreateLocalTunnelListener.
+   */
+  async recreateDynamicTunnelListener(conn, tunnel) {
+    if (tunnel.server) {
+      try { tunnel.server.close(() => {}); } catch {}
+      tunnel.server = null;
+    }
+    const net = await import("node:net");
+    const fresh = { id: tunnel.id, kind: "dynamic", bindAddr: tunnel.bindAddr, bindPort: tunnel.bindPort, active: true, connections: 0, openedByAgent: tunnel.openedByAgent ?? null };
+    const server = net.createServer((socket) => {
+      fresh.connections += 1;
+      attachSocks5(socket, {
+        // forwardOut throws synchronously ('Not connected') once the
+        // transport is gone (#32); routed through the callback it becomes
+        // an ordinary SOCKS failure reply instead of a host crash.
+        forwardOut: (host, port, callback) => {
+          try {
+            conn.client.forwardOut("127.0.0.1", 0, host, port, callback);
+          } catch (error) {
+            callback(error);
+          }
+        },
+        onClose: () => { fresh.connections = Math.max(0, fresh.connections - 1); }
+      });
+    });
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(tunnel.bindPort, tunnel.bindAddr, () => resolve());
+    });
+    server.on("error", () => {});
+    const address = server.address();
+    fresh.bindPort = typeof address === "object" && address !== null ? address.port : tunnel.bindPort;
+    fresh.server = server;
+    // Same tunnel id, swapped internals — callers holding the id keep working.
+    conn.tunnels.set(tunnel.id, fresh);
   }
 
   async tunnelStop(request) {
@@ -7841,6 +7988,16 @@ export default class SshOpsService extends TypertRemoteService {
       if (t.targetHost !== undefined) entry.targetHost = t.targetHost;
       if (t.targetPort !== undefined) entry.targetPort = t.targetPort;
       if (t.connections !== undefined) entry.connections = t.connections;
+      // Listener ownership + data-plane health: the listener belongs to this
+      // DSH host process, and agents have killed that pid tracing a half-dead
+      // port. Surface the pid and any degraded state so callers can react to
+      // the tunnel instead of to the process table.
+      if (t.kind === "local" || t.kind === "dynamic") entry.listenerPid = process.pid;
+      // Health fields are emitted only when meaningful (the host schema
+      // validator accepts plain types only — no null unions).
+      if (t.forwardFailures) entry.forwardFailures = t.forwardFailures;
+      if (t.lastForwardError) entry.lastForwardError = t.lastForwardError;
+      if (t.degradedReason) entry.degradedReason = t.degradedReason;
       return entry;
     });
     return { ok: true, value: { tunnels } };

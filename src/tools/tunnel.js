@@ -24,6 +24,9 @@ export function registerTunnelTools(ctx, service) {
       // The three kinds return different shapes: local/remote always carry the
       // remote endpoint they forward to, while dynamic carries none — a SOCKS5
       // proxy has no fixed destination, the client picks one per CONNECT.
+      // local/dynamic also carry listenerPid/listenerNote: the listener lives
+      // in the DSH host process, and agents tracing a half-dead port have
+      // killed that pid believing it a leftover ssh.exe — that kills DSH.
       schema: {
         oneOf: [
           {
@@ -33,7 +36,9 @@ export function registerTunnelTools(ctx, service) {
               tunnelId: { type: "string", required: true },
               kind: { type: "string", const: "dynamic", required: true },
               bindAddr: { type: "string", required: true },
-              bindPort: { type: "number", required: true }
+              bindPort: { type: "number", required: true },
+              listenerPid: { type: "number" },
+              listenerNote: { type: "string" }
             }
           },
           {
@@ -45,7 +50,9 @@ export function registerTunnelTools(ctx, service) {
               bindAddr: { type: "string", required: true },
               bindPort: { type: "number", required: true },
               remoteHost: { type: "string", required: true },
-              remotePort: { type: "number", required: true }
+              remotePort: { type: "number", required: true },
+              listenerPid: { type: "number" },
+              listenerNote: { type: "string" }
             }
           },
           {
@@ -70,7 +77,11 @@ export function registerTunnelTools(ctx, service) {
           : value.kind === "local"
             ? `Tunnel started: ${value.bindAddr}:${value.bindPort} -> ${value.remoteHost}:${value.remotePort} (id: ${value.tunnelId})`
             : `Remote forward started: ${value.remoteHost}:${value.remotePort} -> ${value.bindAddr}:${value.bindPort} (id: ${value.tunnelId})`;
-        return [{ type: "text", text }];
+        // The ownership warning must reach the agent even if it only reads the
+        // rendered summary: the listener pid is this DSH process, and killing
+        // it has already taken DSH down once (2026-12-26 crash).
+        const note = value.listenerNote ? `\n⚠ ${value.listenerNote}` : "";
+        return [{ type: "text", text: text + note }];
       }
     },
     async execute(args, exec) {
@@ -113,6 +124,13 @@ export function registerTunnelTools(ctx, service) {
             targetPort: { type: "number" },
             // Dynamic records report their live client count.
             connections: { type: "number" },
+            // Local/dynamic listeners live in the DSH host process; health
+            // fields expose the degraded-tunnel self-shutdown state. Present
+            // only when non-null (the host validator rejects union types).
+            listenerPid: { type: "number" },
+            forwardFailures: { type: "number" },
+            lastForwardError: { type: "string" },
+            degradedReason: { type: "string" },
             active: { type: "boolean", required: true }
           } } }
         }
@@ -128,7 +146,8 @@ export function registerTunnelTools(ctx, service) {
               : "";
             return `dynamic(SOCKS5): ${t.bindAddr}:${t.bindPort}${active} (${t.tunnelId})`;
           }
-          return `${t.kind}: ${t.bindAddr}:${t.bindPort} -> ${t.remoteHost}:${t.remotePort} (${t.tunnelId})`;
+          const base = `${t.kind}: ${t.bindAddr}:${t.bindPort} -> ${t.remoteHost}:${t.remotePort} (${t.tunnelId})`;
+          return t.active === false && t.degradedReason ? `${base} — INACTIVE: ${t.degradedReason}` : base;
         }).join("\n") }];
       }
     },

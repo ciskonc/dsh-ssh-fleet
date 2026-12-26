@@ -980,7 +980,10 @@ export const tunnelStartDynamicResultSchema = resultSchema(
     tunnelId: z.string(),
     kind: z.literal("dynamic"),
     bindAddr: z.string(),
-    bindPort: z.number()
+    bindPort: z.number(),
+    /** The in-process listener lives in the DSH host process — killing that pid kills DSH. */
+    listenerPid: z.number().int().optional(),
+    listenerNote: z.string().optional()
   })
 );
 
@@ -991,7 +994,10 @@ export const tunnelStartLocalResultSchema = resultSchema(
     bindAddr: z.string(),
     bindPort: z.number(),
     remoteHost: z.string(),
-    remotePort: z.number()
+    remotePort: z.number(),
+    /** The in-process listener lives in the DSH host process — killing that pid kills DSH. */
+    listenerPid: z.number().int().optional(),
+    listenerNote: z.string().optional()
   })
 );
 
@@ -1044,6 +1050,13 @@ export const tunnelListResultSchema = resultSchema(
       targetPort: z.number().optional(),
       /** Dynamic tunnels only: accepted client connections right now. */
       connections: z.number().int().nonnegative().optional(),
+      /** Local/dynamic tunnels: the in-process listener lives in the DSH host process. */
+      listenerPid: z.number().int().optional(),
+      /** Consecutive forwardOut rejections on this listener (0 after a success). */
+      forwardFailures: z.number().int().nonnegative().optional(),
+      lastForwardError: z.string().nullable().optional(),
+      /** Set when the listener shut itself down (or a rebuild failed): why the port is gone. */
+      degradedReason: z.string().nullable().optional(),
       active: z.boolean()
     }))
   })

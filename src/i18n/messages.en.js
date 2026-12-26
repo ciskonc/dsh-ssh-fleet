@@ -1177,5 +1177,11 @@ export const en = {
   "取消保留": "Remove keep",
   // ── v0.8.1: own-tab tooltip for a connection opened below the root ──
   "由本对话的分支「${conn.ownerTitle}」建立，是其默认连接。": "Opened by this conversation's branch 「${conn.ownerTitle}」; it is that branch's default connection.",
-  "由本对话的子代理（${conn.owner}）建立，是其默认连接。": "Opened by this conversation's sub-agent (${conn.owner}); it is that sub-agent's default connection."
+  "由本对话的子代理（${conn.owner}）建立，是其默认连接。": "Opened by this conversation's sub-agent (${conn.owner}); it is that sub-agent's default connection.",
+  // ── tunnel listener ownership + degraded self-shutdown (2026-12-26 crash net) ──
+  "本地监听由 DSH 主进程（pid ${process.pid}）持有——这是正常现象，绝不要 Stop-Process/kill 该 pid（等于终止整个 DSH）。隧道异常请用 tunnel_stop 释放，连接丢失后 fleet 会自动重建监听。": "The local listener is held by the DSH host process (pid ${process.pid}) — that is normal. NEVER Stop-Process/kill that pid (it terminates the whole DSH). To release a broken tunnel use tunnel_stop; after a connection drop fleet rebuilds the listener automatically.",
+  "本地监听由 DSH 主进程（pid ${process.pid}）持有——绝不要 kill 该 pid（等于终止整个 DSH）。": "The local listener is held by the DSH host process (pid ${process.pid}) — never kill that pid (it terminates the whole DSH).",
+  "数据面连续 ${record.forwardFailures} 次转发失败，监听已自动关闭以免留下半死端口。最后一次失败：${message}": "Data plane failed ${record.forwardFailures} consecutive forwards; the listener shut itself down to avoid a half-dead port. Last failure: ${message}",
+  "重连后重建本地监听失败（端口 ${tunnel.bindPort} 可能仍被占用，等其释放后重新 tunnel_start）：${error.message}": "Listener rebuild after reconnect failed (port ${tunnel.bindPort} may still be occupied; wait for it to clear, then tunnel_start again): ${error.message}",
+  "重连后重建 SOCKS5 监听失败（端口 ${tunnel.bindPort}）：${error.message}": "SOCKS5 listener rebuild after reconnect failed (port ${tunnel.bindPort}): ${error.message}"
 };

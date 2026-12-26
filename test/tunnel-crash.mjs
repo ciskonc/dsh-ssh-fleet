@@ -169,7 +169,14 @@ try {
 
   service.handleTransportLoss(conn, client, null);
   assert.deepEqual(closed.sort(), ["dynamic", "local"], "transport loss closes every tunnel listener");
-  assert.equal(conn.tunnels.size, 0, "tunnel records are cleared");
+  // 2026-12-26 semantics change: records are KEPT (paused) so the auto-reconnect
+  // can rebuild the listeners; the half-dead-port crash chain traced a lingering
+  // port to the DSH host pid and killed it — paused records + rebuild fix that.
+  assert.equal(conn.tunnels.size, 2, "tunnel records are kept for the reconnect rebuild");
+  for (const tunnel of conn.tunnels.values()) {
+    assert.equal(tunnel.active, false, `${tunnel.id} is paused`);
+    assert.equal(tunnel.server, null, `${tunnel.id} server reference is dropped`);
+  }
   assert.deepEqual(dbClosed, ["c1"], "transport loss also retires DB tunnels routed through this SSH connection");
 
   conn.tunnels.set("t3", { id: "t3", kind: "local", active: true, server: fakeServer("local-2") });

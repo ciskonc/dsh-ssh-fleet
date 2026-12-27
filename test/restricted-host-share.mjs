@@ -203,7 +203,7 @@ test("restricted host: an unowned connection is borrowed without being taken ove
   assert.equal(connects, 0);
 });
 
-test("ordinary host: the agent still opens its own connection (decision 41)", async () => {
+test("ordinary host: the agent is asked to choose (decision 41 revised by W4)", async () => {
   const service = makeService({
     profile: { profileId: PROFILE_ID, name: "dev", host: HOST, port: 22, username: "deploy", singleSessionHost: false },
     connections: [liveConnection()]
@@ -217,10 +217,18 @@ test("ordinary host: the agent still opens its own connection (decision 41)", as
   service.connections.set("c2", liveConnection({ id: "c2" }));
   const result = await service.agentConnectProfile({ resource: "dev", agentKey: BORROWER });
   assert.equal(result.ok, true);
+  assert.equal(result.value.status, "choice_required", "an ordinary host with a live connection asks the agent to choose");
   assert.equal(result.value.shared, false);
-  assert.equal(result.value.reused, false);
-  assert.equal(result.value.borrowed, false, "a connection of its own needs no borrow");
-  assert.equal(connects, 1, "an ordinary host still gets a connection of its own");
+  assert.equal(connects, 0, "nothing is opened before the agent chose");
+  assert.equal(service.agentScope().ownerOf("c1"), OWNER, "the other agent's connection is untouched");
+
+  // The explicit "new" is the agent's own connection — no borrow needed.
+  const chosen = await service.agentConnectProfile({ resource: "dev", agentKey: BORROWER, choice: "new" });
+  assert.equal(chosen.ok, true);
+  assert.equal(chosen.value.shared, false);
+  assert.equal(chosen.value.reused, false);
+  assert.equal(chosen.value.borrowed, false, "a connection of its own needs no borrow");
+  assert.equal(connects, 1, "an ordinary host still gets a connection of its own once the agent asked for one");
 });
 
 test("detected but unconfirmed: the host is NOT shared yet", async () => {
@@ -238,6 +246,11 @@ test("detected but unconfirmed: the host is NOT shared yet", async () => {
   const result = await service.agentConnectProfile({ resource: "dev", agentKey: BORROWER });
   assert.equal(result.ok, true);
   assert.equal(result.value.shared, false, "an unconfirmed detection must not enable sharing");
+  assert.equal(result.value.status, "choice_required", "an unconfirmed detection is an ordinary host: the agent chooses");
+  assert.equal(connects, 0, "no connection is opened before the agent chose");
+  const chosen = await service.agentConnectProfile({ resource: "dev", agentKey: BORROWER, choice: "new" });
+  assert.equal(chosen.ok, true);
+  assert.equal(chosen.value.shared, false, "an unconfirmed detection must not enable sharing");
   assert.equal(connects, 1);
   assert.equal(service.restrictedHostVerdict(PROFILE_ID).pending, true);
 });

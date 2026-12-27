@@ -357,8 +357,9 @@ function connection(id, overrides = {}) {
   assert.equal(ambiguous.ok, false);
   assert.equal(ambiguous.error.code, "profile-ambiguous");
 
-  // Already-connected resource (someone else's live connection): the agent
-  // still opens its OWN connection; the live one is never reused or adopted.
+  // Already-connected resource (someone else's live connection): W4 revised
+  // decision 41 — the agent is ASKED first; nothing is opened, borrowed or
+  // adopted until it chooses.
   const reuseService = makeService({
     agentAutoConnect: true,
     connections: [["live-1", connection("live-1", { profileId: "33333333-3333-3333-3333-333333333333" })]]
@@ -373,17 +374,27 @@ function connection(id, overrides = {}) {
     return { ok: true, value: { connectionId: id, host: "10.1.0.1", port: 22, username: "root" } };
   };
   reuseService.openSession = async () => ({ ok: true, value: { sessionId: "s-own" } });
-  const reused = await reuseService.agentConnectProfile({ resource: "prod-1", agentKey: "agent-me" });
+  const asked = await reuseService.agentConnectProfile({ resource: "prod-1", agentKey: "agent-me" });
+  assert.equal(asked.ok, true);
+  assert.equal(asked.value.status, "choice_required", "the agent is asked before anything is opened");
+  assert.equal(asked.value.candidates[0].connectionId, "live-1");
+  assert.equal(asked.value.candidates[0].ownership, "other");
+  assert.equal(connectRequests.length, 0, "nothing was opened while the agent was being asked");
+  assert.equal(reuseService.agentScope().ownerOf("live-1"), "agent-other", "the other agent's connection is left alone");
+  assert.equal(reuseService.agentScope().defaultConnectionOf("agent-me"), undefined, "no default pointer while the agent is being asked");
+
+  // An explicit "new" opens the agent's own connection — the historical path.
+  const reused = await reuseService.agentConnectProfile({ resource: "prod-1", agentKey: "agent-me", choice: "new" });
   assert.equal(reused.ok, true);
   assert.equal(reused.value.connectionId, "own-1", "a brand-new connection, not the other agent's live one");
-  assert.equal(reused.value.reused, false, "reused is always false");
+  assert.equal(reused.value.reused, false);
   assert.equal(reused.value.terminalOpened, true, "the agent's own new connection gets its own terminal");
   assert.equal(connectRequests.every((request) => request.reuseExisting === false), true);
   assert.equal(reuseService.agentScope().ownerOf("live-1"), "agent-other", "the other agent's connection is left alone");
   assert.equal(reuseService.agentScope().defaultConnectionOf("agent-me"), "own-1");
   const firstReveal = reuseService.connections.get("own-1").agentRevealId;
   assert.equal(typeof firstReveal, "string", "the new connection becomes visible to the browser");
-  await reuseService.agentConnectProfile({ resource: "prod-1", agentKey: "agent-me" });
+  await reuseService.agentConnectProfile({ resource: "prod-1", agentKey: "agent-me", choice: "new" });
   assert.notEqual(reuseService.connections.get("own-2")?.agentRevealId, firstReveal, "a later agent request opens yet another connection with a fresh reveal token");
   assert.equal(reuseService.agentScope().defaultConnectionOf("agent-me"), "own-2", "the latest connection becomes the default");
 
@@ -519,8 +530,9 @@ function connection(id, overrides = {}) {
   assert.match(emptyRendered, /还没有任何 Agent 建立默认连接/);
 
   const connectValue = JSON.parse(JSON.stringify({
-    connectionId: "c1", profileId: "11111111-1111-1111-1111-111111111111", name: "dev",
-    host: "dev.example.test", port: 22, username: "deploy", reused: false, terminalOpened: true
+    status: "connected", connectionId: "c1", profileId: "11111111-1111-1111-1111-111111111111", name: "dev",
+    host: "dev.example.test", port: 22, username: "deploy", reused: false, terminalOpened: true,
+    outcome: "new", ownership: "self", owner: "you"
   }));
   assert.deepEqual(validateJsonSchemaValue(connectTool.output.schema, connectValue, "value"), []);
   assert.deepEqual(validateJsonSchemaValue(connectTool.output.schema, { ...connectValue, warning: "legacy fallback used" }, "value"), [], "the optional warning shape stays valid");
@@ -530,7 +542,9 @@ function connection(id, overrides = {}) {
   assert.match(connectRendered, /你的默认 SSH 连接/, "the result says the connection is the agent's own default");
   assert.match(listTool.description, /OWN default connection|own default/i, "ssh_list describes per-agent defaults");
   assert.match(connectTool.description, /single-session host|one login session/i, "ssh_connect_profile says a single-session host is shared instead of opened twice");
-  assert.match(connectTool.description, /each agent opens its own connection/i, "ssh_connect_profile keeps the per-agent connection on ordinary hosts");
+  assert.match(connectTool.description, /choice_required/, "ssh_connect_profile says it asks when the server already has a connection");
+  assert.match(connectTool.description, /choice: "new"|choice: \\"new\\"/, "ssh_connect_profile says how to ask for a new connection");
+  assert.doesNotMatch(connectTool.description, /each agent opens its own connection/i, "the old 'always opens its own' wording is gone (decision 41 revised)");
   assert.match(tools.find((tool) => tool.name === "ssh_connect").description, /YOUR default connection/i);
 }
 

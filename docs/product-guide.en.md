@@ -276,6 +276,9 @@ The interface automatically follows DSH's own language (Chinese / English), redr
 **The AI says it "cannot enumerate saved resources"?**
 Expected. Turn on **Settings → SSH Resources → AI command execution policy → AI auto-connect** before the AI can connect to saved servers by name.
 
+**The AI asks "new connection or reuse?" for a server that already has one**
+This is a new question, not a failure: that saved server already has a usable connection (the AI's own, another conversation's, or one you opened yourself), so the plugin does not open a second connection behind the AI's back. It lists the candidates and lets the AI pick explicitly — "new" (choice: "new") or "reuse" (choice: "reuse" plus the connection_id). Reusing another conversation's connection still needs your approval in the panel; reusing an unowned connection of your own needs no request.
+
 **The AI wanted to delete something and was blocked — but it is safe. What now?**
 Click "Approve" on the in-conversation confirmation yourself — simple deletions then go to the trash (recoverable); or release that category in the execution policy; or run it yourself in the terminal.
 

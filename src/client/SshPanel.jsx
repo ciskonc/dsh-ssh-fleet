@@ -1048,6 +1048,11 @@ function BorrowCard({ api }) {
         // it covers the whole terminal, and it carries the danger-matrix
         // authorization for the borrower's subagents. Say so on the card.
         const shared = entry.restricted === true;
+        // W4: an ordinary-host borrow may adopt an existing PHYSICAL
+        // connection, which shares that connection's terminal history with
+        // the borrower. Say so on the card (the operator must know before
+        // pressing 同意).
+        const sharedTerminal = entry.sharedTerminal === true;
         return (
           <div key={key} style={panelStyles.borrowRow}>
             <span style={panelStyles.borrowDigest} title={entry.commandDigest ?? ""}>
@@ -1066,6 +1071,11 @@ function BorrowCard({ api }) {
                 {t("③ 对方可在本连接上使用文件传输、隧道等工具。")}
                 {"\n"}
                 {t(`当前生效的危险命令策略：${entry.policyMode ? execPolicyLabel(entry.policyMode) : "—"}`)}
+              </span>
+            ) : null}
+            {sharedTerminal && !shared ? (
+              <span style={{ ...panelStyles.borrowDigest, display: "block", whiteSpace: "normal" }}>
+                {t("对方将复用这条已存在的物理连接，因此可读取该连接终端的历史输出与后续输出。")}
               </span>
             ) : null}
             <button type="button" style={panelStyles.btnPrimary} disabled={busyKey === key} onClick={() => decide("approve", entry)}>

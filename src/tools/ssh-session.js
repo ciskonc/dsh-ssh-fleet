@@ -578,35 +578,96 @@ export function registerSshSessionTools(ctx, service) {
 
   ctx.tools.register(defineTool({
     name: "ssh_connect_profile",
-    description: "Open a saved server by name and make it YOUR default connection; it appears in the right-side terminal. On an ordinary server each agent opens its own connection (reused is false). On a server that keeps only ONE login session alive (a single-session host), opening a second connection would drop the session another agent is using, so the existing connection is shared instead (reused is true) and the borrow has to be approved in the SSH panel first. Requires AI auto-connect. If disabled, ask the operator to connect. Never fall back to ssh_connect with credentials from chat.",
+    description: "Open a saved server by name and make it YOUR default connection; it appears in the right-side terminal. If that saved server ALREADY has a usable connection (yours, another agent's, or the operator's), this call opens nothing and returns status \"choice_required\" with the candidates — call it again with choice: \"new\" to open your own connection, or choice: \"reuse\" plus the connection_id of the candidate to adopt it (reusing another agent's connection still needs the SSH panel's approval). On a server that keeps only ONE login session alive (a single-session host) there is no choice to make: the existing connection is shared instead (reused is true) and the borrow has to be approved in the SSH panel first. Requires AI auto-connect. If disabled, ask the operator to connect. Never fall back to ssh_connect with credentials from chat.",
     parameters: {
-      resource: { type: "string", required: true, description: "The saved resource's name as shown by ssh_list (e.g. 'dev', 'prod'), or its profile id. A unique partial name is accepted; unknown or ambiguous names fail with the list of available resources. Saved names are often the raw host/IP literal — check ssh_list detail:'full' first instead of guessing a name." }
+      resource: { type: "string", required: true, description: "The saved resource's name as shown by ssh_list (e.g. 'dev', 'prod'), or its profile id. A unique partial name is accepted; unknown or ambiguous names fail with the list of available resources. Saved names are often the raw host/IP literal — check ssh_list detail:'full' first instead of guessing a name." },
+      choice: { type: "string", enum: ["new", "reuse"], description: "What to do when the saved server already has a usable connection: \"new\" opens your own connection, \"reuse\" adopts an existing one (name it with connection_id). Omit it and the call only reports the candidates for you to choose from." },
+      connection_id: { type: "string", description: "The connection to reuse, as listed in the candidates of a previous choice_required answer. Only valid with choice: \"reuse\" (or on its own, which means the same thing)." }
     },
     output: {
       schema: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          connectionId: { type: "string", required: true },
-          profileId: { type: "string", required: true },
-          name: { type: "string", required: true },
-          host: { type: "string", required: true },
-          port: { type: "integer", required: true },
-          username: { type: "string", required: true },
-          reused: { type: "boolean", required: true },
-          // True when the connection was shared instead of opened: the host
-          // keeps one login session, so a second one would have dropped the
-          // session another agent is using. Optional so an older caller shape
-          // still validates.
-          shared: { type: "boolean" },
-          // True when the shared connection belongs to another conversation and
-          // the borrow was granted (by the operator or by the borrow switch).
-          borrowed: { type: "boolean" },
-          terminalOpened: { type: "boolean", required: true },
-          warning: { type: "string" }
-        }
+        oneOf: [
+          {
+            // W4: the call connected (or adopted) a connection.
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              status: { type: "string", const: "connected", required: true },
+              connectionId: { type: "string", required: true },
+              profileId: { type: "string", required: true },
+              name: { type: "string", required: true },
+              host: { type: "string", required: true },
+              port: { type: "integer", required: true },
+              username: { type: "string", required: true },
+              reused: { type: "boolean", required: true },
+              // True when the connection was shared instead of opened: the host
+              // keeps one login session, so a second one would have dropped the
+              // session another agent is using. Optional so an older caller shape
+              // still validates.
+              shared: { type: "boolean" },
+              // True when the shared connection belongs to another conversation and
+              // the borrow was granted (by the operator or by the borrow switch).
+              borrowed: { type: "boolean" },
+              terminalOpened: { type: "boolean", required: true },
+              // How this call ended: "new" opened the agent's own connection,
+              // "reuse-own"/"reuse-unowned"/"reuse-borrowed" adopted one.
+              outcome: { type: "string", required: true },
+              // Who owns the adopted connection: self / unowned / other.
+              ownership: { type: "string", required: true },
+              // Short owner label ("you", "unowned", "agent-xxxx") — never
+              // another conversation's title.
+              owner: { type: "string", required: true },
+              warning: { type: "string" }
+            }
+          },
+          {
+            // W4: the call asked nothing and the server already had a usable
+            // connection — nothing was opened, nothing was borrowed.
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              status: { type: "string", const: "choice_required", required: true },
+              profileId: { type: "string", required: true },
+              name: { type: "string", required: true },
+              host: { type: "string", required: true },
+              port: { type: "integer", required: true },
+              username: { type: "string", required: true },
+              reused: { type: "boolean", required: true },
+              shared: { type: "boolean" },
+              borrowed: { type: "boolean" },
+              terminalOpened: { type: "boolean", required: true },
+              outcome: { type: "string", required: true },
+              candidates: {
+                type: "array",
+                required: true,
+                items: {
+                  type: "object",
+                  additionalProperties: false,
+                  properties: {
+                    connectionId: { type: "string", required: true },
+                    ownership: { type: "string", required: true },
+                    owner: { type: "string", required: true },
+                    restrictedHost: { type: "boolean", required: true },
+                    terminalOpen: { type: "boolean", required: true },
+                    ownerWorking: { oneOf: [{ type: "boolean" }, { type: "null" }] },
+                    lastUsedAgoMs: { type: "integer" },
+                    host: { type: "string", required: true },
+                    port: { type: "integer", required: true },
+                    username: { type: "string", required: true }
+                  }
+                }
+              },
+              message: { type: "string", required: true }
+            }
+          }
+        ]
       },
       render(_args, value) {
+        // W4: the "please choose" answer — the model must see the candidates
+        // and the second call it has to make.
+        if (value?.status === "choice_required") {
+          return [{ type: "text", text: value.message ?? "" }];
+        }
         // The share note is resolved first so the template keeps one
         // interpolation per value — the i18n catalog keys messages by their
         // template source and needs the English form to have the same number
@@ -614,15 +675,23 @@ export function registerSshSessionTools(ctx, service) {
         const shareNote = value.borrowed === true ? t("借用已获批准") : t("连接属于你");
         const base = value.shared === true
           ? t(`已连接保存的服务器「${value.name}」（${value.username}@${value.host}:${value.port}，id: ${value.connectionId}）。该服务器只允许 1 个登录会话，本次没有新建连接，而是共用已有连接（${shareNote}），并已设为你的默认 SSH 连接，后续 ssh_exec 等工具默认作用于这台机器。`)
-          : t(`已连接保存的服务器「${value.name}」（${value.username}@${value.host}:${value.port}，id: ${value.connectionId}），并已设为你的默认 SSH 连接，后续 ssh_exec 等工具默认作用于这台机器。${value.terminalOpened ? t("已为它打开终端会话（可在右侧 SSH 面板查看该机器）。") : ""}`);
+          : value.reused === true
+            ? t(`已复用保存的服务器「${value.name}」的现有连接（${value.username}@${value.host}:${value.port}，id: ${value.connectionId}），本次没有新建连接，并已设为你的默认 SSH 连接，后续 ssh_exec 等工具默认作用于这台机器。${value.terminalOpened ? t("已为它打开终端会话（可在右侧 SSH 面板查看该机器）。") : ""}`)
+            : t(`已连接保存的服务器「${value.name}」（${value.username}@${value.host}:${value.port}，id: ${value.connectionId}），并已设为你的默认 SSH 连接，后续 ssh_exec 等工具默认作用于这台机器。${value.terminalOpened ? t("已为它打开终端会话（可在右侧 SSH 面板查看该机器）。") : ""}`);
         return [{ type: "text", text: value.warning ? `${base}\n⚠️ ${value.warning}` : base }];
       }
     },
     async execute(args, exec) {
-      const result = await service.agentConnectProfile({ resource: args.resource, agentKey: agentKeyOf(exec), signal: exec?.signal ?? null });
+      const result = await service.agentConnectProfile({
+        resource: args.resource,
+        agentKey: agentKeyOf(exec),
+        choice: typeof args.choice === "string" ? args.choice : null,
+        connectionId: typeof args.connection_id === "string" && args.connection_id !== "" ? args.connection_id : null,
+        signal: exec?.signal ?? null
+      });
       if (!result.ok) throw new Error(`ssh_connect_profile failed: ${result.error.message}`);
       // Same background shell probe as ssh_connect (optional for the same reason).
-      void service.probeRemoteShell?.(result.value.connectionId);
+      if (typeof result.value.connectionId === "string") void service.probeRemoteShell?.(result.value.connectionId);
       return result.value;
     }
   }));

@@ -318,7 +318,7 @@ export function createAgentScope() {
 
     /** File a borrow request. Rate limits: one pending per agent, three per
      * connection. Returns the created record or null when a limit applies. */
-    requestPermission(agentKey, connectionId, { at = Date.now(), commandDigest = null } = {}) {
+    requestPermission(agentKey, connectionId, { at = Date.now(), commandDigest = null, sharedTerminal = false } = {}) {
       if (!isAgentKey(agentKey) || connectionId === undefined || connectionId === null) return null;
       let pendingForAgent = 0;
       for (const record of permissions.values()) {
@@ -336,6 +336,10 @@ export function createAgentScope() {
         source: null,
         fingerprint: null,
         commandDigest,
+        // W4: this borrow adopts an existing physical connection (the reuse
+        // choice), so the terminal history of that connection is shared with
+        // the borrower. The panel's card says so.
+        sharedTerminal: sharedTerminal === true,
         requestedAt: at,
         grantedAt: null,
         revokingAt: null,

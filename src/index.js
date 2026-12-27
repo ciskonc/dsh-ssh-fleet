@@ -9,6 +9,7 @@ import { createByteDecoder, normalizeTerminalEncoding, truncateUtf8Head, truncat
 import { extractCliPrompt, promptReturned, cliPageRequested, stripCliOutput, sanitizeCliCommand } from "./network-cli.js";
 import { createHash, randomUUID } from "node:crypto";
 import { findReusableProfileConnection } from "./profile-connection.js";
+import { collectProfileCandidates, decideProfileReuse } from "./reuse-choice.js";
 import { resolveProfileRef, noConnectionGuidance, AUTO_CONNECT_DISABLED_MESSAGE, formatSavedResources } from "./agent-connect.js";
 import { agentKeyOf, ancestorsFromHeader, BORROWED_CALL_MAX_AGE_MS, createAgentScope, isAgentKey } from "./agent-scope.js";
 import { migrateLegacyStorageDomains } from "./legacy-migration.js";
@@ -4132,11 +4133,15 @@ export default class SshOpsService extends TypertRemoteService {
    * operator's switch gates the whole verb (the risk is waking a machine, not
    * switching between live ones).
    *
-   * Multi-agent scoping: an agent NEVER reuses a live connection for that
-   * profile (decision 41) — it always opens its own, becomes that
-   * connection's owner and makes it its default. `reused` is therefore always
-   * false. The panel's profileConnect keeps the reuse behavior. A terminal is
-   * opened so the operator can always see which machine the agent uses.
+   * W4 (decision 41 revised): when the saved resource ALREADY has a usable
+   * connection, the calling agent chooses — "new" (its own connection, the
+   * historical path) or "reuse" (adopt one of the candidates). Without a
+   * choice the call changes NOTHING and answers with the candidate list, so
+   * the model can decide on the second call. Reuse never takes ownership
+   * away: the default pointer only points (setDefaultConnectionUnowned), and
+   * another agent's connection is adopted through the existing borrow gate.
+   * The panel's profileConnect keeps the reuse behavior. A terminal is opened
+   * so the operator can always see which machine the agent uses.
    */
   async agentConnectProfile(request) {
     if (!this.agentAutoConnect) {
@@ -4181,74 +4186,308 @@ export default class SshOpsService extends TypertRemoteService {
     // instead; that is still a borrow, so the gate decides and the owner is
     // reminded. With no live connection to share, the caller falls through to
     // the normal path and opens one (safe: nobody else holds the host).
+    // This branch comes BEFORE the ordinary choice gate: a single-session
+    // host keeps its old automatic share/borrow behaviour and never shows a
+    // choice prompt.
     if (isAgentKey(agentKey) && this.isRestrictedHost(resolved.profileId)) {
       // Another agent may be connecting to the same host right now. On a
       // single-session host two overlapping logins take turns kicking each
       // other off, so wait for the first attempt to settle and share its
       // result instead of racing it.
       await this.waitForConnectingProfile(resolved.profileId);
+      // An explicit "new" would take the single session slot away from the
+      // session that is using it — refused with an explanation instead.
+      if (request.choice === "new" && this.restrictedHostConnection(resolved.profileId) !== null) {
+        return { ok: false, error: fail("restricted-host-new-refused", t("该服务器只允许 1 个登录会话（单会话主机），新建连接会把正在使用的会话挤下线，因此已拒绝本次新建。请复用现有连接；或请操作者取消勾选该服务器的「单会话主机」后再新建。")) };
+      }
       const shared = await this.shareRestrictedHostConnection(resolved, agentKey, request.signal ?? null);
       if (shared !== null) return shared;
     }
-    // Always a fresh physical connection: never reuse another agent's (or
-    // even one's own) live connection for the same profile.
-    const connected = await this.profileConnect({ profileId: resolved.profileId, reuseExisting: false, agentKey });
-    if (!connected.ok) return connected;
-    const connectionId = connected.value.connectionId;
-    const rollback = async (error) => {
-      // Undo the default/owner this attempt set, then drop the transport.
-      if (isAgentKey(agentKey)) this.agentScope().clearDefaultConnection(agentKey, connectionId);
-      await this.disconnect({ connectionId }, { reason: CLOSE_REASON_ROLLBACK }).catch(() => {});
-      return { ok: false, error };
+    // The ordinary host. Everything below runs under a per-(agent, profile)
+    // lock so two concurrent calls of the same agent on the same resource
+    // cannot both decide "no candidate" and open two connections (or file two
+    // borrow cards).
+    return await this.withAgentProfileLock(`${agentKey ?? "panel"}|${resolved.profileId}`, async () => {
+      const candidates = isAgentKey(agentKey) ? this.profileReuseCandidates(resolved.profileId, agentKey) : [];
+      const decision = decideProfileReuse({
+        choice: typeof request.choice === "string" ? request.choice : null,
+        connectionId: typeof request.connectionId === "string" && request.connectionId !== "" ? request.connectionId : null,
+        candidates
+      });
+      if (decision.kind === "invalid") {
+        return { ok: false, error: fail(decision.code, this.reuseChoiceErrorMessage(decision, candidates)) };
+      }
+      if (decision.kind === "choose") {
+        // No side effects at all: no connection, no borrow card, no default
+        // pointer, no panel change. The model decides on the second call.
+        void this.logUsage("reuse-prompted", { agentKey, source: "choice_required" });
+        return { ok: true, value: this.choiceRequiredValue(resolved, candidates, agentKey) };
+      }
+      if (decision.kind === "reuse") {
+        return await this.adoptProfileConnection(resolved, agentKey, decision.candidate, request.signal ?? null);
+      }
+      // decision.kind === "new": always a fresh physical connection that
+      // belongs to the calling agent.
+      const connected = await this.profileConnect({ profileId: resolved.profileId, reuseExisting: false, agentKey });
+      if (!connected.ok) return connected;
+      const connectionId = connected.value.connectionId;
+      const rollback = async (error) => {
+        // Undo the default/owner this attempt set, then drop the transport.
+        if (isAgentKey(agentKey)) this.agentScope().clearDefaultConnection(agentKey, connectionId);
+        await this.disconnect({ connectionId }, { reason: CLOSE_REASON_ROLLBACK }).catch(() => {});
+        return { ok: false, error };
+      };
+      let terminalOpened = false;
+      const connection = this.connections.get(connectionId);
+      if (connection === undefined) return rollback(fail("no-connection", `connection "${connectionId}" disappeared before its terminal opened`));
+      // The calling agent owns the new connection and it becomes its default.
+      if (isAgentKey(agentKey)) {
+        this.agentScope().setDefaultConnection(agentKey, connectionId);
+        // Persist the ownership (step two F; revised 2026-12-17): runtime
+        // bookkeeping only — boot clears this table, so the record never gates
+        // a re-bind after a restart anymore. Written at connect time — the
+        // unload path is a synchronous cleanup and cannot await storage.
+        try {
+          await this.ownershipTable?.put(resolved.profileId, { ownerKey: agentKey, at: new Date().toISOString() });
+        } catch { /* best effort: a failed record only skips the confirm gate */ }
+      }
+      // Visibility is the safeguard: the agent's target machine must appear in
+      // the right-side panel, not just exist as an invisible transport.
+      if (connection.sessions.size === 0) {
+        const opened = await this.openSession({ connectionId, openedBy: "agent", agentKey });
+        if (!opened.ok) return rollback(opened.error);
+        terminalOpened = true;
+      }
+      // Only the operator's own path moves the viewing pointer. An agent's
+      // connect must not switch the terminal the operator is looking at
+      // (decision 8); visibility comes from agentRevealId below, which lets
+      // the panel SHOW the new server without switching to it.
+      if (!isAgentKey(agentKey)) {
+        const selected = await this.selectConnection({ connectionId });
+        if (!selected.ok) return rollback(selected.error);
+      }
+      // A new token on every request lets the browser open the new server
+      // after its pane was closed.
+      connection.agentRevealId = randomUUID();
+      void this.logUsage("reuse-adopted", { agentKey, connectionId, source: "new" });
+      return {
+        ok: true,
+        value: {
+          status: "connected",
+          connectionId,
+          profileId: resolved.profileId,
+          name: resolved.name,
+          host: connected.value.host,
+          port: connected.value.port,
+          username: connected.value.username,
+          reused: false,
+          shared: false,
+          borrowed: false,
+          terminalOpened,
+          outcome: "new",
+          ownership: "self",
+          owner: "you",
+          ...(connected.value.warning !== undefined ? { warning: connected.value.warning } : {})
+        }
+      };
+    });
+  }
+
+  /**
+   * The reusable connections of one saved resource, as the choice gate sees
+   * them. Pure lookup — no side effect, no borrow, no pointer change.
+   */
+  profileReuseCandidates(profileId, agentKey) {
+    const scope = this.agentScope();
+    return collectProfileCandidates(this.connections.values(), {
+      profileId,
+      agentKey,
+      ownerOf: (id) => scope.ownerOf(id),
+      ownerLabelOf: (owner) => this.shortAgentLabel(owner),
+      isRestrictedHost: (id) => this.isRestrictedHost(id),
+      agentWorkingState: (owner) => this.agentWorkingState(owner),
+      lastUsedAt: (id) => scope.lastUsedAt(id)
+    });
+  }
+
+  /**
+   * The answer to a call that did not say what to do: which connections may
+   * be reused and what the second call must look like. No side effect.
+   */
+  choiceRequiredValue(resolved, candidates, agentKey) {
+    const record = this.requireProfileTable().get(resolved.profileId);
+    const prompts = (this.reusePrompts ??= new Map());
+    const key = `${agentKey}|${resolved.profileId}`;
+    const seen = (prompts.get(key) ?? 0) + 1;
+    prompts.set(key, seen);
+    const lines = candidates.map((candidate, index) => {
+      const owner = this.reuseOwnerLabel(candidate);
+      const busy = candidate.ownerWorking === true ? t("拥有者正在工作") : candidate.ownerWorking === false ? t("拥有者空闲") : t("拥有者状态未知");
+      const terminal = candidate.terminalOpen ? t("终端已开") : t("没有终端");
+      const ago = candidate.lastUsedAgoMs === undefined ? t("从未使用") : t(`上次使用距今 ${this.formatAgo(candidate.lastUsedAgoMs)}`);
+      const restricted = candidate.restrictedHost ? t("是") : t("否");
+      return t(`${index + 1}. ${candidate.connectionId}（${candidate.username}@${candidate.host}:${candidate.port}）归属：${owner}；${busy}；${terminal}；${ago}；受限主机：${restricted}`);
+    });
+    const hint = seen >= 3
+      ? t("你已经多次收到这个候选列表：请明确给出 choice（\"new\" 新建，或 \"reuse\" 复用），不要反复重试同一次调用。")
+      : t("请再次调用 ssh_connect_profile，并明确选择新建还是复用。");
+    return {
+      status: "choice_required",
+      profileId: resolved.profileId,
+      name: resolved.name,
+      host: record?.host ?? "",
+      port: record?.port ?? 22,
+      username: record?.username ?? "",
+      reused: false,
+      shared: false,
+      borrowed: false,
+      terminalOpened: false,
+      outcome: "choice_required",
+      candidates: candidates.map((candidate) => ({
+        connectionId: candidate.connectionId,
+        ownership: candidate.ownership,
+        owner: candidate.owner,
+        restrictedHost: candidate.restrictedHost,
+        terminalOpen: candidate.terminalOpen,
+        ownerWorking: candidate.ownerWorking,
+        ...(candidate.lastUsedAgoMs === undefined ? {} : { lastUsedAgoMs: candidate.lastUsedAgoMs }),
+        host: candidate.host,
+        port: candidate.port,
+        username: candidate.username
+      })),
+      message: [
+        t("本次没有新建连接：该服务器已有可用连接。"),
+        ...lines,
+        t("复用时带上要复用的 connection_id（例如 connection_id: \"<编号>\"）；选择新建则带上 choice: \"new\"。"),
+        hint
+      ].join("\n")
     };
+  }
+
+  /**
+   * The honest refusal for a contradictory or stale reuse request. The
+   * fresh candidate list rides along so the model can correct itself in one
+   * more call instead of guessing.
+   */
+  reuseChoiceErrorMessage(decision, candidates) {
+    const list = candidates.length === 0
+      ? t("当前没有可复用的连接。")
+      : candidates.map((candidate) => t(`${candidate.connectionId}（${this.reuseOwnerLabel(candidate)}）`)).join(t("、"));
+    switch (decision.message) {
+      case "invalid-choice":
+        return t("choice 只能是 \"new\"（新建自己的连接）或 \"reuse\"（复用已有连接）。");
+      case "conflicting-choice":
+        return t("choice: \"new\" 表示新建自己的连接，不能同时指定 connection_id；请二选一。");
+      case "no-candidate":
+        return t("该服务器当前没有可复用的连接；请用 choice: \"new\" 新建自己的连接。");
+      case "ambiguous-candidates":
+        return t(`该服务器有多条可用连接，请用 connection_id 指定要复用哪一条。可选：${list}`);
+      default:
+        return t(`指定的 connection_id 不属于该服务器，或已失效（断开、被关闭或已回收）。请从下面选择：${list}`);
+    }
+  }
+
+  /**
+   * Who a candidate connection belongs to, in words. Never carries another
+   * conversation's title (decision 51) — only "you", "unowned" or a short
+   * agent label.
+   */
+  reuseOwnerLabel(candidate) {
+    if (candidate.ownership === "self") return t("属于你");
+    if (candidate.ownership === "unowned") return t("无归属");
+    return `${t("对话")} ${candidate.owner}`;
+  }
+
+  /**
+   * Adopt an existing connection as the calling agent's default.
+   *
+   * Ownership is NEVER taken away: the default pointer only points
+   * (setDefaultConnectionUnowned), so the operator's unowned connection stays
+   * unowned and another agent's connection stays theirs. Another agent's
+   * connection is adopted through the SAME borrow gate as everywhere else
+   * (allowBorrow auto-grant, same-conversation idle grant, otherwise the
+   * operator's card) — no rule is relaxed or bypassed here.
+   */
+  async adoptProfileConnection(resolved, agentKey, candidate, signal = null) {
+    const scope = this.agentScope();
+    const connection = this.connections.get(candidate.connectionId);
+    if (connection === undefined) {
+      return { ok: false, error: fail("reuse-target-gone", t("要复用的连接已经不存在（可能已断开或被回收），请重新选择。")) };
+    }
+    if (connection.dead === true || connection.closing === true) {
+      return { ok: false, error: fail("reuse-target-gone", t("要复用的连接已经断开，请重新选择或新建一条连接。")) };
+    }
+    const owner = scope.ownerOf(candidate.connectionId);
+    const foreign = owner !== null && owner !== agentKey;
+    if (foreign) {
+      // Somebody else's connection: the borrow gate decides exactly as it
+      // does everywhere else. A refusal leaves NO default pointer behind.
+      // sharedTerminal: the borrower adopts an existing PHYSICAL connection,
+      // so the terminal history of that connection is shared with it. The
+      // operator's card says so (W4).
+      const borrow = await this.acquireBorrow(candidate.connectionId, agentKey, { command: "", signal, sharedTerminal: true });
+      if (!borrow.ok) return { ok: false, error: borrow.error };
+    }
+    // Point at it WITHOUT claiming ownership.
+    scope.setDefaultConnectionUnowned(agentKey, candidate.connectionId);
     let terminalOpened = false;
-    const connection = this.connections.get(connectionId);
-    if (connection === undefined) return rollback(fail("no-connection", `connection "${connectionId}" disappeared before its terminal opened`));
-    // The calling agent owns the new connection and it becomes its default.
-    if (isAgentKey(agentKey)) {
-      this.agentScope().setDefaultConnection(agentKey, connectionId);
-      // Persist the ownership (step two F; revised 2026-12-17): runtime
-      // bookkeeping only — boot clears this table, so the record never gates
-      // a re-bind after a restart anymore. Written at connect time — the
-      // unload path is a synchronous cleanup and cannot await storage.
-      try {
-        await this.ownershipTable?.put(resolved.profileId, { ownerKey: agentKey, at: new Date().toISOString() });
-      } catch { /* best effort: a failed record only skips the confirm gate */ }
-    }
-    // Visibility is the safeguard: the agent's target machine must appear in
-    // the right-side panel, not just exist as an invisible transport.
+    let warning;
     if (connection.sessions.size === 0) {
-      const opened = await this.openSession({ connectionId, openedBy: "agent", agentKey });
-      if (!opened.ok) return rollback(opened.error);
-      terminalOpened = true;
+      // Minimal visible handling: a connection with no terminal at all gets
+      // one, so the operator sees the machine the agent is on. The operator's
+      // active pointer is never moved.
+      const opened = await this.openSession({ connectionId: candidate.connectionId, openedBy: "agent", agentKey });
+      if (opened.ok) terminalOpened = true;
+      else warning = t("已复用该连接，但没能为它打开终端会话；命令类工具仍可使用。");
     }
-    // Only the operator's own path moves the viewing pointer. An agent's
-    // connect must not switch the terminal the operator is looking at
-    // (decision 8); visibility comes from agentRevealId below, which lets
-    // the panel SHOW the new server without switching to it.
-    if (!isAgentKey(agentKey)) {
-      const selected = await this.selectConnection({ connectionId });
-      if (!selected.ok) return rollback(selected.error);
-    }
-    // A new token on every request lets the browser open the new server
-    // after its pane was closed.
+    // Reveal the EXISTING connection (no new tab, no duplicate label).
     connection.agentRevealId = randomUUID();
+    void this.logUsage("reuse-adopted", { agentKey, connectionId: candidate.connectionId, source: foreign ? "borrowed" : owner === null ? "unowned" : "own" });
     return {
       ok: true,
       value: {
-        connectionId,
+        status: "connected",
+        connectionId: candidate.connectionId,
         profileId: resolved.profileId,
         name: resolved.name,
-        host: connected.value.host,
-        port: connected.value.port,
-        username: connected.value.username,
-        reused: false,
+        host: connection.host,
+        port: connection.port,
+        username: connection.username,
+        reused: true,
         shared: false,
-        borrowed: false,
+        borrowed: foreign,
         terminalOpened,
-        ...(connected.value.warning !== undefined ? { warning: connected.value.warning } : {})
+        outcome: foreign ? "reuse-borrowed" : owner === null ? "reuse-unowned" : "reuse-own",
+        ownership: candidate.ownership,
+        owner: candidate.owner,
+        ...(warning === undefined ? {} : { warning })
       }
     };
+  }
+
+  /**
+   * Serialize the per-(agent, resource) part of a profile connect. Two
+   * concurrent calls of the same agent on the same resource must not both
+   * decide "no candidate" and open two connections, nor file two borrow
+   * cards. Different agents / different resources never wait for each other.
+   */
+  async withAgentProfileLock(key, task) {
+    const locks = (this.agentProfileLocks ??= new Map());
+    const previous = locks.get(key) ?? Promise.resolve();
+    let release;
+    const current = new Promise((resolve) => { release = resolve; });
+    // The chain entry resolves only after `current` is released, so the next
+    // caller waits for this one. The chain promise is kept so the entry can be
+    // dropped when it is still the tail.
+    const chain = previous.then(() => current);
+    locks.set(key, chain);
+    await previous;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (locks.get(key) === chain) locks.delete(key);
+    }
   }
 
   /** Connect a saved profile, run one command, then disconnect. Batch channel only. */
@@ -6513,7 +6752,7 @@ export default class SshOpsService extends TypertRemoteService {
       // use is recorded.
       scope.setDefaultConnectionUnowned(agentKey, existing.id);
       void this.logUsage("share-adopt", { agentKey, connectionId: existing.id, source: ownerKey === null ? "unowned" : "own" });
-      return { ok: true, value: { ...base, reused: true, shared: true, borrowed: false, terminalOpened: false } };
+      return { ok: true, value: { ...base, status: "connected", reused: true, shared: true, borrowed: false, terminalOpened: false, outcome: "reuse-own", ownership: ownerKey === null ? "unowned" : "self", owner: ownerKey === null ? "unowned" : "you" } };
     }
     // Somebody else's connection: this is a borrow, exactly as if the agent
     // had named the id by hand. The gate decides; the owner is reminded.
@@ -6521,7 +6760,7 @@ export default class SshOpsService extends TypertRemoteService {
     if (!borrow.ok) return { ok: false, error: borrow.error };
     scope.setDefaultConnectionUnowned(agentKey, existing.id);
     void this.logUsage("share-granted", { agentKey, connectionId: existing.id, source: "restricted-host" });
-    return { ok: true, value: { ...base, reused: true, shared: true, borrowed: true, terminalOpened: false } };
+    return { ok: true, value: { ...base, status: "connected", reused: true, shared: true, borrowed: true, terminalOpened: false, outcome: "reuse-borrowed", ownership: "other", owner: this.shortAgentLabel(ownerKey) } };
   }
 
   /**
@@ -8805,6 +9044,10 @@ export default class SshOpsService extends TypertRemoteService {
           host: connection?.host ?? null,
           port: connection?.port ?? null,
           restricted: connection !== undefined && this.isRestrictedHost(connection.profileId),
+          // W4: an ordinary-host borrow that adopts an existing physical
+          // connection shares that connection's terminal history with the
+          // borrower — the card must say so.
+          sharedTerminal: record.sharedTerminal === true,
           policyMode: connection === undefined ? null : (this.resolveExecPolicy(connection.id)?.mode ?? null)
         });
       }
@@ -9482,7 +9725,7 @@ export default class SshOpsService extends TypertRemoteService {
    * @param {string|null} agentKey - the borrowing agent
    * @param {{ meta?: {key:string|null,isSubagent:boolean,ancestors:string[]}|null, command?: string, signal?: AbortSignal|null }} context
    */
-  async acquireBorrow(connectionId, agentKey, { meta = null, command = "", signal = null } = {}) {
+  async acquireBorrow(connectionId, agentKey, { meta = null, command = "", signal = null, sharedTerminal = false } = {}) {
     if (!isAgentKey(agentKey)) {
       return { ok: false, error: fail("borrow-required", t("该连接属于其他对话，请先建立自己的连接。")) };
     }
@@ -9552,7 +9795,7 @@ export default class SshOpsService extends TypertRemoteService {
     if (cap === "connection-cap") {
       return { ok: false, error: fail("borrow-request-capped", t("该连接的待批借用申请已达上限（3 条），请稍后再试，或改用自己的连接。")) };
     }
-    if (cap === null) scope.requestPermission(agentKey, connectionId, { at: now, commandDigest: digest });
+    if (cap === null) scope.requestPermission(agentKey, connectionId, { at: now, commandDigest: digest, sharedTerminal });
     const waitKey = `${agentKey}\u0000${connectionId}`;
     const outcome = await this.waitBorrowDecision(waitKey, { timeoutMs: this.borrowRequestTimeoutMs, signal });
     if (!outcome.granted) {

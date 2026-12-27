@@ -1659,9 +1659,9 @@ export default class SshOpsService extends TypertRemoteService {
         port: profile.port,
         username: profile.username,
         autoConnect: record.autoConnect === true,
-          // W2: a dead/closing connection is not "connected" for the binding.
-          connected: [...this.connections.values()].some((connection) =>
-            connection.profileId === record.profileId && connection.dead !== true && connection.closing !== true)
+        // W2: a dead/closing connection is not "connected" for the binding.
+        connected: [...this.connections.values()].some((connection) =>
+          connection.profileId === record.profileId && connection.dead !== true && connection.closing !== true)
       } } };
     } catch (error) {
       return { ok: false, error: fail("remote-workspace-save-failed", error.message) };

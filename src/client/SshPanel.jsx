@@ -38,6 +38,7 @@ import { TIER_ORDER, execPolicyLabel, execPolicyLooseningDetail } from "./exec-p
 import {
   DEFAULT_VIEW_ID,
   adoptIntoView,
+  adoptRecoveredIntoView,
   bindViewSession,
   claimPendingOpens,
   closeInView,
@@ -1468,6 +1469,14 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   useEffect(() => {
     reconcileViews(ui.connections);
   }, [ui.connections]);
+
+  // W2: a connection that was dead when this pane mounted is alive again —
+  // the automatic reconnect won the race inside the grace window. It returns
+  // to the SAME tab (the host keeps one record per connection), so no
+  // duplicate row can appear.
+  useEffect(() => {
+    adoptRecoveredIntoView(viewId, ui.connections);
+  }, [ui.connections, viewId]);
 
   // Host-side sessions outlive a page reload; without adopting them into the
   // first pane to mount they would be invisible zombies no pane can disconnect.

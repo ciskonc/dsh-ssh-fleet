@@ -21,7 +21,7 @@ export function execPolicyLabel(mode) {
 const CONNECTION_ID_DESCRIPTION = "SSH ID. Default: your own default connection (each agent has its own).";
 
 /** ssh_list description (kept next to its output contract). */
-const SSH_LIST_DESCRIPTION = "List SSH connections without credentials. Every agent (this conversation's main agent and each sub-agent) has its OWN default connection; by default this returns one row per agent default connection, with `mine` marking yours. detail: \"full\" returns every open connection, the panel's viewing pointer and (if AI auto-connect is enabled) the saved servers for ssh_connect_profile. Before using a connection_id that comes from conversation history rather than your own ssh_connect result, run ssh_inspect on it: forked or resumed sessions do not inherit connection ownership.";
+const SSH_LIST_DESCRIPTION = "List SSH connections without credentials. Every agent (this conversation's main agent and each sub-agent) has its OWN default connection; by default this returns one row per agent default connection, with `mine` marking yours and `connected` telling you whether that connection's transport is still live. detail: \"full\" returns every open connection, the panel's viewing pointer and (if AI auto-connect is enabled) the saved servers for ssh_connect_profile. Before using a connection_id that comes from conversation history rather than your own ssh_connect result, run ssh_inspect on it: forked or resumed sessions do not inherit connection ownership.";
 
 /**
  * ssh_list's output contract, as the host validates it (additionalProperties
@@ -59,6 +59,9 @@ const SSH_LIST_OUTPUT_SCHEMA = {
           owner: { type: "string", required: true },
           mine: { type: "boolean", required: true },
           restrictedHost: { type: "boolean" },
+          // W2: whether the transport is LIVE. A row whose connection was
+          // confirmed dead says so instead of looking usable.
+          connected: { type: "boolean", required: true },
           ownerWorking: { oneOf: [{ type: "boolean" }, { type: "null" }] },
           lastUsedAt: { type: "string" },
           lastUsedAgoMs: { type: "integer" }
@@ -481,7 +484,7 @@ export function registerSshSessionTools(ctx, service) {
           lines.push(t("还没有任何 Agent 建立默认连接。用 ssh_connect_profile（或 ssh_connect）新建你自己的连接。"));
         } else {
           for (const row of value.defaultConnections) {
-            lines.push(`${row.mine ? "* " : "- "}${row.name ?? row.host}: ${row.username}@${row.host}:${row.port} — ${t("归属")} ${row.mine ? t("你") : row.owner} (id: ${row.connectionId})`);
+            lines.push(`${row.mine ? "* " : "- "}${row.name ?? row.host}: ${row.username}@${row.host}:${row.port} — ${t("归属")} ${row.mine ? t("你") : row.owner} (id: ${row.connectionId})${row.connected === false ? ` — ${t("已断开")}` : ""}`);
           }
         }
         return [{ type: "text", text: lines.join("\n") }];

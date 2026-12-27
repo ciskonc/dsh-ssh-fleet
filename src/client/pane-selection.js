@@ -319,17 +319,57 @@ export function paneForeignRevision() {
 }
 
 /**
+ * connectionId → the view that saw the connection while it was dead.
+ *
+ * W2: a confirmed-dead connection is not adopted into a view (it must not
+ * show up as a tab after a reload), but it is remembered here, so the
+ * automatic reconnect inside the grace window can bring the SAME tab back
+ * to the SAME pane — same id, no duplicate row.
+ */
+const deferredDead = new Map();
+
+/**
  * Cold-start recovery. Host-side connections outlive the client registry (a
  * page reload wipes it), and a connection no pane shows cannot be disconnected
  * from the panel. Only while NO view tracks anything does the first mounting
  * view adopt the live list; a pane opened beside a pane that already shows
  * servers deliberately starts empty.
+ *
+ * W2: a record the host reports as NOT connected (its transport is confirmed
+ * dead, or the close is in progress) is skipped here — it must never be
+ * adopted into a tab. It is remembered instead (see `deferredDead`), so a
+ * reconnect inside the grace window restores it.
  */
 export function adoptIntoView(viewId, connections) {
   if (connections.length === 0 || anyViewShowsConnections()) return;
-  const connectionIds = connections.map((connection) => connection.connectionId);
+  const connectionIds = [];
+  for (const connection of connections) {
+    if (connection.connected === false) {
+      deferredDead.set(connection.connectionId, viewId);
+      continue;
+    }
+    connectionIds.push(connection.connectionId);
+  }
+  if (connectionIds.length === 0) return;
   for (const connectionId of connectionIds) addReference(viewId, connectionId);
   setView(viewId, { connectionIds, activeConnectionId: connectionIds[0] ?? null });
+}
+
+/**
+ * W2: a connection that was dead when this pane cold-started is alive again
+ * (the automatic reconnect won the race inside the grace window). It returns
+ * to the SAME tab in the SAME pane — the host keeps one record per
+ * connection, so the id is unchanged and no duplicate row can appear.
+ */
+export function adoptRecoveredIntoView(viewId, connections) {
+  if (deferredDead.size === 0) return;
+  for (const connection of connections) {
+    if (connection.connected === false) continue;
+    const owner = deferredDead.get(connection.connectionId);
+    if (owner !== viewId) continue;
+    deferredDead.delete(connection.connectionId);
+    revealInView(viewId, connection.connectionId);
+  }
 }
 
 /** Test/plugin-teardown helper. */
@@ -338,6 +378,7 @@ export function resetPaneSessions() {
   references.clear();
   viewSessions.clear();
   hiddenForeign.clear();
+  deferredDead.clear();
   foreignRevision = 0;
   pendingOpens.length = 0;
   emit();

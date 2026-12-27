@@ -693,6 +693,7 @@ export const en = {
   "已创建批量任务（危险命令，等待操作者在面板确认）：${value.command}": "Batch task created (dangerous command; waiting for the operator to confirm it in the panel): ${value.command}",
   "已导出 ${value.rows} 行到服务器文件：\\n${value.path}\\n\\n可在右侧 SSH 面板的 SFTP 中下载。": "Exported ${value.rows}  rows to the server file: \\n${value.path}\\n\\nDownload it with SFTP in the SSH panel on the right.",
   "已导入：${keyFileName}": "Imported: ${keyFileName}",
+  "已断开": "Disconnected",
   "已复制": "Copied",
   "已隔离改名（数据未删除，可随时改回）。彻底删除请由操作者在数据库面板执行：DROP TABLE ${renamed.renamedTo}": "Quarantined by renaming (no data was deleted; it can be renamed back at any time). For a real deletion the operator must run this in the database panel: DROP TABLE ${renamed.renamedTo}",
   "已更新到 v${v}，重启 DSH 后生效。": "Updated to v${v}; restart DSH to apply.",

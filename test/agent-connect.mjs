@@ -477,7 +477,7 @@ function connection(id, overrides = {}) {
     agentKey: "agent-main",
     defaultConnections: [{
       connectionId: "c1", name: "dev", host: "dev.example.test", port: 22, username: "deploy",
-      owner: "you", mine: true, restrictedHost: false, ownerWorking: null, lastUsedAt: "2026-11-26T00:00:00.000Z", lastUsedAgoMs: 5
+      owner: "you", mine: true, restrictedHost: false, connected: true, ownerWorking: null, lastUsedAt: "2026-11-26T00:00:00.000Z", lastUsedAgoMs: 5
     }],
     activeConnectionId: "c1"
   }));
@@ -509,6 +509,12 @@ function connection(id, overrides = {}) {
   assert.match(listRendered, /ssh_connect_profile/);
   const defaultRendered = listTool.output.render({}, defaultValue)[0].text;
   assert.match(defaultRendered, /^\* dev: deploy@dev\.example\.test:22 — 归属 你 \(id: c1\)$/);
+  // W2: a row whose transport is confirmed dead says so in the render too.
+  const deadRendered = listTool.output.render({}, {
+    ...defaultValue,
+    defaultConnections: defaultValue.defaultConnections.map((row) => ({ ...row, connected: false }))
+  })[0].text;
+  assert.match(deadRendered, /已断开/);
   const emptyRendered = listTool.output.render({}, { mode: "default", agentKey: null, defaultConnections: [], activeConnectionId: null })[0].text;
   assert.match(emptyRendered, /还没有任何 Agent 建立默认连接/);
 

@@ -152,6 +152,13 @@ const { Client } = ssh2;
 
 const RECONNECT_BASE_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30000;
+// W2: how long a CONFIRMED-dead connection keeps its record before the plugin
+// cleans it up for good. The tab is gone the moment the transport loss is
+// confirmed (the record reports connected:false); this window only decides
+// how long the automatic reconnect may still bring the SAME record — and so
+// the SAME tab — back. Five minutes per the user's ruling: a short network
+// blip heals itself, a real outage does not leave a dead record behind.
+const DEAD_CONNECTION_GRACE_MS = 5 * 60_000;
 // A local tunnel whose transport is gone keeps accepting but every accept's
 // forwardOut fails — a half-dead port that invites callers to hunt down the
 // "process holding the port" (which IS this host process, since ssh2 tunnels
@@ -1583,7 +1590,10 @@ export default class SshOpsService extends TypertRemoteService {
   async remoteWorkspaceList() {
     if (this.remoteWorkspaces === null) return { ok: false, error: fail("storage-not-ready", t("远程工作区存储尚未就绪")) };
     try {
-      const connectedProfileIds = new Set([...this.connections.values()].map((connection) => connection.profileId).filter(Boolean));
+      // W2: only a live connection counts as connected here.
+      const connectedProfileIds = new Set([...this.connections.values()]
+        .filter((connection) => connection.dead !== true && connection.closing !== true)
+        .map((connection) => connection.profileId).filter(Boolean));
       const bindings = [];
       for (const record of this.remoteWorkspaces.list()) {
         const profile = this.requireProfileTable().get(record.profileId);
@@ -1647,7 +1657,9 @@ export default class SshOpsService extends TypertRemoteService {
         port: profile.port,
         username: profile.username,
         autoConnect: record.autoConnect === true,
-        connected: [...this.connections.values()].some((connection) => connection.profileId === record.profileId)
+          // W2: a dead/closing connection is not "connected" for the binding.
+          connected: [...this.connections.values()].some((connection) =>
+            connection.profileId === record.profileId && connection.dead !== true && connection.closing !== true)
       } } };
     } catch (error) {
       return { ok: false, error: fail("remote-workspace-save-failed", error.message) };
@@ -1737,6 +1749,10 @@ export default class SshOpsService extends TypertRemoteService {
         owner: ownerKey === agentKey ? "you" : `agent-${ownerKey.slice(-8)}`,
         mine: ownerKey === agentKey,
         restrictedHost: connection.restrictedHost === true,
+        // W2: the agent-facing row says whether the transport is LIVE. A
+        // record whose transport is confirmed dead (or closing) must not
+        // look like a usable connection.
+        connected: connection.dead !== true && connection.closing !== true,
         // Strict Typert results: an absent name is omitted, never null.
         ...(connection.name !== undefined ? { name: connection.name } : {})
       });
@@ -2075,8 +2091,12 @@ export default class SshOpsService extends TypertRemoteService {
    * `list()` down, so callers wrap this in try/catch.
    */
   savedResourceSummaries() {
+    // W2: a dead (or closing) connection is not a live connection — the
+    // agent-facing saved-server list must not claim it is connected.
     const connectedProfileIds = new Set(
-      [...this.connections.values()].map((connection) => connection.profileId).filter(Boolean)
+      [...this.connections.values()]
+        .filter((connection) => connection.dead !== true && connection.closing !== true)
+        .map((connection) => connection.profileId).filter(Boolean)
     );
     return [...this.requireProfileTable().entries()]
       .map(([profileId, record]) => ({
@@ -2277,7 +2297,13 @@ export default class SshOpsService extends TypertRemoteService {
       restrictedHost: false,
       reconnectTimer: null,
       reconnectAttempts: 0,
-      reconnectWaiters: []
+      reconnectWaiters: [],
+      // W2: the grace window of a confirmed-dead connection (see
+      // startDeadGrace). While it runs, the automatic reconnect may still
+      // restore this very record; when it expires the record is cleaned up
+      // for good. `deadGraceStartedAt` says when the window opened.
+      deadGraceTimer: null,
+      deadGraceStartedAt: null
     };
     this.connections.set(id, record);
     let connected;
@@ -2842,6 +2868,108 @@ export default class SshOpsService extends TypertRemoteService {
     try { this.agentScope().releaseLease(record.id, null); } catch {}
     try { this.kickLeaseWaiters(record.id); } catch {}
     this.scheduleReconnect(record);
+    // W2: the tab is already gone (the record reports connected:false), but
+    // the record itself survives for a grace window: the automatic reconnect
+    // may still bring THIS record — and so the same tab — back.
+    this.startDeadGrace(record);
+  }
+
+  /**
+   * Whether this record is still the live one in the host's registry. A
+   * record that was cleaned up (W2 grace expiry) or replaced is not: a late
+   * close/error event or a stale reconnect timer must not revive it.
+   */
+  isLiveRecord(record) {
+    const registry = this.connections;
+    if (registry === undefined || registry === null || typeof registry.get !== "function") return true;
+    if (record?.id === undefined || record?.id === null) return true;
+    return registry.get(record.id) === record;
+  }
+
+  /**
+   * W2: how long a confirmed-dead connection may keep its record. Five
+   * minutes in production; a test shortens it through the `deadGraceMs`
+   * property on the service instead of waiting five real minutes.
+   */
+  deadGraceWindowMs() {
+    const override = Number(this.deadGraceMs);
+    return Number.isFinite(override) && override >= 0 ? override : DEAD_CONNECTION_GRACE_MS;
+  }
+
+  /**
+   * W2: open the grace window of a confirmed-dead connection.
+   *
+   * The transport loss is already confirmed, so the tab is gone at once — but
+   * the RECORD stays, together with its automatic reconnect, for the grace
+   * window. A short outage therefore heals itself and the operator sees the
+   * SAME tab again (same id, no duplicate row); a real outage is cleaned up
+   * when the window expires.
+   *
+   * Idempotent: a repeated transport loss while the window runs does NOT
+   * restart the clock (the outage is one outage).
+   */
+  startDeadGrace(record) {
+    if (record === undefined || record === null) return;
+    if (record.closing || !record.dead) return;
+    if (record.deadGraceTimer !== null) return;
+    record.deadGraceStartedAt = Date.now();
+    const timer = setTimeout(() => {
+      record.deadGraceTimer = null;
+      void this.expireDeadConnection(record);
+    }, this.deadGraceWindowMs());
+    // Unref'd: the grace window must never keep the host process alive.
+    timer.unref?.();
+    record.deadGraceTimer = timer;
+  }
+
+  /**
+   * W2: close the grace window. The transport came back, the operator closed
+   * the connection, or a reclaim took it — any of them makes the pending
+   * cleanup obsolete.
+   */
+  cancelDeadGrace(record) {
+    if (record === undefined || record === null) return;
+    if (record.deadGraceTimer !== null) {
+      clearTimeout(record.deadGraceTimer);
+      record.deadGraceTimer = null;
+    }
+    record.deadGraceStartedAt = null;
+  }
+
+  /**
+   * W2: the grace window expired and the connection is still dead. Clean the
+   * record up for good through the EXISTING disconnect path, so the cleanup
+   * semantics stay the ones the rest of the plugin already knows: the
+   * reconnect stops, the waiters wake, the ownership/default/queue state is
+   * released, the tunnels and the DB connections close, and the record leaves
+   * the host's registry (no view can show it any more).
+   *
+   * Idempotent and race-safe: a late close/error event, or a reconnect timer
+   * that fires after this point, finds a closing or unregistered record and
+   * does nothing. The outage itself was already recorded as `transport-lost`
+   * when the transport died, so this cleanup never logs a second loss.
+   */
+  async expireDeadConnection(record) {
+    if (record === undefined || record === null) return false;
+    if (record.closing || !record.dead) return false;
+    if (!this.isLiveRecord(record)) return false;
+    // Stop the reconnect storm first: the window is over.
+    if (record.reconnectTimer !== null) {
+      clearTimeout(record.reconnectTimer);
+      record.reconnectTimer = null;
+    }
+    for (const waiter of record.reconnectWaiters.splice(0)) {
+      try { waiter(false); } catch { /* a waiter must never break the cleanup */ }
+    }
+    // The outage is already in the usage log (reason: transport-lost), so the
+    // cleanup must not be logged as a second, differently-attributed loss.
+    record.lossRecorded = true;
+    this.cancelDeadGrace(record);
+    try {
+      await this.disconnect({ connectionId: record.id }, { reason: CLOSE_REASON_CLEANUP });
+    } catch { /* the record is gone either way */ }
+    try { this.borrowDeadConnections?.delete(record.id); } catch { /* best effort */ }
+    return true;
   }
 
   /** Auto-reconnect a dead record with capped exponential backoff. */
@@ -2854,13 +2982,20 @@ export default class SshOpsService extends TypertRemoteService {
     if (record.profileId !== undefined && record.profileId !== null && this.isRestrictedHost(record.profileId)) return;
     const delay = Math.min(
       RECONNECT_MAX_DELAY_MS,
-      RECONNECT_BASE_DELAY_MS * 2 ** Math.min(record.reconnectAttempts, 5)
+      // The base delay is a test seam: a test shortens it instead of waiting
+      // a real second for the first attempt. Production always uses the
+      // constant.
+      (Number.isFinite(this.reconnectBaseDelayMs) ? this.reconnectBaseDelayMs : RECONNECT_BASE_DELAY_MS)
+        * 2 ** Math.min(record.reconnectAttempts, 5)
     );
     record.reconnectAttempts += 1;
     record.reconnectTimer = setTimeout(async () => {
       try {
         record.reconnectTimer = null;
         if (record.closing || !record.dead) return;
+        // W2: the record may have been cleaned up while this timer waited
+        // (the grace window expired). A stale timer must never revive it.
+        if (!this.isLiveRecord(record)) return;
         const connected = await this.connectClient(record, 0);
         if (!connected.ok) {
           // A host-key mismatch/unseen must NOT trigger a reconnect storm against
@@ -2874,8 +3009,17 @@ export default class SshOpsService extends TypertRemoteService {
           this.scheduleReconnect(record);
           return;
         }
+        // W2: the cleanup may have landed while the connect was in flight.
+        if (record.closing || !this.isLiveRecord(record)) {
+          try { record.client?.end(); } catch {}
+          for (const waiter of record.reconnectWaiters.splice(0)) { try { waiter(false); } catch {} }
+          return;
+        }
         this.attachTransportHandlers(record);
         this.log(`SSH transport restored: connection=${record.id}`);
+        // W2: the transport is back inside the grace window. The cleanup is
+        // cancelled, so this very record — same id, same tab — serves again.
+        this.cancelDeadGrace(record);
         // Re-verify signal C on every reconnect (m9): the admin may have
         // changed the sshd config while we were away, so the stored evidence
         // gets a fresh check here too. Still silent and non-blocking.
@@ -3031,7 +3175,11 @@ export default class SshOpsService extends TypertRemoteService {
       this.ctx.credentials.describe(credentialRef(refs.passphrase)),
       this.ctx.credentials.describe(credentialRef(secondaryRef))
     ]);
-    const connected = [...this.connections.values()].some((connection) => connection.profileId === profileId);
+    // W2: "connected" means a LIVE connection. A record whose transport is
+    // confirmed dead (or whose close is in progress) must not light up the
+    // resource page's badge — that was the false "已连接" report.
+    const connected = [...this.connections.values()].some((connection) =>
+      connection.profileId === profileId && connection.dead !== true && connection.closing !== true);
     const group = record.groupId === null ? undefined : this.requireGroupTable().get(record.groupId);
     return {
       profileId,
@@ -3072,7 +3220,7 @@ export default class SshOpsService extends TypertRemoteService {
   async profileConnectionStatus() {
     const ids = new Set();
     for (const connection of this.connections.values()) {
-      if (connection.profileId && !connection.dead) ids.add(connection.profileId);
+      if (connection.profileId && !connection.dead && !connection.closing) ids.add(connection.profileId);
     }
     return { ok: true, value: { profileIds: [...ids] } };
   }
@@ -4638,6 +4786,9 @@ export default class SshOpsService extends TypertRemoteService {
     const alreadyLost = conn.lossRecorded === true;
     // Explicit disconnect: never auto-reconnect, and stop any in-flight one.
     conn.closing = true;
+    // W2: an explicit close ends the grace window of a dead record — the
+    // pending cleanup must not fire for a connection that is already gone.
+    this.cancelDeadGrace(conn);
     if (conn.reconnectTimer !== null) {
       clearTimeout(conn.reconnectTimer);
       conn.reconnectTimer = null;

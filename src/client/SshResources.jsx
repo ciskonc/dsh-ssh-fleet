@@ -1495,6 +1495,9 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
                   <span style={styles.usageLogCell}>
                     {entry.kind}
                     {entry.kind === "connection-lost" ? ` · ${closeReasonLabel(entry.reason ?? null)}` : ""}
+                    {entry.kind === "connection-lost" && entry.reason === "transport-lost" && entry.source
+                      ? <span style={styles.usageLogDetail}> ({entry.source})</span>
+                      : ""}
                   </span>
                   <span style={styles.usageLogCell}>{entry.digest ?? ""}</span>
                 </div>
@@ -1655,6 +1658,9 @@ const styles = {
   usageLogHead: { display: "grid", gridTemplateColumns: USAGE_LOG_COLUMNS, gap: 8, padding: "6px 10px", background: "rgba(127,127,127,.08)", color: "var(--dsw-alias-label-secondary, inherit)", fontWeight: 600 },
   usageLogRow: { display: "grid", gridTemplateColumns: USAGE_LOG_COLUMNS, gap: 8, padding: "5px 10px", borderTop: "1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.2))", overflowWrap: "anywhere" },
   usageLogCell: { minWidth: 0 },
+  // The transport detail (a whitelisted token) rides behind the reason in a
+  // quieter type size: it names the failure without shouting about it.
+  usageLogDetail: { fontSize: 11, opacity: 0.72 },
   credentialName: { fontWeight: 600, lineHeight: 1.45 },
   segmented: { position: "relative", display: "flex", gap: 3, padding: 3, borderRadius: 8, background: "rgba(127,127,127,.14)", border: "1px solid var(--dsw-alias-border-l2, rgba(127,127,127,.22))", marginBottom: 14 },
   // The track is neutral translucent grey, not a bg-layer token: this surface

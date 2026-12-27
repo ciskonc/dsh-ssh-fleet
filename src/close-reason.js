@@ -75,6 +75,12 @@ export function reclaimCloseReason(reason) {
  * The transport-loss details that may ride along in `source`. Only these
  * fixed tokens are allowed — a raw error message never reaches the log, so
  * the panel can name the failure without leaking anything from the wire.
+ *
+ * This list is the SINGLE source of truth: every token
+ * `transportCloseSource` can return is declared here (the generic "error"
+ * fallback included, so the declared set and the possible set cannot drift
+ * apart). The ssh2 tokens (ERR_SOCKET_*) are what ssh2 actually raises when
+ * the peer closes, times out or drops the socket mid-handshake.
  */
 export const TRANSPORT_CLOSE_SOURCES = Object.freeze([
   "ECONNRESET",
@@ -88,9 +94,15 @@ export const TRANSPORT_CLOSE_SOURCES = Object.freeze([
   "EAI_AGAIN",
   "EPIPE",
   "ENOTFOUND",
+  "ERR_SOCKET_CLOSED",
+  "ERR_SOCKET_TIMEOUT",
+  "ERR_SOCKET_CONNECTION_TIMEOUT",
+  "ERR_SOCKET_PREMATURE_CLOSE",
   "timeout",
   "close",
-  "peer-squeeze"
+  "peer-squeeze",
+  // The generic fallback: an error arrived but carried no known token.
+  "error"
 ]);
 
 /**
@@ -111,7 +123,7 @@ export function transportCloseSource(error, { squeezed = false } = {}) {
  */
 export function closeReasonLabel(reason) {
   switch (normalizeCloseReason(reason)) {
-    case CLOSE_REASON_TRANSPORT_LOST: return t("网络故障导致断开");
+    case CLOSE_REASON_TRANSPORT_LOST: return t("传输中断或对端断开");
     case CLOSE_REASON_OPERATOR: return t("操作者手动关闭");
     case CLOSE_REASON_AGENT: return t("Agent 主动断开");
     case CLOSE_REASON_PROFILE: return t("资源页批量断开");

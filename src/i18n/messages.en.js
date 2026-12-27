@@ -1185,7 +1185,7 @@ export const en = {
   "重连后重建本地监听失败（端口 ${tunnel.bindPort} 可能仍被占用，等其释放后重新 tunnel_start）：${error.message}": "Listener rebuild after reconnect failed (port ${tunnel.bindPort} may still be occupied; wait for it to clear, then tunnel_start again): ${error.message}",
   "重连后重建 SOCKS5 监听失败（端口 ${tunnel.bindPort}）：${error.message}": "SOCKS5 listener rebuild after reconnect failed (port ${tunnel.bindPort}): ${error.message}",
   // ── W1: why a connection went away (the closed close-reason vocabulary) ────
-  "网络故障导致断开": "Dropped by a network failure",
+  "传输中断或对端断开": "Transport interrupted or closed by the peer",
   "操作者手动关闭": "Closed by the operator",
   "Agent 主动断开": "Closed by an agent",
   "资源页批量断开": "Closed for the whole saved server",

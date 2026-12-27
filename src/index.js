@@ -35,6 +35,7 @@ import {
   CLOSE_REASON_PROFILE,
   CLOSE_REASON_ROLLBACK,
   CLOSE_REASON_TRANSPORT_LOST,
+  isCloseReason,
   normalizeCloseReason,
   reclaimCloseReason,
   transportCloseSource
@@ -4616,8 +4617,18 @@ export default class SshOpsService extends TypertRemoteService {
   async disconnect(request, options = {}) {
     const conn = this.connections.get(request.connectionId);
     if (conn === void 0) return { ok: false, error: fail("no-connection", noConnectionGuidance(request.connectionId, this.savedResourceNameList(), this.agentAutoConnect)) };
-    // The RPC entry carries no reason: the panel's close is the operator's.
-    const reason = normalizeCloseReason(options?.reason) ?? CLOSE_REASON_OPERATOR;
+    // The RPC entry carries no reason at all: the panel's close is the
+    // operator's. A caller that DOES name a reason gets exactly that reason
+    // or, when the value is outside the closed vocabulary, an honest
+    // "unknown" (no reason stored) — never a silent "operator" (which would
+    // blame the operator for somebody else's typo) and never
+    // "transport-lost" (which would turn a typo into a fault).
+    const reason = options?.reason === undefined
+      ? CLOSE_REASON_OPERATOR
+      : (isCloseReason(options.reason) ? options.reason : null);
+    if (options?.reason !== undefined && reason === null) {
+      this.log?.(`SSH close reason rejected (outside the closed vocabulary): ${String(options.reason)}`);
+    }
     // A record whose transport already died was recorded as a loss when it
     // died (reason: transport-lost). Closing that dead record afterwards must
     // NOT write a second loss record — the operator's click on a dead tab is

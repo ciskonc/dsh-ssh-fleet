@@ -37,6 +37,7 @@ import {
   isCloseReason,
   normalizeCloseReason,
   reclaimCloseReason,
+  TRANSPORT_CLOSE_SOURCES,
   transportCloseSource
 } from "../src/close-reason.js";
 import { usageLogEntrySchema } from "../src/schemas.js";
@@ -145,6 +146,31 @@ test("transportCloseSource only ever yields whitelisted tokens", () => {
   assert.ok(!String(transportCloseSource({ message: "secret-host-9.9.9.9 exploded" })).includes("9.9.9.9"));
 });
 
+test("the whitelist is the single source of truth for the possible tokens", () => {
+  // Every token the function can produce must be declared — including the
+  // generic "error" fallback, so the declared set and the possible set
+  // cannot drift apart.
+  const produced = [
+    transportCloseSource({ code: "ECONNRESET" }),
+    transportCloseSource({ code: "ERR_SOCKET_CLOSED" }),
+    transportCloseSource({ code: "ERR_SOCKET_TIMEOUT" }),
+    transportCloseSource({ code: "ERR_SOCKET_CONNECTION_TIMEOUT" }),
+    transportCloseSource({ code: "ERR_SOCKET_PREMATURE_CLOSE" }),
+    transportCloseSource({ level: "client-timeout" }),
+    transportCloseSource(null),
+    transportCloseSource(new Error("boom"))
+  ];
+  for (const token of produced) {
+    assert.ok(TRANSPORT_CLOSE_SOURCES.includes(token), `${token} is declared in the whitelist`);
+  }
+  // The ssh2 tokens are the ones ssh2 really raises.
+  for (const token of ["ERR_SOCKET_CLOSED", "ERR_SOCKET_TIMEOUT", "ERR_SOCKET_CONNECTION_TIMEOUT", "ERR_SOCKET_PREMATURE_CLOSE"]) {
+    assert.ok(TRANSPORT_CLOSE_SOURCES.includes(token), `${token} (an ssh2 token) is allowed`);
+    assert.equal(transportCloseSource({ code: token }), token, `${token} survives the derivation`);
+  }
+  assert.ok(TRANSPORT_CLOSE_SOURCES.includes("error"), "the generic fallback is declared too");
+});
+
 // ── the attribution paths ───────────────────────────────────────────────────
 
 test("transport loss is the only failure class: reason=transport-lost + a whitelisted source", () => {
@@ -178,10 +204,16 @@ test("the RPC entry (the panel's close button) is the operator's close", async (
   const result = await service.disconnect({ connectionId: CONN });
   assert.equal(result.ok, true);
   assert.equal(closeEvents(service)[0].reason, CLOSE_REASON_OPERATOR);
-  // A caller that names no valid reason never lands in the closed vocabulary.
+});
+
+test("a misspelled reason is never blamed on the operator and never a fault", async () => {
   const other = makeService({ connections: [[CONN2, connection(CONN2)]] });
+  other.log = () => {};
   await other.disconnect({ connectionId: CONN2 }, { reason: "not-a-reason" });
-  assert.equal(closeEvents(other)[0].reason, CLOSE_REASON_OPERATOR, "an unknown reason falls back to the operator default");
+  const event = closeEvents(other)[0];
+  assert.notEqual(event.reason, CLOSE_REASON_OPERATOR, "a typo must not blame the operator");
+  assert.notEqual(event.reason, CLOSE_REASON_TRANSPORT_LOST, "a typo must never become a fault");
+  assert.equal(event.reason, undefined, "an unusable reason is stored as unknown (no reason at all)");
 });
 
 test("an agent's ssh_disconnect is attributed to the agent", async () => {

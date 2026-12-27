@@ -1008,7 +1008,7 @@ const filesStyles = {
   editorText: {
     flex: 1, minHeight: 0, resize: "none", background: "var(--dsw-alias-bg-layer-1, #101418)", color: "var(--dsw-alias-label-primary, #d7dbe2)",
     border: "1px solid var(--dsw-alias-border-l4, #2a303a)", borderRadius: 6, padding: 10, fontSize: 12, lineHeight: 1.5,
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", whiteSpace: "pre", overflow: "auto", outline: "none"
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, "Microsoft YaHei", "Noto Sans SC", "PingFang SC", monospace', whiteSpace: "pre", overflow: "auto", outline: "none"
   },
   editorActions: { display: "flex", justifyContent: "flex-end", gap: 8, flex: "none" }
 };

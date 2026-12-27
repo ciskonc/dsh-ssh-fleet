@@ -410,14 +410,14 @@ const styles = {
   hits: { maxHeight: 120, overflowY: "auto", display: "flex", flexDirection: "column", gap: 1, flex: "none" },
   hitRow: {
     textAlign: "left", background: "transparent", border: "none", cursor: "pointer", padding: "2px 4px", borderRadius: 4,
-    color: "var(--dsw-alias-label-primary, #d7dbe2)", fontSize: 11, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+    color: "var(--dsw-alias-label-primary, #d7dbe2)", fontSize: 11, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, "Microsoft YaHei", "Noto Sans SC", "PingFang SC", monospace',
     overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap"
   },
   pre: {
     flex: 1, minHeight: 0, margin: 0, overflow: "auto", padding: 8, borderRadius: 6,
     background: "var(--dsw-alias-bg-layer-1, #101418)", border: "1px solid var(--dsw-alias-border-l4, #2a303a)",
     color: "var(--dsw-alias-label-primary, #d7dbe2)", fontSize: 11, lineHeight: 1.45,
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", whiteSpace: "pre-wrap", wordBreak: "break-all"
+    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, "Microsoft YaHei", "Noto Sans SC", "PingFang SC", monospace', whiteSpace: "pre-wrap", wordBreak: "break-all"
   },
   lineError: { background: "rgba(248,81,73,.18)", color: "#ff8a8a", borderRadius: 3, padding: "0 2px" },
   lineWarning: { background: "rgba(217,119,6,.16)", color: "#d97706", borderRadius: 3, padding: "0 2px" },

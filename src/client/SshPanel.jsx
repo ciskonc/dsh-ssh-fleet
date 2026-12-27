@@ -216,8 +216,10 @@ const terminalPool = createTerminalPool({
       cursorBlink: true,
       fontSize: terminalFontSize,
       // The CJK faces come after the ASCII ones: the primary font still
-      // provides the cell metrics, while a Chinese character falls back to a
-      // face that actually has the glyph instead of a .notdef box.
+      // provides the cell metrics, and a Chinese character can now be drawn
+      // by a face that has the glyph. This lowers the odds of a missing
+      // glyph on a machine without a CJK fallback; it cannot remove them
+      // (a character no installed font covers still renders as a box).
       fontFamily: 'Menlo, Monaco, "Courier New", "Cascadia Mono", "Microsoft YaHei", "Noto Sans SC", "PingFang SC", "Noto Sans Mono CJK SC", monospace',
       scrollback: 5000,
       // The search addon's match HIGHLIGHTS are gated behind this flag; the

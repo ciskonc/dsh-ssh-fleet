@@ -273,7 +273,7 @@ function parseDbToolRegistration(raw = process.env.DSH_SSH_FLEET_REGISTER_DB_TOO
  * decoding. An operator who knows the remote speaks GBK/GB18030 can say so
  * explicitly (env var or plugin config).
  */
-function parseTerminalEncoding(raw = process.env.DSH_SSH_FLEET_TERMINAL_ENCODING ?? process.env.DSH_SSH_OPS_TERMINAL_ENCODING) {
+export function parseTerminalEncoding(raw = process.env.DSH_SSH_FLEET_TERMINAL_ENCODING ?? process.env.DSH_SSH_OPS_TERMINAL_ENCODING) {
   if (raw === undefined || raw === null || String(raw).trim() === "") return undefined;
   const name = String(raw).trim().toLowerCase();
   if (name === "utf8" || name === "utf-8") return "utf-8";

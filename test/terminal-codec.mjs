@@ -3,7 +3,7 @@
 // a string, and the flushes that must not drop a trailing character.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import SshOpsService from "../src/index.js";
+import SshOpsService, { parseTerminalEncoding } from "../src/index.js";
 import {
   createByteDecoder,
   decodeBytes,
@@ -301,6 +301,29 @@ function fakeClient(chunks, { stderrChunks = [] } = {}) {
   stream.stderr.emit("data", bytes.subarray(2));
   stream.emit("close");
   assert.ok(opened.scpStderr.includes("好"), "the tail character must survive the channel close");
+}
+
+// ── the encoding configuration: env default, config override, illegal values ──
+{
+  // The environment variable is the host-process default: no value means
+  // "not configured" and the service falls back to UTF-8.
+  assert.equal(parseTerminalEncoding(undefined), undefined);
+  assert.equal(parseTerminalEncoding(""), undefined);
+  assert.equal(parseTerminalEncoding("   "), undefined);
+  assert.equal(parseTerminalEncoding("UTF-8"), "utf-8");
+  assert.equal(parseTerminalEncoding("utf8"), "utf-8");
+  assert.equal(parseTerminalEncoding("gbk"), "gb18030");
+  assert.equal(parseTerminalEncoding("gb18030"), "gb18030");
+  // An unusable environment value refuses to start: a wrong encoding must
+  // never be applied silently.
+  assert.throws(() => parseTerminalEncoding("bogus"), /DSH_SSH_FLEET_TERMINAL_ENCODING/);
+}
+{
+  // A plugin config value that is not a known encoding falls back to UTF-8
+  // instead of breaking the plugin.
+  assert.equal(makeService({ terminalEncoding: "bogus" }).terminalEncoding(), "utf-8");
+  assert.equal(makeService({ terminalEncoding: "gbk" }).terminalEncoding(), "gb18030");
+  assert.equal(makeService({}).terminalEncoding(), "utf-8");
 }
 
 console.log("terminal-codec: all checks passed");

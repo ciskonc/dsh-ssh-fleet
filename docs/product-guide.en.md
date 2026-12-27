@@ -279,6 +279,8 @@ Expected. Turn on **Settings → SSH Resources → AI command execution policy �
 **The AI asks "new connection or reuse?" for a server that already has one**
 This is a new question, not a failure: that saved server already has a usable connection (the AI's own, another conversation's, or one you opened yourself), so the plugin does not open a second connection behind the AI's back. It lists the candidates and lets the AI pick explicitly — "new" (choice: "new") or "reuse" (choice: "reuse" plus the connection_id). Reusing another conversation's connection still needs your approval in the panel; reusing an unowned connection of your own needs no request.
 
+Reusing someone else's connection means **sharing one physical connection**: the borrowing AI can read that terminal's past output and everything printed afterwards, and it can also type into the connection's interactive terminals (what it types appears in the terminal the other party is using). The borrow card says so — read it before you press 同意. Once the borrow is revoked, the borrower's default pointer to that connection is cleared: it falls back to the "no default connection yet" prompt instead of hitting the borrow gate every time.
+
 **The AI wanted to delete something and was blocked — but it is safe. What now?**
 Click "Approve" on the in-conversation confirmation yourself — simple deletions then go to the trash (recoverable); or release that category in the execution policy; or run it yourself in the terminal.
 

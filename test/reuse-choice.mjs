@@ -454,4 +454,115 @@ test("the tool output schema accepts both shapes and rejects undeclared fields",
   assert.doesNotMatch(connectTool.description, /each agent opens its own connection/i, "the old 'always opens its own' wording is gone");
 });
 
-console.log("W4 reuse-or-new choice: candidates, no-choice gate, new, reuse (own/unowned/borrowed), restricted host, invalid ids and concurrency all passed");
+// ── T1: the shared-terminal disclosure reaches the operator's card ──────────
+test("T1: reusing another agent's connection marks the pending card as shared-terminal and as a reuse request", async () => {
+  const service = makeService({ profile: ordinaryProfile(), connections: [liveConnection()], allowBorrow: false, borrowRequestTimeoutMs: 60 });
+  service.agentScope().setOwner("c1", OTHER);
+  const pending = service.agentConnectProfile({ resource: "dev", agentKey: ME, choice: "reuse", connectionId: "c1" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const cards = service.borrowPendingSummaries();
+  assert.equal(cards.length, 1, "the operator gets a borrow card");
+  assert.equal(cards[0].sharedTerminal, true, "the card discloses the shared terminal");
+  assert.equal(cards[0].reuseRequest, true, "the card says the request is a REUSE, not a command");
+  assert.equal(cards[0].commandDigest, null, "a reuse request has no command to summarize");
+  service.borrowApprove({ agentKey: ME, connectionId: "c1" });
+  const result = await pending;
+  assert.equal(result.ok, true);
+  assert.equal(result.value.borrowed, true);
+});
+
+test("T1: an EXISTING pending exec borrow upgraded by a later reuse also discloses the shared terminal", async () => {
+  const service = makeService({ profile: ordinaryProfile(), connections: [liveConnection()], allowBorrow: false, borrowRequestTimeoutMs: 60 });
+  service.agentScope().setOwner("c1", OTHER);
+  // A plain exec borrow files the card first (no shared-terminal flag).
+  service.acquireBorrow("c1", ME, { command: "uptime" }).catch(() => {});
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(service.borrowPendingSummaries()[0].sharedTerminal, false, "a plain exec borrow does not share the terminal");
+  // The agent now switches to the reuse choice on the SAME connection: the
+  // card on screen must disclose the risk too.
+  const reuseBorrow = service.acquireBorrow("c1", ME, { command: "", sharedTerminal: true, reuseRequest: true });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const cards = service.borrowPendingSummaries();
+  assert.equal(cards.length, 1, "the same card is reused, not a second one");
+  assert.equal(cards[0].sharedTerminal, true, "the card now discloses the shared terminal");
+  assert.equal(cards[0].reuseRequest, true);
+  service.borrowApprove({ agentKey: ME, connectionId: "c1" });
+  assert.equal((await reuseBorrow).ok, true);
+});
+
+// ── T2: an aborted reuse leaves nothing behind ─────────────────────────────
+test("T2: a reuse that is aborted opens nothing and leaves no default pointer or ownership", async () => {
+  const service = makeService({ profile: ordinaryProfile(), connections: [liveConnection()], allowBorrow: false, borrowRequestTimeoutMs: 5_000 });
+  service.agentScope().setOwner("c1", OTHER);
+  const controller = new AbortController();
+  const pending = service.agentConnectProfile({ resource: "dev", agentKey: ME, choice: "reuse", connectionId: "c1", signal: controller.signal });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  controller.abort();
+  const result = await pending;
+  assert.equal(result.ok, false, "an aborted reuse fails");
+  assert.equal(service.connections.size, 1, "no connection was opened");
+  assert.equal(service.agentScope().defaultConnectionOf(ME), undefined, "no default pointer was left behind");
+  assert.equal(service.agentScope().ownerOf("c1"), OTHER, "the ownership did not change");
+  assert.equal(service.agentScope().defaultConnectionOf(OTHER), undefined, "the owner's own default was not touched");
+});
+
+// ── T3: the borrower's default pointer does not survive the revocation ─────
+test("T3: a manual revocation clears the borrower's default pointer, not the owner's", async () => {
+  const service = makeService({ profile: ordinaryProfile(), connections: [liveConnection()], allowBorrow: true });
+  service.agentScope().setOwner("c1", OTHER);
+  service.agentScope().setDefaultConnection(OTHER, "c1");
+  const result = await service.agentConnectProfile({ resource: "dev", agentKey: ME, choice: "reuse", connectionId: "c1" });
+  assert.equal(result.ok, true);
+  assert.equal(service.agentScope().defaultConnectionOf(ME), "c1", "the reuse pointed the borrower's default at the borrowed connection");
+  // The operator revokes the borrow from the panel.
+  service.borrowRevoke({ agentKey: ME, connectionId: "c1" });
+  assert.equal(service.agentScope().defaultConnectionOf(ME), undefined, "the revoked borrow leaves no dangling default pointer");
+  assert.equal(service.agentScope().defaultConnectionOf(OTHER), "c1", "the OWNER's default is untouched");
+  assert.equal(service.agentScope().ownerOf("c1"), OTHER, "the ownership did not change");
+  // The next default call falls back to the no-default guidance.
+  const next = service.resolveConnection(undefined, ME);
+  assert.equal(next.ok, false);
+  assert.equal(next.error.code, "no-default-connection");
+});
+
+test("T3: revoking EVERY borrow (switch off) clears the borrower's default pointer too", async () => {
+  const service = makeService({ profile: ordinaryProfile(), connections: [liveConnection()], allowBorrow: true });
+  service.agentScope().setOwner("c1", OTHER);
+  service.agentScope().setDefaultConnection(OTHER, "c1");
+  const result = await service.agentConnectProfile({ resource: "dev", agentKey: ME, choice: "reuse", connectionId: "c1" });
+  assert.equal(result.ok, true);
+  assert.equal(service.agentScope().defaultConnectionOf(ME), "c1");
+  service.revokeAllBorrowPermissions();
+  assert.equal(service.agentScope().defaultConnectionOf(ME), undefined, "the sweep leaves no dangling default pointer");
+  assert.equal(service.agentScope().defaultConnectionOf(OTHER), "c1", "the OWNER's default is untouched");
+  assert.equal(service.agentScope().ownerOf("c1"), OTHER);
+});
+
+test("T3: a default pointing at an UNOWNED connection is never cleared by a revocation", async () => {
+  const service = makeService({ profile: ordinaryProfile(), connections: [liveConnection()], allowBorrow: true });
+  // The operator's own connection: unowned, and the agent merely points at it.
+  service.agentScope().setDefaultConnectionUnowned(ME, "c1");
+  assert.equal(service.agentScope().defaultConnectionOf(ME), "c1");
+  service.revokeAllBorrowPermissions();
+  assert.equal(service.agentScope().defaultConnectionOf(ME), "c1", "a pointer at an unowned connection the agent never borrowed stays");
+});
+
+// ── T4: the first choice_required really has no side effect at all ─────────
+test("T4: the first choice_required writes no reveal token, no ownership record and no default", async () => {
+  const service = makeService({ profile: ordinaryProfile(), connections: [liveConnection()] });
+  service.agentScope().setOwner("c1", OTHER);
+  const ownershipPuts = [];
+  service.ownershipTable = { put: async (profileId, record) => { ownershipPuts.push([profileId, record]); } };
+  let connects = 0;
+  service.profileConnect = async () => { connects += 1; return { ok: false, error: { message: "must not connect" } }; };
+  const result = await service.agentConnectProfile({ resource: "dev", agentKey: ME });
+  assert.equal(result.ok, true);
+  assert.equal(result.value.status, "choice_required");
+  assert.equal(connects, 0, "no physical connection was opened");
+  assert.equal(ownershipPuts.length, 0, "no ownership record was written");
+  assert.equal(service.agentScope().ownerOf("c1"), OTHER, "the ownership table was not touched");
+  assert.equal(service.agentScope().defaultConnectionOf(ME), undefined, "no default pointer was set");
+  assert.equal(service.connections.get("c1").agentRevealId, undefined, "no reveal token was written (the panel is not touched)");
+});
+
+console.log("W4 reuse-or-new choice: candidates, no-choice gate, new, reuse (own/unowned/borrowed), restricted host, invalid ids, concurrency, disclosure and revocation cleanup all passed");

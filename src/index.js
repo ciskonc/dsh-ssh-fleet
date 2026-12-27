@@ -4423,9 +4423,10 @@ export default class SshOpsService extends TypertRemoteService {
       // Somebody else's connection: the borrow gate decides exactly as it
       // does everywhere else. A refusal leaves NO default pointer behind.
       // sharedTerminal: the borrower adopts an existing PHYSICAL connection,
-      // so the terminal history of that connection is shared with it. The
-      // operator's card says so (W4).
-      const borrow = await this.acquireBorrow(candidate.connectionId, agentKey, { command: "", signal, sharedTerminal: true });
+      // so the terminal history of that connection is shared with it — and
+      // the borrower may also write into that connection's interactive
+      // terminals. The operator's card says so (W4).
+      const borrow = await this.acquireBorrow(candidate.connectionId, agentKey, { command: "", signal, sharedTerminal: true, reuseRequest: true });
       if (!borrow.ok) return { ok: false, error: borrow.error };
     }
     // Point at it WITHOUT claiming ownership.
@@ -9044,10 +9045,14 @@ export default class SshOpsService extends TypertRemoteService {
           host: connection?.host ?? null,
           port: connection?.port ?? null,
           restricted: connection !== undefined && this.isRestrictedHost(connection.profileId),
-          // W4: an ordinary-host borrow that adopts an existing physical
-          // connection shares that connection's terminal history with the
-          // borrower — the card must say so.
-          sharedTerminal: record.sharedTerminal === true,
+         // W4: an ordinary-host borrow that adopts an existing physical
+         // connection shares that connection's terminal history with the
+         // borrower — the card must say so.
+         sharedTerminal: record.sharedTerminal === true,
+          // W4: the request adopts an existing connection as the borrower's
+          // default; there is no command to summarize, so the card names the
+          // intent instead of showing an empty digest.
+          reuseRequest: record.reuseRequest === true,
           policyMode: connection === undefined ? null : (this.resolveExecPolicy(connection.id)?.mode ?? null)
         });
       }
@@ -9725,7 +9730,7 @@ export default class SshOpsService extends TypertRemoteService {
    * @param {string|null} agentKey - the borrowing agent
    * @param {{ meta?: {key:string|null,isSubagent:boolean,ancestors:string[]}|null, command?: string, signal?: AbortSignal|null }} context
    */
-  async acquireBorrow(connectionId, agentKey, { meta = null, command = "", signal = null, sharedTerminal = false } = {}) {
+  async acquireBorrow(connectionId, agentKey, { meta = null, command = "", signal = null, sharedTerminal = false, reuseRequest = false } = {}) {
     if (!isAgentKey(agentKey)) {
       return { ok: false, error: fail("borrow-required", t("该连接属于其他对话，请先建立自己的连接。")) };
     }
@@ -9761,7 +9766,9 @@ export default class SshOpsService extends TypertRemoteService {
     if (borrowTarget?.dead === true || borrowTarget?.closing === true) {
       return { ok: false, error: fail("borrow-denied", t("这条连接已断开，现在不能借用；请稍后重试或改用自己的连接。")) };
     }
-    const digest = this.borrowCommandDigest(command);
+    // A reuse request carries no command: the card says "wants to reuse this
+    // connection" instead of showing an empty command digest.
+    const digest = reuseRequest ? null : this.borrowCommandDigest(command);
     // Switch on: grant directly (source "auto"), still leaving a trace.
     if (this.allowBorrow === true) {
       const granted = scope.grantPermission(agentKey, connectionId, { source: "auto", direct: true, at: now, commandDigest: digest });
@@ -9795,7 +9802,14 @@ export default class SshOpsService extends TypertRemoteService {
     if (cap === "connection-cap") {
       return { ok: false, error: fail("borrow-request-capped", t("该连接的待批借用申请已达上限（3 条），请稍后再试，或改用自己的连接。")) };
     }
-    if (cap === null) scope.requestPermission(agentKey, connectionId, { at: now, commandDigest: digest, sharedTerminal });
+    if (cap === null) scope.requestPermission(agentKey, connectionId, { at: now, commandDigest: digest, sharedTerminal, reuseRequest });
+    else if (cap === "self-pending" && sharedTerminal) {
+      // W4: this agent already has a pending request for the SAME connection
+      // and now asks to reuse it. The one card on screen must also disclose
+      // the shared-terminal risk — upgrade the existing record in place, do
+      // not file a second card and do not touch the authorization semantics.
+      scope.markPendingSharedTerminal(agentKey, connectionId);
+    }
     const waitKey = `${agentKey}\u0000${connectionId}`;
     const outcome = await this.waitBorrowDecision(waitKey, { timeoutMs: this.borrowRequestTimeoutMs, signal });
     if (!outcome.granted) {

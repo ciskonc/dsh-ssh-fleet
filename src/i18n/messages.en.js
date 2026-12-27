@@ -1109,7 +1109,10 @@ export const en = {
   // ── W4: reuse-or-new choice for a saved server ──
   "该服务器只允许 1 个登录会话（单会话主机），新建连接会把正在使用的会话挤下线，因此已拒绝本次新建。请复用现有连接；或请操作者取消勾选该服务器的「单会话主机」后再新建。": "This server keeps only one login session (single-session host), so a new connection would squeeze the session that is in use — this new connection was refused. Reuse the existing connection, or ask the operator to untick “Single-session host” for this server before opening a new one.",
   "否": "no",
-  "对方将复用这条已存在的物理连接，因此可读取该连接终端的历史输出与后续输出。": "The other party will reuse this existing physical connection, so it can read that terminal's past output and everything printed after the approval.",
+  "请求复用连接": "wants to reuse the connection",
+  "对方要复用这条已存在的物理连接作为自己的默认连接（不会新建连接）。": "The other party wants to reuse this existing physical connection as its own default (no new connection is opened).",
+  "对方正在借用这条已存在的物理连接。": "The other party is borrowing this existing physical connection.",
+  "因此对方可读取该连接终端的历史输出与后续输出，也可在该连接的交互终端上输入内容（写入会进入对方正在使用的终端）。": "So the other party can read that terminal's past output and everything printed after the approval, and it can also type into the connection's interactive terminals (what it types enters the terminal the other party is using).",
   "拥有者正在工作": "the owner is working",
   "拥有者空闲": "the owner is idle",
   "拥有者状态未知": "the owner's state is unknown",

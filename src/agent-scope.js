@@ -13,7 +13,7 @@
  * from the prototype alone and never run field initializers).
  */
 
-/** The caller's agent key: its session id, or null for the panel/system. */
+    /** The caller's agent key: its session id, or null for the panel/system. */
 export function agentKeyOf(exec) {
   const id = exec?.agent?.id;
   return typeof id === "string" && id !== "" ? id : null;
@@ -304,6 +304,12 @@ export function createAgentScope() {
       const record = permissions.get(permissionKey(agentKey, connectionId));
       if (record === undefined) return undefined;
       if (record.status === "active" && record.expiresAt !== null && record.expiresAt <= now) {
+        // An expired grant ends the borrow just as a revocation does: the
+        // borrower's default pointer must not stay on a connection it may no
+        // longer use (every later default call would bounce off the gate).
+        // Done BEFORE the status flip: the cleanup checks that the record
+        // still holds a grant.
+        scope.clearDefaultAfterBorrowEnd(agentKey, connectionId);
         record.status = "revoked";
         record.revokedAt = now;
         record.expired = true;
@@ -318,7 +324,7 @@ export function createAgentScope() {
 
     /** File a borrow request. Rate limits: one pending per agent, three per
      * connection. Returns the created record or null when a limit applies. */
-    requestPermission(agentKey, connectionId, { at = Date.now(), commandDigest = null, sharedTerminal = false } = {}) {
+    requestPermission(agentKey, connectionId, { at = Date.now(), commandDigest = null, sharedTerminal = false, reuseRequest = false } = {}) {
       if (!isAgentKey(agentKey) || connectionId === undefined || connectionId === null) return null;
       let pendingForAgent = 0;
       for (const record of permissions.values()) {
@@ -340,6 +346,11 @@ export function createAgentScope() {
         // choice), so the terminal history of that connection is shared with
         // the borrower. The panel's card says so.
         sharedTerminal: sharedTerminal === true,
+        // W4: the request is "adopt this existing connection as my default",
+        // not "run this command" — so the card must not show an empty
+        // command digest where the operator expects to read what is being
+        // approved.
+        reuseRequest: reuseRequest === true,
         requestedAt: at,
         grantedAt: null,
         revokingAt: null,
@@ -352,6 +363,21 @@ export function createAgentScope() {
       };
       permissions.set(permissionKey(agentKey, connectionId), record);
       return record;
+    },
+
+    /**
+     * W4: an agent that already has a PENDING request for this connection
+     * (the self-pending case) now asks to REUSE it — the same physical
+     * connection, so the same card must also disclose the shared-terminal
+     * risk. Upgrades the existing pending record; it never creates a second
+     * one and never changes the authorization semantics.
+     */
+    markPendingSharedTerminal(agentKey, connectionId) {
+      const record = permissions.get(permissionKey(agentKey, connectionId));
+      if (record === undefined || record.status !== "pending") return false;
+      record.sharedTerminal = true;
+      record.reuseRequest = true;
+      return true;
     },
 
     /**
@@ -425,8 +451,36 @@ export function createAgentScope() {
     completePermissionRevocation(agentKey, connectionId, at = Date.now()) {
       const record = permissions.get(permissionKey(agentKey, connectionId));
       if (record === undefined || record.status !== "revoking") return false;
+      // The borrow is over: the borrower's default pointer must not stay on
+      // this connection (it would hit the borrow gate on every call).
+      // Done BEFORE the status flip: the cleanup checks that the record
+      // still holds a grant.
+      scope.clearDefaultAfterBorrowEnd(agentKey, connectionId);
       record.status = "revoked";
       record.revokedAt = at;
+      return true;
+    },
+
+    /**
+     * A borrow ENDED for this agent: drop its default pointer when it still
+     * points at the borrowed connection.
+     *
+     * Only the BORROWER's own pointer is touched, and only when the agent
+     * really held a GRANT on that connection (an active or revoking record —
+     * a request that was merely pending never justified the pointer), the
+     * pointer still points there, and the agent does not own the connection.
+     * An owner's own connection stays their default, and a default that
+     * merely points at an unowned connection the agent never borrowed is
+     * untouched.
+     */
+    clearDefaultAfterBorrowEnd(agentKey, connectionId) {
+      if (!isAgentKey(agentKey)) return false;
+      if (defaults.get(agentKey) !== connectionId) return false;
+      if (scope.ownerOf(connectionId) === agentKey) return false;
+      const record = permissions.get(permissionKey(agentKey, connectionId));
+      if (record === undefined) return false;
+      if (record.status !== "active" && record.status !== "revoking") return false;
+      defaults.delete(agentKey);
       return true;
     },
 

@@ -1049,14 +1049,19 @@ function BorrowCard({ api }) {
         // authorization for the borrower's subagents. Say so on the card.
         const shared = entry.restricted === true;
         // W4: an ordinary-host borrow may adopt an existing PHYSICAL
-        // connection, which shares that connection's terminal history with
-        // the borrower. Say so on the card (the operator must know before
-        // pressing 同意).
+        // connection: the borrower then shares that connection's terminal —
+        // it can READ its history and the output that follows, and it can
+        // WRITE into the connection's interactive terminals (ssh_write). The
+        // operator must know both before pressing 同意, so the card says so.
         const sharedTerminal = entry.sharedTerminal === true;
+        // The reuse request carries no command, so the digest line would be
+        // empty — name the intent instead so the operator knows WHAT they
+        // are approving.
+        const reuseRequest = entry.reuseRequest === true;
         return (
           <div key={key} style={panelStyles.borrowRow}>
             <span style={panelStyles.borrowDigest} title={entry.commandDigest ?? ""}>
-              {entry.agentTitle ? t(`对话「${entry.agentTitle}」`) : `${t("Agent")} ${entry.agentLabel ?? entry.agentKey}`} {t("请求借用连接")} {shortConn(entry.connectionId)}{entry.commandDigest ? `: ${entry.commandDigest}` : ""}
+              {entry.agentTitle ? t(`对话「${entry.agentTitle}」`) : `${t("Agent")} ${entry.agentLabel ?? entry.agentKey}`} {reuseRequest ? t("请求复用连接") : t("请求借用连接")} {shortConn(entry.connectionId)}{entry.commandDigest ? `: ${entry.commandDigest}` : ""}
             </span>
             {shared ? (
               <span style={{ ...panelStyles.borrowDigest, display: "block", whiteSpace: "normal" }}>
@@ -1075,7 +1080,11 @@ function BorrowCard({ api }) {
             ) : null}
             {sharedTerminal && !shared ? (
               <span style={{ ...panelStyles.borrowDigest, display: "block", whiteSpace: "normal" }}>
-                {t("对方将复用这条已存在的物理连接，因此可读取该连接终端的历史输出与后续输出。")}
+                {reuseRequest
+                  ? t("对方要复用这条已存在的物理连接作为自己的默认连接（不会新建连接）。")
+                  : t("对方正在借用这条已存在的物理连接。")}
+                {"\n"}
+                {t("因此对方可读取该连接终端的历史输出与后续输出，也可在该连接的交互终端上输入内容（写入会进入对方正在使用的终端）。")}
               </span>
             ) : null}
             <button type="button" style={panelStyles.btnPrimary} disabled={busyKey === key} onClick={() => decide("approve", entry)}>

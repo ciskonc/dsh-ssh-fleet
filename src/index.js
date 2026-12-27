@@ -998,6 +998,8 @@ export default class SshOpsService extends TypertRemoteService {
       for (const conn of this.connections.values()) {
         conn.closing = true;
         if (conn.reconnectTimer !== null) clearTimeout(conn.reconnectTimer);
+        // W2: the pending cleanup of a dead record dies with the plugin.
+        this.cancelDeadGrace(conn);
         // Unload closes tunnel listeners too: a surviving listener's late
         // accept would call forwardOut on an ended client (#32).
         this.closeConnectionTunnels(conn);

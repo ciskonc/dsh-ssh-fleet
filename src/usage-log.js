@@ -41,6 +41,9 @@ export function createUsageLog({ limit = 500 } = {}) {
         digest: event?.command !== undefined ? digestCommand(event.command) : null,
         source: event?.source ?? null
       };
+      // The reason rides along only when the caller gave one: the entry
+      // shape of every pre-W1 event stays byte-identical.
+      if (event?.reason !== undefined && event?.reason !== null) entry.reason = event.reason;
       events.push(entry);
       while (events.length > limit) events.shift();
       return entry;

@@ -1183,5 +1183,15 @@ export const en = {
   "本地监听由 DSH 主进程（pid ${process.pid}）持有——绝不要 kill 该 pid（等于终止整个 DSH）。": "The local listener is held by the DSH host process (pid ${process.pid}) — never kill that pid (it terminates the whole DSH).",
   "数据面连续 ${record.forwardFailures} 次转发失败，监听已自动关闭以免留下半死端口。最后一次失败：${message}": "Data plane failed ${record.forwardFailures} consecutive forwards; the listener shut itself down to avoid a half-dead port. Last failure: ${message}",
   "重连后重建本地监听失败（端口 ${tunnel.bindPort} 可能仍被占用，等其释放后重新 tunnel_start）：${error.message}": "Listener rebuild after reconnect failed (port ${tunnel.bindPort} may still be occupied; wait for it to clear, then tunnel_start again): ${error.message}",
-  "重连后重建 SOCKS5 监听失败（端口 ${tunnel.bindPort}）：${error.message}": "SOCKS5 listener rebuild after reconnect failed (port ${tunnel.bindPort}): ${error.message}"
+  "重连后重建 SOCKS5 监听失败（端口 ${tunnel.bindPort}）：${error.message}": "SOCKS5 listener rebuild after reconnect failed (port ${tunnel.bindPort}): ${error.message}",
+  // ── W1: why a connection went away (the closed close-reason vocabulary) ────
+  "网络故障导致断开": "Dropped by a network failure",
+  "操作者手动关闭": "Closed by the operator",
+  "Agent 主动断开": "Closed by an agent",
+  "资源页批量断开": "Closed for the whole saved server",
+  "空闲回收断开": "Reclaimed after idle time",
+  "归属结束回收断开": "Reclaimed after the owner conversation ended",
+  "连接失败回滚": "Rolled back after a failed setup",
+  "临时连接清理": "Cleaned up after a temporary connection",
+  "原因未知": "Reason unknown"
 };

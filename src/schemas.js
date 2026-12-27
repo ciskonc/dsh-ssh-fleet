@@ -409,6 +409,9 @@ export const usageLogEntrySchema = z.object({
   connectionId: z.string().nullable().optional(),
   digest: z.string().nullable().optional(),
   source: z.string().nullable().optional(),
+  // W1: the close reason. Optional and nullable: entries written before the
+  // reason existed carry none, and the panel reads that as "unknown".
+  reason: z.string().nullable().optional(),
   // v0.8.0 step 3b: best-effort conversation title (host-side cached fold);
   // absent when the host has none — the panel falls back to the short label.
   agentTitle: z.string().optional()

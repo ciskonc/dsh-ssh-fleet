@@ -334,7 +334,7 @@ export const TYPERT = {
           { name: "SshSetDefaultConnectionRequest", declaration: "export interface SshSetDefaultConnectionRequest { readonly agentKey: string; readonly connectionId: string; }" },
           { name: "SshSetDefaultConnectionResult", declaration: "export type SshSetDefaultConnectionResult = SshResult<{ agentKey: string; connectionId: string; borrowed: boolean }>" },
           { name: "SshUsageLogListRequest", declaration: "export interface SshUsageLogListRequest { readonly limit?: number; readonly after?: number; readonly before?: number; readonly agentKey?: string; readonly connectionId?: string; }" },
-          { name: "SshUsageLogEntry", declaration: "export interface SshUsageLogEntry { readonly at: string; readonly kind: string; readonly agentKey?: string | null; readonly connectionId?: string | null; readonly digest?: string | null; readonly source?: string | null; readonly agentTitle?: string; }" },
+          { name: "SshUsageLogEntry", declaration: "export interface SshUsageLogEntry { readonly at: string; readonly kind: string; readonly agentKey?: string | null; readonly connectionId?: string | null; readonly digest?: string | null; readonly source?: string | null; readonly reason?: string | null; readonly agentTitle?: string; }" },
           { name: "SshUsageLogListResult", declaration: "export type SshUsageLogListResult = SshResult<{ events: SshUsageLogEntry[] }>" },
           { name: "SshOwnershipConfirmRequest", declaration: "export interface SshOwnershipConfirmRequest { readonly profileId?: string; readonly connectionId?: string; readonly all?: boolean; }" },
           { name: "SshOwnershipConfirmResult", declaration: "export type SshOwnershipConfirmResult = SshResult<{ remaining: number }>" },

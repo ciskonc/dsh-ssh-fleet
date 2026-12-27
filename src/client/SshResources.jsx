@@ -8,6 +8,7 @@ import { sshUiRequestSurface, sshUiSetConnections, sshUiSetError, sshUiSetFeatur
 import { requestPaneOpen } from "./pane-selection.js";
 import { privateKeyProblem } from "./pemkey.js";
 import { t } from "../i18n/core.js";
+import { closeReasonLabel } from "../close-reason.js";
 import { useLanguage } from "./locale.js";
 import { ResourceWorkspaces } from "./ResourceWorkspaces.jsx";
 import { TIER_ORDER, execPolicyLabel, execPolicyLooseningDetail } from "./exec-policy-ui.js";
@@ -1491,7 +1492,10 @@ export function SshResources({ api, credentials, pluginManager, openPluginManage
                   <span style={styles.usageLogCell}>{new Date(entry.at).toLocaleString()}</span>
                   <span style={styles.usageLogCell}>{entry.agentTitle ?? (entry.agentKey ? `agent-${entry.agentKey.slice(-8)}` : "—")}</span>
                   <span style={styles.usageLogCell}>{entry.connectionId ? `#${entry.connectionId.slice(-8)}` : "—"}</span>
-                  <span style={styles.usageLogCell}>{entry.kind}</span>
+                  <span style={styles.usageLogCell}>
+                    {entry.kind}
+                    {entry.kind === "connection-lost" ? ` · ${closeReasonLabel(entry.reason ?? null)}` : ""}
+                  </span>
                   <span style={styles.usageLogCell}>{entry.digest ?? ""}</span>
                 </div>
               ))}

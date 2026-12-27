@@ -28,6 +28,17 @@ import { buildTrashCommand, parseSimpleDeleteCommand, parseTrashOutput } from ".
 import { scpCommand, scpDownload, scpDownloadToFile, scpUpload, scpUploadFromFile } from "./scp.js";
 import { redactForModel } from "./redact.js";
 import { createUsageLog, digestCommand, isExpiredUsageRecord, usageEventRowId } from "./usage-log.js";
+import {
+  CLOSE_REASON_AGENT,
+  CLOSE_REASON_CLEANUP,
+  CLOSE_REASON_OPERATOR,
+  CLOSE_REASON_PROFILE,
+  CLOSE_REASON_ROLLBACK,
+  CLOSE_REASON_TRANSPORT_LOST,
+  normalizeCloseReason,
+  reclaimCloseReason,
+  transportCloseSource
+} from "./close-reason.js";
 import { PEER_ACTIVITY_WINDOW_MS, REMOTE_PROBE_COMMAND, REMOTE_PROBE_RETRY_MS, hostKeyOf, maskPeerDigest, parseRemoteProbe, shouldSuppressPeerActivity, shellSyntaxNoteKey } from "./exec-hints.js";
 import { isTransientConnectError } from "./net-errors.js";
 import { buildSingleSessionEvidence, detectPeerSqueeze, findRestrictedHostConnection, looksLikeSessionLimit, parseSshdConfig, restrictedHostState } from "./restricted-host.js";
@@ -404,6 +415,11 @@ const usageRecordSchema = z.object({
   connectionId: z.string().nullable(),
   digest: z.string().nullable(),
   source: z.string().nullable(),
+  // W1: the optional close reason. It MUST be declared here or the storage
+  // domain's read filter strips it and the reason is gone after a restart.
+  // Optional (not required): records written before W1 have no reason and
+  // must still load — they read as "unknown", never as a silent "operator".
+  reason: z.string().nullable().optional(),
   at: z.string()
 });
 
@@ -1200,7 +1216,7 @@ export default class SshOpsService extends TypertRemoteService {
       history.sort((left, right) => String(left.record?.at ?? "").localeCompare(String(right.record?.at ?? "")));
       for (const { record } of history.slice(-500)) {
         if (typeof record?.kind === "string") {
-          this.usageLog.record({ kind: record.kind, agentKey: record.agentKey ?? null, connectionId: record.connectionId ?? null, source: record.source ?? null, command: record.digest === null ? undefined : record.digest });
+          this.usageLog.record({ kind: record.kind, agentKey: record.agentKey ?? null, connectionId: record.connectionId ?? null, source: record.source ?? null, command: record.digest === null ? undefined : record.digest, reason: normalizeCloseReason(record.reason) });
         }
       }
       // Boot-time retention prune (design §3): drops events older than the
@@ -1449,7 +1465,7 @@ export default class SshOpsService extends TypertRemoteService {
       return session !== undefined && session.exited === null && session.stream !== null;
     });
     const rollback = async (error) => {
-      if (!state.reused) await this.disconnect({ connectionId }).catch(() => {});
+      if (!state.reused) await this.disconnect({ connectionId }, { reason: CLOSE_REASON_ROLLBACK }).catch(() => {});
       else if (openedSessionId !== null) await this.closeSession({ sessionId: openedSessionId }).catch(() => {});
       throw new RemoteWorkspacePathError(error.message, REMOTE_WORKSPACE_OFFLINE);
     };
@@ -2250,6 +2266,10 @@ export default class SshOpsService extends TypertRemoteService {
       dead: true,
       closing: false,
       connecting: true,
+      // W1: whether this connection's transport loss was already recorded as
+      // a usage event (so a later close of the dead record is not logged
+      // twice). Cleared when the transport is restored.
+      lossRecorded: false,
       // Single-session-host flag copied from the saved resource after the
       // handshake (step two G): it feeds the panel rows and the failure
       // guidance when a second login under the same profile fails.
@@ -2495,6 +2515,10 @@ export default class SshOpsService extends TypertRemoteService {
         });
         record.dead = false;
         record.reconnectAttempts = 0;
+        // W1: the transport is back. The outage was already recorded (reason
+        // transport-lost), so a later deliberate close of THIS connection is a
+        // new event of its own and must be recorded again.
+        record.lossRecorded = false;
         await this.persistFirstSeenHostKey(record);
         return { ok: true };
       } catch (error) {
@@ -2807,7 +2831,13 @@ export default class SshOpsService extends TypertRemoteService {
     // of a dead connection) and a held write lease is torn down so parked
     // owners/waiters wake instead of circling a dead socket. Active
     // permissions survive; the reconnect path stamps them (S10).
-    this.handleConnectionLostForAgents(record.id);
+    // The one and only failure class: the transport really died. The detail
+    // rides in `source` as a WHITELISTED token (never a raw error message).
+    record.lossRecorded = true;
+    this.handleConnectionLostForAgents(record.id, {
+      reason: CLOSE_REASON_TRANSPORT_LOST,
+      source: transportCloseSource(error, { squeezed: squeeze.squeezed === true })
+    });
     try { this.agentScope().releaseLease(record.id, null); } catch {}
     try { this.kickLeaseWaiters(record.id); } catch {}
     this.scheduleReconnect(record);
@@ -3306,7 +3336,7 @@ export default class SshOpsService extends TypertRemoteService {
   async profileDisconnect(request) {
     try {
       const targets = [...this.connections.values()].filter((connection) => connection.profileId === request.profileId);
-      for (const record of targets) await this.disconnect({ connectionId: record.id });
+      for (const record of targets) await this.disconnect({ connectionId: record.id }, { reason: CLOSE_REASON_PROFILE });
       // Disconnecting every live connection for a profile also retires its
       // persisted ownership record (0.7.5 搭车小修): no connection remains to
       // own, so the row would otherwise linger as ghost data. Best effort.
@@ -3923,7 +3953,7 @@ export default class SshOpsService extends TypertRemoteService {
     const rollback = async (error) => {
       // Undo the default/owner this attempt set, then drop the transport.
       if (isAgentKey(agentKey)) this.agentScope().clearDefaultConnection(agentKey, connectionId);
-      await this.disconnect({ connectionId }).catch(() => {});
+      await this.disconnect({ connectionId }, { reason: CLOSE_REASON_ROLLBACK }).catch(() => {});
       return { ok: false, error };
     };
     let terminalOpened = false;
@@ -3997,7 +4027,7 @@ export default class SshOpsService extends TypertRemoteService {
       return { ok: false, error: fail("exec-failed", error.message) };
     } finally {
       // Only a connection this call opened may be closed again.
-      if (live === null) await this.disconnect({ connectionId }).catch(() => {});
+      if (live === null) await this.disconnect({ connectionId }, { reason: CLOSE_REASON_CLEANUP }).catch(() => {});
     }
   }
 
@@ -4573,9 +4603,28 @@ export default class SshOpsService extends TypertRemoteService {
     return { ok: true, value: { closed: true } };
   }
 
-  async disconnect(request) {
+  /**
+   * Close one connection.
+   *
+   * W1: `options.reason` says WHY (the closed vocabulary in
+   * src/close-reason.js). The RPC entry (`disconnect` from the panel) is the
+   * operator's close; every internal caller names its own reason, so the
+   * usage log can tell an operator's click, an agent's request, a reclaim, a
+   * rollback and a temporary cleanup apart — and none of them is ever
+   * mistaken for a transport failure.
+   */
+  async disconnect(request, options = {}) {
     const conn = this.connections.get(request.connectionId);
     if (conn === void 0) return { ok: false, error: fail("no-connection", noConnectionGuidance(request.connectionId, this.savedResourceNameList(), this.agentAutoConnect)) };
+    // The RPC entry carries no reason: the panel's close is the operator's.
+    const reason = normalizeCloseReason(options?.reason) ?? CLOSE_REASON_OPERATOR;
+    // A record whose transport already died was recorded as a loss when it
+    // died (reason: transport-lost). Closing that dead record afterwards must
+    // NOT write a second loss record — the operator's click on a dead tab is
+    // cleanup, not a new outage. The flag is cleared when the transport comes
+    // back, so a LATER deliberate close of the recovered connection is logged
+    // as its own (operator/agent/…) event.
+    const alreadyLost = conn.lossRecorded === true;
     // Explicit disconnect: never auto-reconnect, and stop any in-flight one.
     conn.closing = true;
     if (conn.reconnectTimer !== null) {
@@ -4603,7 +4652,7 @@ export default class SshOpsService extends TypertRemoteService {
     // and wake every queued exec with "connection lost" (step two C/F).
     this.cancelExecQueue(request.connectionId);
     this.kickLeaseWaiters(request.connectionId);
-    this.handleConnectionLostForAgents(request.connectionId);
+    this.handleConnectionLostForAgents(request.connectionId, { reason, record: !alreadyLost });
     this.agentScope().forgetConnection(request.connectionId);
     try { conn.client.end(); } catch {}
     for (const hop of conn.hops ?? []) { try { hop.end(); } catch {} }
@@ -8105,9 +8154,30 @@ export default class SshOpsService extends TypertRemoteService {
    * flow, and a storage hiccup must never surface to the caller.
    */
   async logUsage(kind, { agentKey = null, connectionId = null, command = undefined, source = null } = {}) {
+    return this.logUsageWithReason(kind, { agentKey, connectionId, command, source });
+  }
+
+  /**
+   * The usage log's writer with the W1 close reason attached.
+   *
+   * `reason` is optional and comes from the CLOSED vocabulary in
+   * src/close-reason.js: a value outside it is dropped (never stored), and a
+   * missing reason stays missing — an old record reads as "unknown", never as
+   * a silent "operator". The reason rides along in `source` when the caller
+   * has no better place for it, so old consumers of `source` keep working.
+   */
+  async logUsageWithReason(kind, { agentKey = null, connectionId = null, command = undefined, source = null, reason = null } = {}) {
     // Guard: bare-prototype test worlds (Object.create(SshOpsService
     // .prototype)) have no usageLog field; the log must stay decoration-only.
-    const entry = this.usageLog?.record({ kind, agentKey, connectionId, command, source });
+    const normalized = normalizeCloseReason(reason);
+    const entry = this.usageLog?.record({
+      kind,
+      agentKey,
+      connectionId,
+      command,
+      source,
+      ...(normalized === null ? {} : { reason: normalized })
+    });
     if (entry === undefined) return;
     try {
       // v0.8.0 step 3b (design §3 / D12): NEW events carry the day-shard key
@@ -8123,6 +8193,9 @@ export default class SshOpsService extends TypertRemoteService {
         source: entry.source,
         at: entry.at
       };
+      // Only a real reason is persisted; a missing one stays absent so old
+      // rows keep loading and the read filter never has to guess.
+      if (entry.reason !== undefined && entry.reason !== null) record.reason = entry.reason;
       await this.usageTable.put(rowId, record);
       this.usageIndex?.set(rowId, record);
       // Write-time on-demand prune (design §3): debounced to at most once an
@@ -8241,6 +8314,9 @@ export default class SshOpsService extends TypertRemoteService {
             connectionId: record.connectionId ?? null,
             digest: record.digest ?? null,
             source: record.source ?? null,
+            // W1: absent on records written before the close reason existed —
+            // the panel then reads it as "unknown", never as a fault.
+            reason: normalizeCloseReason(record.reason),
             ...(title !== null ? { agentTitle: title } : {})
           };
         })
@@ -8932,14 +9008,14 @@ export default class SshOpsService extends TypertRemoteService {
    * `cancelExecQueue` (排队部分) are called by the disconnect/transport paths
    * already; they stay there so manual disconnects behave identically.
    */
-  handleConnectionLostForAgents(connectionId) {
+  handleConnectionLostForAgents(connectionId, { reason = null, source = null, record = true } = {}) {
     if (connectionId === undefined || connectionId === null) return;
     const scope = this.agentScope();
     // Remember the outage: NEW borrow requests for this connection are
     // refused immediately instead of parking on a dead transport (the flag
     // clears when the transport is restored).
     this.borrowDeadConnections?.add(connectionId);
-    void this.logUsage("connection-lost", { connectionId });
+    if (record) void this.logUsageWithReason("connection-lost", { connectionId, reason, source });
     // Wake suspended borrow calls on THIS connection with "connection lost".
     for (const waitKey of [...(this.borrowWaits ?? []).keys()]) {
       if (!waitKey.endsWith(`\u0000${connectionId}`)) continue;
@@ -9563,7 +9639,7 @@ export default class SshOpsService extends TypertRemoteService {
       //    bypasses the borrower no-disconnect guard, which only guards
       //    AGENT-initiated disconnectCurrentConnection. disconnect() clears
       //    ownership, permissions, directories, queue and lease (forgetConnection).
-      await this.disconnect({ connectionId });
+      await this.disconnect({ connectionId }, { reason: reclaimCloseReason(reason) });
       void this.logUsage("reclaim", { agentKey: endedOwnerKey, connectionId, source: reason });
       return true;
     } finally {
@@ -10205,7 +10281,7 @@ export default class SshOpsService extends TypertRemoteService {
     // agent's own teardown clears it — a failed connect's rollback and the
     // operator's disconnect leave the record alone.
     const connProfileId = this.connections.get(selected.connectionId)?.profileId ?? null;
-    const result = await this.disconnect({ connectionId: selected.connectionId });
+    const result = await this.disconnect({ connectionId: selected.connectionId }, { reason: CLOSE_REASON_AGENT });
     if (result.ok && isAgentKey(request?.agentKey ?? null) && connProfileId !== null
         && this.agentScope().ownerOf(selected.connectionId) === null) {
       try { await this.ownershipTable?.delete(connProfileId); } catch {}

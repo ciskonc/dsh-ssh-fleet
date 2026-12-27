@@ -629,7 +629,7 @@ export function registerSshSessionTools(ctx, service) {
 
   ctx.tools.register(defineTool({
     name: "ssh_exec",
-    description: "Run one non-interactive SSH command. Omit connection_id for your own default connection. A connection_id taken from conversation history rather than your own ssh_connect result must be checked with ssh_inspect first: ownership is per session and is not inherited by forked or resumed sessions, and using someone else's connection suspends this call until the operator approves. Use ssh_write for interactive shells, containers or onward SSH. On Linux, starts in the verified CWD of one idle terminal shell, or login CWD if no shell is detected. Busy, ambiguous or inaccessible CWD fails. DSH permissions apply. Destructive commands require operator approval to run once. Never retry or bypass rejection. The terminal also shows the command and output. Results may open with up to two notes under the cwd line: the remote shell (when its syntax differs from bash — e.g. zsh fails on an unmatched glob; shown once per session per connection) and a warning that another session ran a command on this host seconds ago (not shown while the connection is shared through an approved borrow). Read them before composing the next command.",
+    description: "Run one non-interactive SSH command. Omit connection_id for your own default connection. A connection_id taken from conversation history rather than your own ssh_connect result must be checked with ssh_inspect first: ownership is per session and is not inherited by forked or resumed sessions, and using someone else's connection suspends this call until the operator approves. Use ssh_write for interactive shells, containers or onward SSH. On Linux, starts in the verified CWD of one idle terminal shell, or login CWD if no shell is detected. Busy, ambiguous or inaccessible CWD fails. DSH permissions apply. Destructive commands require operator approval to run once. Never retry or bypass rejection. The terminal also shows the command and output. Results may open with up to two notes under the cwd line: the remote shell (when its syntax differs from bash — e.g. zsh fails on an unmatched glob; shown once per session per connection) and a warning that another session ran a command on this host seconds ago (not shown while the connection is shared through an approved borrow). Read them before composing the next command. If the transport drops before the command finishes, the result carries outcome \"unknown\" and incomplete: true — exitCode is null and stdout/stderr hold only the bytes that arrived before the break. That output is partial: the command may or may not have run on the remote, and it is never replayed automatically, so check the remote state before deciding to retry.",
     parameters: {
       connection_id: { type: "string", description: CONNECTION_ID_DESCRIPTION },
       command: { type: "string", required: true, description: "The shell command to execute." },
@@ -663,6 +663,15 @@ export function registerSshSessionTools(ctx, service) {
           truncated: { type: "boolean", required: true },
           timedOut: { type: "boolean", required: true },
           redacted: { type: "boolean", required: true },
+          // W3: the outcome of the run. "unknown" means the transport dropped
+          // before the command finished: exitCode is null and stdout/stderr
+          // carry only the bytes that had arrived when it broke. The fields
+          // below are absent on every other (older) result.
+          outcome: { type: "string", enum: ["complete", "timeout", "unknown"] },
+          incomplete: { type: "boolean" },
+          // The bounded, redacted local copy of the partial output.
+          partialLogPath: { type: "string" },
+          partialLogBytes: { type: "integer" },
           blocked: { type: "boolean" },
           reason: { type: "string" },
           command: { type: "string" },
@@ -701,21 +710,28 @@ export function registerSshSessionTools(ctx, service) {
         }
         const out = value.stdout ?? "";
         const err = value.stderr ?? "";
+        // W3: an unknown outcome is not a normal result — the transport
+        // dropped before the command finished, so the output is only what had
+        // arrived when it broke and there is no exit code at all.
+        const unknown = value.outcome === "unknown";
         let body = out;
         if (err.length > 0) {
           if (body.length > 0 && !body.endsWith("\n")) body += "\n";
           body += `[stderr]\n${err}`;
         }
-        if (body.length === 0) body = "(no output)";
+        if (body.length === 0) body = unknown ? t("(断开前没有收到任何输出)") : "(no output)";
         if (value.exitCode !== null && value.exitCode !== 0) body += `\n[exit code: ${value.exitCode}]`;
         if (value.timedOut) body += "\n[command timed out]";
         if (value.truncated) body += "\n[output truncated for safe model context]";
         if (value.redacted) body += "\n[sensitive values redacted]";
         // Where the command ran. First line, so relative-path output always
-        // has its context above it; null spells out the home fallback.
+        // has its context above it; null spells out the home fallback — but
+        // an unknown outcome confirms nothing, so it must not claim a home.
         const cwdNote = value.cwd
           ? `[cwd: ${value.cwd}]`
-          : "[cwd: login directory — no interactive shell directory detected]";
+          : unknown
+            ? t("[cwd: 未知（传输在命令完成前断开，未确认执行目录）]")
+            : "[cwd: login directory — no interactive shell directory detected]";
         // 0.6.4 hints, directly under the cwd line so they are read before the
         // output: which shell answers here, and who else just used this host.
         const notes = [];
@@ -727,7 +743,18 @@ export function registerSshSessionTools(ctx, service) {
         if (value.peerActivity) {
           notes.push(t(`⚠ 另一个会话（${value.peerActivity.agent}）${value.peerActivity.secondsAgo} 秒前在这台主机执行过：${value.peerActivity.digest}`));
         }
-        return [{ type: "text", text: `${cwdNote}\n${notes.length > 0 ? `${notes.join("\n")}\n` : ""}${body}` }];
+        // The unknown banner comes first: it is the one thing the agent must
+        // read before it treats the output below as a finished command.
+        const banner = unknown
+          ? [
+            t("⚠️ 结果未知：SSH 传输在命令完成前断开"),
+            t("· 命令可能已经在远端执行，也可能没有；本次不会自动重放"),
+            t("· 以下只是断开前已收到的部分输出，不是完整结果"),
+            t("· 请先检查远端状态，再决定是否重试")
+          ].join("\n")
+          : "";
+        const head = [cwdNote, ...notes].join("\n");
+        return [{ type: "text", text: `${banner.length > 0 ? `${banner}\n` : ""}${head}\n${body}` }];
       }
     },
     async execute(args, exec) {

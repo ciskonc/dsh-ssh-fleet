@@ -28,6 +28,7 @@ import { EXEC_CWD_ERROR_PREFIX, buildAgentCwdCommand, buildCwdAwareCommand, exec
 import { buildTrashCommand, parseSimpleDeleteCommand, parseTrashOutput } from "./trash.js";
 import { scpCommand, scpDownload, scpDownloadToFile, scpUpload, scpUploadFromFile } from "./scp.js";
 import { redactForModel } from "./redact.js";
+import { defaultPartialLogDir, writePartialExecLog } from "./exec-partial-log.js";
 import { createUsageLog, digestCommand, isExpiredUsageRecord, usageEventRowId } from "./usage-log.js";
 import {
   CLOSE_REASON_AGENT,
@@ -1010,8 +1011,19 @@ export default class SshOpsService extends TypertRemoteService {
       // The remote's output encoding. Undefined means UTF-8; an operator who
       // knows the remote speaks GBK/GB18030 sets it explicitly.
       terminalEncoding: parseTerminalEncoding(),
+      // W3: the local partial-output log directory. `false` turns the write
+      // off, a string overrides the default location.
+      execPartialLogDir: undefined,
       ...config
     };
+    // Where the W3 partial-output logs go. Undefined on a service built
+    // without the constructor (the panel and the unit tests build one with
+    // Object.create): those never write a file to the operator's home.
+    this.partialLogDirPath = this.config.execPartialLogDir === false
+      ? null
+      : (typeof this.config.execPartialLogDir === "string" && this.config.execPartialLogDir !== ""
+        ? this.config.execPartialLogDir
+        : defaultPartialLogDir());
     // Tear down all connections when the plugin fiber unloads.
     ctx.effect(() => () => {
       for (const task of this.transferTasks.entries.values()) task.controller.abort(new Error("Plugin unloaded"));
@@ -5401,15 +5413,27 @@ export default class SshOpsService extends TypertRemoteService {
     let state;
     try {
       state = await this.collectExecOutput(client, sent, timeoutMs);
-    } catch (error) {
-      // The transport may have died between the liveness check and the exec.
-      if (conn.dead || conn.client !== client) {
-        return { ok: false, error: fail("exec-outcome-unknown", t("SSH 在收到命令结果前断开。执行结果未知，请检查远端状态后再决定是否重试。")) };
-      }
-      return { ok: false, error: fail("exec-failed", error.message) };
+    } catch {
+      // The transport may have died between the liveness check and the exec:
+      // the channel never opened, so the command may or may not have reached
+      // the far side. The outcome is UNKNOWN. The service keeps the
+      // `exec-outcome-unknown` code (the safety test pins it, and the
+      // "dispatched exactly once" rule depends on it); the tool boundary maps
+      // it to a structured, incomplete result. Nothing here re-dispatches.
+      return await this.unknownExecOutcome(commandId, conn, startedAt, startedAtMs, {
+        stdout: "", stderr: "", truncated: false
+      });
     }
-    if (!state.timedOut && state.exitCode === null && (conn.dead || conn.client !== client || state.streamError)) {
-      return { ok: false, error: fail("exec-outcome-unknown", t("SSH 在收到命令结果前断开。执行结果未知，请检查远端状态后再决定是否重试。")) };
+    if (!state.timedOut && state.exitCode === null) {
+      // The channel closed without an exit status, the stream errored, or the
+      // transport died underneath us. A close WITHOUT an exit code is not a
+      // normal completion: the server never sent one, so reporting success
+      // would invent both the exit code and the completion.
+      return await this.unknownExecOutcome(commandId, conn, startedAt, startedAtMs, {
+        stdout: state.stdout ?? "",
+        stderr: state.stderr ?? "",
+        truncated: state.truncated === true
+      });
     }
     const { cwd, stdout: execStdout } = extractExecCwd(state.stdout);
     let stdout = execStdout;
@@ -5471,6 +5495,60 @@ export default class SshOpsService extends TypertRemoteService {
       ));
     }
     return { ok: true, value };
+  }
+
+  /**
+   * W3: the transport dropped before the command finished. The outcome is
+   * UNKNOWN — the command may or may not have run on the far side, and no
+   * exit code exists. The bytes that DID arrive travel with the error as
+   * `partial`, so the tool boundary can hand them to the agent instead of
+   * dropping them on the floor.
+   *
+   * The service keeps the `exec-outcome-unknown` code; nothing here retries,
+   * replays or re-dispatches the command.
+   */
+  async unknownExecOutcome(commandId, conn, startedAt, startedAtMs, partial) {
+    const safeStdout = redactForModel(partial.stdout ?? "");
+    const safeStderr = redactForModel(partial.stderr ?? "");
+    const finishedAt = new Date().toISOString();
+    const error = fail("exec-outcome-unknown", t("SSH 在收到命令结果前断开。执行结果未知，请检查远端状态后再决定是否重试。"));
+    error.partial = {
+      outcome: "unknown",
+      incomplete: true,
+      // Unknown means unknown: there is no exit code to report.
+      exitCode: null,
+      stdout: safeStdout.text,
+      stderr: safeStderr.text,
+      // The working directory is only reported when it was confirmed; a
+      // dropped transport never confirms it.
+      cwd: null,
+      commandId,
+      startedAt,
+      finishedAt,
+      durationMs: Date.now() - startedAtMs,
+      truncated: partial.truncated === true,
+      redacted: safeStdout.redacted || safeStderr.redacted
+    };
+    // One bounded, redacted file on the operator's machine. Best effort: a
+    // failed write only means no path is reported, never a failed command.
+    if (typeof this.partialLogDirPath === "string") {
+      const written = await writePartialExecLog({
+        commandId,
+        host: conn?.host ?? null,
+        stdout: safeStdout.text,
+        stderr: safeStderr.text,
+        startedAt,
+        finishedAt,
+        durationMs: error.partial.durationMs,
+        outcome: "unknown",
+        truncated: error.partial.truncated
+      }, { dir: this.partialLogDirPath, maxBytes: this.config?.maxCommandOutputBytes ?? 64 * 1024 });
+      if (written.ok) {
+        error.partial.partialLogPath = written.path;
+        error.partial.partialLogBytes = written.bytes;
+      }
+    }
+    return { ok: false, error };
   }
 
   /**
@@ -10204,7 +10282,41 @@ export default class SshOpsService extends TypertRemoteService {
           }
         };
       }
-      if (!result.ok) return result;
+      if (!result.ok) {
+        // W3: an unknown outcome is not a failure the agent can act on — it
+        // is a result whose exit code is unknown. The service keeps the
+        // `exec-outcome-unknown` code; the tool boundary turns it into a
+        // structured result so the bytes that did arrive reach the model
+        // instead of a plain-text error that drops them.
+        if (result.error?.code === "exec-outcome-unknown" && result.error.partial !== undefined) {
+          const partial = result.error.partial;
+          const now = new Date().toISOString();
+          return {
+            ok: true,
+            value: {
+              connectionId: selected.connectionId,
+              host: selected.connection.host,
+              exitCode: null,
+              stdout: partial.stdout ?? "",
+              stderr: partial.stderr ?? "",
+              cwd: partial.cwd ?? null,
+              commandId: partial.commandId ?? "",
+              startedAt: partial.startedAt ?? now,
+              finishedAt: partial.finishedAt ?? now,
+              durationMs: partial.durationMs ?? 0,
+              truncated: partial.truncated === true,
+              timedOut: false,
+              redacted: partial.redacted === true,
+              outcome: "unknown",
+              incomplete: true,
+              ...(typeof partial.partialLogPath === "string"
+                ? { partialLogPath: partial.partialLogPath, partialLogBytes: partial.partialLogBytes ?? 0 }
+                : {})
+            }
+          };
+        }
+        return result;
+      }
       const { exitCode, stdout, stderr, cwd, commandId, startedAt, finishedAt, durationMs, truncated, timedOut } = result.value;
       const safeStdout = redactForModel(stdout);
       const safeStderr = redactForModel(stderr);

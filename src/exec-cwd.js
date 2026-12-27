@@ -120,7 +120,10 @@ export function extractExecCwd(stdout) {
   const text = String(stdout ?? '');
   if (!text.startsWith(EXEC_CWD_MARKER)) return { cwd: null, stdout: text };
   const newline = text.indexOf('\n');
-  if (newline === -1) return { cwd: null, stdout: '' };
+  // An incomplete marker line (the transport dropped mid-line) must not
+  // swallow what did arrive: the text is handed on unchanged and the
+  // directory stays unconfirmed.
+  if (newline === -1) return { cwd: null, stdout: text };
   const encoded = text.slice(EXEC_CWD_MARKER.length, newline);
   // The encoded pwd may or may not carry a trailing newline (legacy report
   // kept the base64 line break; the step-two builder strips it with tr -d).

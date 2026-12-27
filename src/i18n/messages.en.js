@@ -118,6 +118,13 @@ export const en = {
   "没有匹配的服务器。": "No matching servers.",
   "无法预览备份，请检查文件、口令和主机指纹。": "Could not preview the backup. Check the file, passphrase and host fingerprints.",
   "SSH 在收到命令结果前断开。执行结果未知，请检查远端状态后再决定是否重试。": "SSH disconnected before the command result arrived. The outcome is unknown. Check the remote state before retrying.",
+  // ── W3: an exec whose outcome is unknown (the transport dropped mid-run) ──
+  "⚠️ 结果未知：SSH 传输在命令完成前断开": "⚠️ Outcome unknown: the SSH transport dropped before the command finished",
+  "· 命令可能已经在远端执行，也可能没有；本次不会自动重放": "· The command may or may not have run on the remote; this call is never replayed automatically",
+  "· 以下只是断开前已收到的部分输出，不是完整结果": "· What follows is only the partial output received before the disconnect, not the complete result",
+  "· 请先检查远端状态，再决定是否重试": "· Check the remote state first, then decide whether to retry",
+  "[cwd: 未知（传输在命令完成前断开，未确认执行目录）]": "[cwd: unknown (the transport dropped before the command finished; the directory was never confirmed)]",
+  "(断开前没有收到任何输出)": "(no output arrived before the disconnect)",
   "跳板链存在循环": "Jump chain contains a cycle",
   "跳板链包含重复服务器": "Jump chain repeats a server",
   "保存服务器失败": "Could not save server",

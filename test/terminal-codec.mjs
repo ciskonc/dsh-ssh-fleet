@@ -1,13 +1,13 @@
 // Chinese text through the SSH byte streams: characters split across chunks,
-// a remote that answers in GBK instead of UTF-8, invalid bytes, and the caps
-// that cut a string. Every case must stay readable — no U+FFFD debris, no
-// crash, no lost character.
+// the encoding the remote actually speaks, invalid bytes, the caps that cut
+// a string, and the flushes that must not drop a trailing character.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import SshOpsService from "../src/index.js";
 import {
   createByteDecoder,
   decodeBytes,
+  normalizeTerminalEncoding,
   sliceUtf8,
   completeUtf8Prefix,
   truncateUtf8Head,
@@ -20,6 +20,8 @@ const CHINESE = "中文命令输出：你好，世界";
 const GBK_VERSION = Buffer.from("b0e6b1be", "hex"); // 版本
 const GBK_COPYRIGHT = Buffer.from("b0e6c8a8cbf9d3d0", "hex"); // 版权所有
 const GBK_LINE = Buffer.from("d6d0cec4c3fcc1eecae4b3f6a3bac4e3bac3", "hex"); // 中文命令输出：你好
+const GB18030_4BYTE = Buffer.from("95328236", "hex"); // U+20000
+const EMOJI = "😀";
 
 // ── a character split across two chunks survives ──
 {
@@ -42,6 +44,15 @@ const GBK_LINE = Buffer.from("d6d0cec4c3fcc1eecae4b3f6a3bac4e3bac3", "hex"); // 
   assert.equal(decoder.encoding(), "utf-8");
 }
 
+// ── a four-byte character (emoji) split across chunks ──
+{
+  const bytes = Buffer.from(EMOJI, "utf8");
+  const decoder = createByteDecoder();
+  const text = decoder.write(bytes.subarray(0, 2)) + decoder.write(bytes.subarray(2)) + decoder.end();
+  assert.equal(text, EMOJI);
+  assert.ok(!text.includes("\ufffd"));
+}
+
 // ── ASCII is untouched ──
 {
   const decoder = createByteDecoder();
@@ -50,36 +61,66 @@ const GBK_LINE = Buffer.from("d6d0cec4c3fcc1eecae4b3f6a3bac4e3bac3", "hex"); // 
   assert.equal(decoder.encoding(), "utf-8");
 }
 
-// ── a remote that speaks GBK is read as GB18030, not mangled ──
+// ── the default does NOT guess an encoding ──
+// A GBK byte pair such as c2 a1 is also a valid UTF-8 sequence, so an
+// automatic fallback would lock the whole stream onto the wrong decoding.
 {
-  const decoder = createByteDecoder();
+  assert.equal(decodeBytes(Buffer.from("c2a1", "hex")), "¡", "a GBK pair must not become a Chinese character");
+  assert.ok(!decodeBytes(Buffer.from("c2a1", "hex")).includes("隆"));
+
+  const version = decodeBytes(GBK_VERSION);
+  assert.ok(version.includes("\ufffd"), "a GBK stream in UTF-8 mode shows the replacement character");
+  assert.ok(!version.includes("版本"), "a GBK stream is not silently decoded as Chinese");
+}
+
+// ── latin1 is not quietly turned into Chinese ──
+{
+  const text = decodeBytes(Buffer.from([0x63, 0x61, 0x66, 0xe9])); // café in latin1
+  assert.ok(text.includes("\ufffd"), "a latin1 byte stays unknown in UTF-8 mode");
+  assert.ok(!/[\u4e00-\u9fff]/.test(text), "a latin1 byte must not become a Chinese character");
+}
+
+// ── an explicit GB18030 stream is read as GB18030 ──
+{
+  const decoder = createByteDecoder({ encoding: "gb18030" });
   const text = decoder.write(GBK_VERSION) + decoder.write(GBK_COPYRIGHT) + decoder.end();
   assert.equal(text, "版本版权所有");
-  assert.ok(!text.includes("\ufffd"), "a GBK stream must not produce U+FFFD");
+  assert.ok(!text.includes("\ufffd"));
   assert.equal(decoder.encoding(), "gb18030");
 }
 
-// ── the byte sequence from this machine's own session log ──
-// "Microsoft Windows [<GBK 版本> 10.0.26100.10248]" decoded as UTF-8 used to
-// become "[锟芥本 ..." — the U+FFFD is the tell-tale of the wrong encoding.
+// ── the explicit GB18030 mode covers the four-byte area ──
 {
-  const raw = Buffer.concat([
-    Buffer.from("Microsoft Windows [", "utf8"),
-    GBK_VERSION,
-    Buffer.from(" 10.0.26100.10248]\r\n", "utf8")
-  ]);
-  const text = decodeBytes(raw);
-  assert.equal(text, "Microsoft Windows [版本 10.0.26100.10248]\r\n");
-  assert.ok(!text.includes("\ufffd"));
+  const decoder = createByteDecoder({ encoding: "gb18030" });
+  const text = decoder.write(GB18030_4BYTE) + decoder.end();
+  assert.equal(text, "\u{20000}");
+  assert.equal(text.codePointAt(0), 0x20000);
 }
 
-// ── a GBK stream split across chunks ──
+// ── the explicit GB18030 stream split across chunks ──
 {
-  const decoder = createByteDecoder();
+  const decoder = createByteDecoder({ encoding: "gb18030" });
   let text = "";
   for (const byte of GBK_LINE) text += decoder.write(Buffer.from([byte]));
   text += decoder.end();
   assert.equal(text, "中文命令输出：你好");
+}
+
+// ── the four-byte area split across chunks ──
+{
+  const decoder = createByteDecoder({ encoding: "gb18030" });
+  const text = decoder.write(GB18030_4BYTE.subarray(0, 2)) + decoder.write(GB18030_4BYTE.subarray(2)) + decoder.end();
+  assert.equal(text, "\u{20000}");
+}
+
+// ── the encoding name is normalized, an unknown name falls back to UTF-8 ──
+{
+  assert.equal(normalizeTerminalEncoding("UTF-8"), "utf-8");
+  assert.equal(normalizeTerminalEncoding("utf8"), "utf-8");
+  assert.equal(normalizeTerminalEncoding("gbk"), "gb18030");
+  assert.equal(normalizeTerminalEncoding("gb18030"), "gb18030");
+  assert.equal(normalizeTerminalEncoding("nonsense"), "utf-8");
+  assert.equal(normalizeTerminalEncoding(undefined), "utf-8");
 }
 
 // ── invalid bytes substitute, they never crash or eat the rest ──
@@ -95,6 +136,22 @@ const GBK_LINE = Buffer.from("d6d0cec4c3fcc1eecae4b3f6a3bac4e3bac3", "hex"); // 
   const decoder = createByteDecoder();
   const text = decoder.write(Buffer.from([0xe4, 0xb8])) + decoder.end();
   assert.ok(text.includes("\ufffd"), "a truncated character becomes the replacement character");
+}
+
+// ── end() is idempotent: the tail is returned exactly once ──
+{
+  const decoder = createByteDecoder();
+  assert.equal(decoder.write(Buffer.from(CHINESE, "utf8")), CHINESE, "complete text is emitted right away");
+  assert.equal(decoder.end(), "", "nothing is left over");
+  assert.equal(decoder.end(), "", "a second end() must not repeat the tail");
+  assert.equal(decoder.write(Buffer.from("x", "utf8")), "", "a closed decoder stays closed");
+}
+{
+  const decoder = createByteDecoder();
+  decoder.write(Buffer.from([0xe4, 0xb8])); // an incomplete character
+  const first = decoder.end();
+  assert.ok(first.includes("\ufffd"), "the incomplete tail is flushed");
+  assert.equal(decoder.end(), "", "the tail is returned exactly once");
 }
 
 // ── caps that cut a string never split a character ──
@@ -170,13 +227,6 @@ function fakeClient(chunks, { stderrChunks = [] } = {}) {
 
 {
   const service = makeService();
-  const client = fakeClient([GBK_LINE]);
-  const state = await service.collectExecOutput(client, "echo 测试", 1000);
-  assert.equal(state.stdout, "中文命令输出：你好", "a GBK host must be readable too");
-}
-
-{
-  const service = makeService();
   const client = fakeClient([Buffer.from("输出", "utf8")], { stderrChunks: [Buffer.from("错误", "utf8")] });
   const state = await service.collectExecOutput(client, "echo 测试", 1000);
   assert.equal(state.stdout, "输出");
@@ -199,6 +249,58 @@ function fakeClient(chunks, { stderrChunks = [] } = {}) {
   const client = fakeClient([Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("完成", "utf8")])]);
   const state = await service.collectExecOutput(client, "echo 测试", 1000);
   assert.ok(state.stdout.endsWith("完成"), "the readable tail survives");
+}
+
+// ── an explicitly GB18030 connection reads a GBK host ──
+{
+  const service = makeService({ terminalEncoding: "gb18030" });
+  const client = fakeClient([GBK_LINE]);
+  const state = await service.collectExecOutput(client, "echo 测试", 1000);
+  assert.equal(state.stdout, "中文命令输出：你好", "an explicit GB18030 connection reads a GBK host");
+}
+
+// ── the network CLI flushes its decoder when the command times out ──
+{
+  const service = makeService();
+  const handlers = new Map();
+  const session = {
+    buffer: "Router# ",
+    stream: {
+      on(event, handler) { handlers.set(event, handler); return this; },
+      removeListener() {},
+      write() {}
+    }
+  };
+  const conn = { cliBusy: false };
+  const running = service.cliExecOnSession(conn, session, "display version", 60);
+  const bytes = Buffer.from("好", "utf8");
+  handlers.get("data")(bytes.subarray(0, 2));
+  handlers.get("data")(bytes.subarray(2));
+  const result = await running;
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.ok(result.value.stdout.includes("好"), "the tail character must survive the timeout");
+}
+
+// ── the SCP channel flushes its stderr decoder when the channel ends ──
+{
+  const service = makeService();
+  const stream = new EventEmitter();
+  stream.stderr = new EventEmitter();
+  const connection = {
+    closing: false,
+    dead: false,
+    client: {
+      exec(_command, _options, callback) {
+        callback(null, stream);
+      }
+    }
+  };
+  const opened = await service.openScpChannel(connection, "scp -t /tmp");
+  const bytes = Buffer.from("好", "utf8");
+  stream.stderr.emit("data", bytes.subarray(0, 2));
+  stream.stderr.emit("data", bytes.subarray(2));
+  stream.emit("close");
+  assert.ok(opened.scpStderr.includes("好"), "the tail character must survive the channel close");
 }
 
 console.log("terminal-codec: all checks passed");

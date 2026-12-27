@@ -5,7 +5,7 @@
  * ...) so the main conversation can drive the same sessions the panel shows.
  */
 import { createTerminalOutput } from "./terminal-output.js";
-import { createByteDecoder, truncateUtf8Head, truncateUtf8Tail } from "./terminal-codec.js";
+import { createByteDecoder, normalizeTerminalEncoding, truncateUtf8Head, truncateUtf8Tail } from "./terminal-codec.js";
 import { extractCliPrompt, promptReturned, cliPageRequested, stripCliOutput, sanitizeCliCommand } from "./network-cli.js";
 import { createHash, randomUUID } from "node:crypto";
 import { findReusableProfileConnection } from "./profile-connection.js";
@@ -264,6 +264,21 @@ function parseDbToolRegistration(raw = process.env.DSH_SSH_FLEET_REGISTER_DB_TOO
   if (raw === undefined || raw === "1" || raw?.toLowerCase() === "true") return true;
   if (raw === "0" || raw?.toLowerCase() === "false") return false;
   throw new Error("DSH_SSH_FLEET_REGISTER_DB_TOOLS must be 0, 1, true, or false");
+}
+
+/**
+ * The encoding of the remote's output. UTF-8 is the default and the only
+ * safe automatic choice: a GBK byte pair such as `c2 a1` is also a valid
+ * UTF-8 sequence, so guessing would lock the whole stream onto the wrong
+ * decoding. An operator who knows the remote speaks GBK/GB18030 can say so
+ * explicitly (env var or plugin config).
+ */
+function parseTerminalEncoding(raw = process.env.DSH_SSH_FLEET_TERMINAL_ENCODING ?? process.env.DSH_SSH_OPS_TERMINAL_ENCODING) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return undefined;
+  const name = String(raw).trim().toLowerCase();
+  if (name === "utf8" || name === "utf-8") return "utf-8";
+  if (name === "gbk" || name === "gb18030" || name === "gb-18030") return "gb18030";
+  throw new Error("DSH_SSH_FLEET_TERMINAL_ENCODING must be utf-8, gbk or gb18030");
 }
 
 const profileRecordSchema = z.object({
@@ -992,6 +1007,9 @@ export default class SshOpsService extends TypertRemoteService {
       // ~/.dsh/ssh-fleet-logs and is resolved lazily on first use.
       sessionLogEnabled: true,
       sessionLogDir: undefined,
+      // The remote's output encoding. Undefined means UTF-8; an operator who
+      // knows the remote speaks GBK/GB18030 sets it explicitly.
+      terminalEncoding: parseTerminalEncoding(),
       ...config
     };
     // Tear down all connections when the plugin fiber unloads.
@@ -4298,11 +4316,11 @@ export default class SshOpsService extends TypertRemoteService {
       cols,
       rows,
       buffer: "",
-      // Bytes arrive in arbitrary chunks: a Chinese character can be split
-      // across two of them, and the remote may not speak UTF-8 at all. The
-      // decoder keeps the split tail and reads a legacy-encoded stream as
-      // GB18030 instead of turning every character into U+FFFD.
-      decoder: createByteDecoder(),
+      // Bytes arrive in arbitrary chunks, so a Chinese character can be
+      // split across two of them. The decoder keeps the split tail until the
+      // rest arrives. The encoding is UTF-8 unless the operator configured
+      // another one (see terminalEncoding) — it is never guessed.
+      decoder: createByteDecoder({ encoding: this.terminalEncoding() }),
       // Browser reads drain `buffer`. Retain a separate bounded capture for
       // an explicit ssh_read without coupling it to UI polling.
       captureBuffer: "",
@@ -4635,6 +4653,15 @@ export default class SshOpsService extends TypertRemoteService {
       // History belongs to the session, not its readers. No per-reader
       // copyback: simultaneous cancellations cannot duplicate output.
     }
+  }
+
+  /**
+   * The encoding used to read a remote's output. UTF-8 unless the operator
+   * configured another one; an unknown name falls back to UTF-8 rather than
+   * silently changing how a stream is read.
+   */
+  terminalEncoding() {
+    return normalizeTerminalEncoding(this.config?.terminalEncoding);
   }
 
   terminalOutput(session) {
@@ -5074,10 +5101,11 @@ export default class SshOpsService extends TypertRemoteService {
     });
     const state = { exitCode: null, stdout: "", stderr: "", truncated: false, timedOut: false };
     // stdout and stderr are byte streams: a Chinese character can be split
-    // across two chunks, and a Chinese host may answer in GBK instead of
-    // UTF-8. Without a stream decoder the agent reads U+FFFD debris.
-    const stdoutDecoder = createByteDecoder();
-    const stderrDecoder = createByteDecoder();
+    // across two chunks, and a host that does not speak UTF-8 needs the
+    // configured encoding. Without a stream decoder the agent reads U+FFFD
+    // debris.
+    const stdoutDecoder = createByteDecoder({ encoding: this.terminalEncoding() });
+    const stderrDecoder = createByteDecoder({ encoding: this.terminalEncoding() });
     // Settling is local-first: the timeout resolves NOW and only then tries
     // to close the channel. Settling via the 'close' event alone would depend
     // on the peer answering CHANNEL_CLOSE — a device that never responded to
@@ -5265,11 +5293,18 @@ export default class SshOpsService extends TypertRemoteService {
     const maxBytes = this.config.maxCommandOutputBytes;
     let collected = "";
     let truncated = false;
-    const cliDecoder = createByteDecoder();
+    const cliDecoder = createByteDecoder({ encoding: this.terminalEncoding() });
     const onData = (chunk) => {
       const next = collected + cliDecoder.write(chunk);
       if (Buffer.byteLength(next, "utf8") > maxBytes) truncated = true;
       collected = tailCapped(next, maxBytes);
+    };
+    // Flush the decoder: a character that was still incomplete when the
+    // command ended must not be dropped. `end()` is idempotent.
+    const flushCliDecoder = () => {
+      const tail = cliDecoder.end();
+      if (tail !== "") collected = tailCapped(collected + tail, maxBytes);
+      return collected;
     };
     try {
       session.stream.on("data", onData);
@@ -5289,6 +5324,7 @@ export default class SshOpsService extends TypertRemoteService {
         if (promptReturned(text, promptLine)) break;
         if (cliPageRequested(text)) {
           if (pages >= 200) {
+            flushCliDecoder();
             return { ok: false, error: fail("cli-paging-loop", t("终端分页请求超过 200 次，查询已中止")) };
           }
           pages += 1;
@@ -5298,7 +5334,7 @@ export default class SshOpsService extends TypertRemoteService {
         if (Date.now() >= deadline) {
           // Unfinished output: drop the echoed command line but keep the
           // tail as-is (there is no prompt to strip), and say timedOut.
-          const stdout = stripCliOutput(text, promptLine, cliCommand, { timedOut: true });
+          const stdout = stripCliOutput(flushCliDecoder(), promptLine, cliCommand, { timedOut: true });
           return {
             ok: true,
             value: {
@@ -5317,8 +5353,7 @@ export default class SshOpsService extends TypertRemoteService {
         }
       }
       // Flush the decoder so a trailing character is not lost.
-      const cliTail = cliDecoder.end();
-      if (cliTail !== "") collected = tailCapped(collected + cliTail, maxBytes);
+      flushCliDecoder();
       const stdout = stripCliOutput(collected, promptLine, cliCommand);
       return {
         ok: true,
@@ -7132,7 +7167,7 @@ export default class SshOpsService extends TypertRemoteService {
           return;
         }
         let stderr = "";
-        const scpStderrDecoder = createByteDecoder();
+        const scpStderrDecoder = createByteDecoder({ encoding: this.terminalEncoding() });
         let exit = null;
         let started = false;
         let broken = false;
@@ -7144,6 +7179,13 @@ export default class SshOpsService extends TypertRemoteService {
         stream.stderr.on("data", (chunk) => {
           stderr = tailCapped(stderr + scpStderrDecoder.write(chunk), MAX_COMMAND_OUTPUT_BYTES);
         });
+        // Flush the decoder when the channel ends: a character that was still
+        // incomplete must not be dropped from the diagnostic text.
+        const flushStderr = () => {
+          const tail = scpStderrDecoder.end();
+          if (tail !== "") stderr = tailCapped(stderr + tail, MAX_COMMAND_OUTPUT_BYTES);
+          return stderr;
+        };
         stream.on("exit", (code, signal) => {
           exit = { code, signal: signal ?? null };
         });
@@ -7155,7 +7197,7 @@ export default class SshOpsService extends TypertRemoteService {
           this.ctx.logger.warn(new Error(`ssh-fleet archive stream failed: ${remotePath}: ${streamError.message}`));
           teardown();
           if (started && !res.writableEnded) res.destroy();
-          settle(started ? { streamed: true } : { streamed: false, code: null, stderr: stderr || streamError.message });
+          settle(started ? { streamed: true } : { streamed: false, code: null, stderr: flushStderr() || streamError.message });
         });
         stream.on("data", (chunk) => {
           if (broken) return;
@@ -7184,12 +7226,12 @@ export default class SshOpsService extends TypertRemoteService {
           }
           const code = exit === null ? 0 : exit.code;
           if (!started) {
-            settle({ streamed: false, code: exit === null ? null : code, stderr });
+            settle({ streamed: false, code: exit === null ? null : code, stderr: flushStderr() });
             return;
           }
           if (exit !== null && code !== 0) {
             // Truncated chunked body = fail-closed signal for a broken archive.
-            this.ctx.logger.warn(new Error(`ssh-fleet archive exited ${String(code)}${exit.signal ? ` (${exit.signal})` : ""}: ${remotePath}: ${stderr.trim() || "no stderr"}`));
+            this.ctx.logger.warn(new Error(`ssh-fleet archive exited ${String(code)}${exit.signal ? ` (${exit.signal})` : ""}: ${remotePath}: ${flushStderr().trim() || "no stderr"}`));
             broken = true;
             if (!res.writableEnded) res.destroy();
           } else if (!res.writableEnded) {
@@ -7213,10 +7255,19 @@ export default class SshOpsService extends TypertRemoteService {
           // SCP itself reports startup failures (not installed, exec denied)
           // on stderr rather than through the binary protocol channel.
           stream.scpStderr = "";
-          const scpDecoder = createByteDecoder();
+          const scpDecoder = createByteDecoder({ encoding: this.terminalEncoding() });
           stream.stderr?.on("data", (chunk) => {
             stream.scpStderr = tailCapped(stream.scpStderr + scpDecoder.write(chunk), MAX_COMMAND_OUTPUT_BYTES);
           });
+          // Flush the decoder when the channel ends: a character that was
+          // still incomplete must not be dropped from the diagnostic text.
+          const flushScpStderr = () => {
+            const tail = scpDecoder.end();
+            if (tail !== "") stream.scpStderr = tailCapped(stream.scpStderr + tail, MAX_COMMAND_OUTPUT_BYTES);
+            return stream.scpStderr;
+          };
+          stream.on("close", () => { flushScpStderr(); });
+          stream.on("exit", () => { flushScpStderr(); });
           resolve(stream);
         }
       });

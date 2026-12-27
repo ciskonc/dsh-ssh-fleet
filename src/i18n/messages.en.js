@@ -125,6 +125,12 @@ export const en = {
   "· 请先检查远端状态，再决定是否重试": "· Check the remote state first, then decide whether to retry",
   "[cwd: 未知（传输在命令完成前断开，未确认执行目录）]": "[cwd: unknown (the transport dropped before the command finished; the directory was never confirmed)]",
   "(断开前没有收到任何输出)": "(no output arrived before the disconnect)",
+  // ── W3: the remote refused the channel, so the command never ran ──────────
+  "SSH 未能打开执行通道，命令没有执行。请根据下面的原因处理后再试。": "SSH could not open the exec channel, so the command did not run. Act on the reason below and try again.",
+  "⚠️ 命令未执行：远端拒绝或未能打开执行通道": "⚠️ Command not executed: the remote refused or could not open the exec channel",
+  "· 原因：": "· Reason: ",
+  "远端没有说明原因": "the remote gave no reason",
+  "· 命令确定没有在远端执行（这不是「结果未知」）；本次调用没有自动重试。": "· The command definitely did not run on the remote (this is not an unknown outcome); this call was not retried automatically.",
   "跳板链存在循环": "Jump chain contains a cycle",
   "跳板链包含重复服务器": "Jump chain repeats a server",
   "保存服务器失败": "Could not save server",

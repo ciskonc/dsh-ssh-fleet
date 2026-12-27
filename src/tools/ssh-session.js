@@ -629,7 +629,7 @@ export function registerSshSessionTools(ctx, service) {
 
   ctx.tools.register(defineTool({
     name: "ssh_exec",
-    description: "Run one non-interactive SSH command. Omit connection_id for your own default connection. A connection_id taken from conversation history rather than your own ssh_connect result must be checked with ssh_inspect first: ownership is per session and is not inherited by forked or resumed sessions, and using someone else's connection suspends this call until the operator approves. Use ssh_write for interactive shells, containers or onward SSH. On Linux, starts in the verified CWD of one idle terminal shell, or login CWD if no shell is detected. Busy, ambiguous or inaccessible CWD fails. DSH permissions apply. Destructive commands require operator approval to run once. Never retry or bypass rejection. The terminal also shows the command and output. Results may open with up to two notes under the cwd line: the remote shell (when its syntax differs from bash — e.g. zsh fails on an unmatched glob; shown once per session per connection) and a warning that another session ran a command on this host seconds ago (not shown while the connection is shared through an approved borrow). Read them before composing the next command. If the transport drops before the command finishes, the result carries outcome \"unknown\" and incomplete: true — exitCode is null and stdout/stderr hold only the bytes that arrived before the break. That output is partial: the command may or may not have run on the remote, and it is never replayed automatically, so check the remote state before deciding to retry.",
+    description: "Run one non-interactive SSH command. Omit connection_id for your own default connection. A connection_id taken from conversation history rather than your own ssh_connect result must be checked with ssh_inspect first: ownership is per session and is not inherited by forked or resumed sessions, and using someone else's connection suspends this call until the operator approves. Use ssh_write for interactive shells, containers or onward SSH. On Linux, starts in the verified CWD of one idle terminal shell, or login CWD if no shell is detected. Busy, ambiguous or inaccessible CWD fails. DSH permissions apply. Destructive commands require operator approval to run once. Never retry or bypass rejection. The terminal also shows the command and output. Results may open with up to two notes under the cwd line: the remote shell (when its syntax differs from bash — e.g. zsh fails on an unmatched glob; shown once per session per connection) and a warning that another session ran a command on this host seconds ago (not shown while the connection is shared through an approved borrow). Read them before composing the next command. If the transport drops before the command finishes, the result carries outcome \"unknown\" and incomplete: true — exitCode is null and stdout/stderr hold only the bytes that arrived before the break. That output is partial: the command may or may not have run on the remote, and it is never replayed automatically, so check the remote state before deciding to retry. If the remote refuses the channel itself (a session limit, a policy refusal), the result carries outcome \"not-dispatched\" and a reason: the command provably did NOT run, so there is nothing to check remotely.",
     parameters: {
       connection_id: { type: "string", description: CONNECTION_ID_DESCRIPTION },
       command: { type: "string", required: true, description: "The shell command to execute." },
@@ -665,9 +665,11 @@ export function registerSshSessionTools(ctx, service) {
           redacted: { type: "boolean", required: true },
           // W3: the outcome of the run. "unknown" means the transport dropped
           // before the command finished: exitCode is null and stdout/stderr
-          // carry only the bytes that had arrived when it broke. The fields
-          // below are absent on every other (older) result.
-          outcome: { type: "string", enum: ["complete", "timeout", "unknown"] },
+          // carry only the bytes that had arrived when it broke.
+          // "not-dispatched" means the remote refused the channel, so the
+          // command provably did NOT run. The fields below are absent on
+          // every other (older) result.
+          outcome: { type: "string", enum: ["complete", "timeout", "unknown", "not-dispatched"] },
           incomplete: { type: "boolean" },
           // The bounded, redacted local copy of the partial output.
           partialLogPath: { type: "string" },
@@ -712,8 +714,22 @@ export function registerSshSessionTools(ctx, service) {
         const err = value.stderr ?? "";
         // W3: an unknown outcome is not a normal result — the transport
         // dropped before the command finished, so the output is only what had
-        // arrived when it broke and there is no exit code at all.
+        // arrived when it broke and there is no exit code at all. A refused
+        // channel is the opposite: the command provably did not run.
         const unknown = value.outcome === "unknown";
+        const notDispatched = value.outcome === "not-dispatched";
+        if (notDispatched) {
+          // Nothing ran, so there is no output, no exit code and no directory
+          // to report — and no "maybe it ran" warning either.
+          return [{
+            type: "text",
+            text: [
+              t("⚠️ 命令未执行：远端拒绝或未能打开执行通道"),
+              `${t("· 原因：")}${value.reason ?? t("远端没有说明原因")}`,
+              t("· 命令确定没有在远端执行（这不是「结果未知」）；本次调用没有自动重试。")
+            ].join("\n")
+          }];
+        }
         let body = out;
         if (err.length > 0) {
           if (body.length > 0 && !body.endsWith("\n")) body += "\n";

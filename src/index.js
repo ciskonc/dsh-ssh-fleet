@@ -28,7 +28,7 @@ import { EXEC_CWD_ERROR_PREFIX, buildAgentCwdCommand, buildCwdAwareCommand, exec
 import { buildTrashCommand, parseSimpleDeleteCommand, parseTrashOutput } from "./trash.js";
 import { scpCommand, scpDownload, scpDownloadToFile, scpUpload, scpUploadFromFile } from "./scp.js";
 import { redactForModel } from "./redact.js";
-import { defaultPartialLogDir, writePartialExecLog } from "./exec-partial-log.js";
+import { resolvePartialLogDir, writePartialExecLog } from "./exec-partial-log.js";
 import { createUsageLog, digestCommand, isExpiredUsageRecord, usageEventRowId } from "./usage-log.js";
 import {
   CLOSE_REASON_AGENT,
@@ -772,6 +772,62 @@ function tailCapped(text, maxBytes) {
   return bytes.length <= maxBytes ? text : truncateUtf8Tail(text, maxBytes);
 }
 
+/**
+ * Transport-level error codes: the connection died rather than the remote
+ * refusing anything. A run that failed with one of these may or may not have
+ * reached the far side, so it stays in the "unknown" bucket.
+ */
+const TRANSPORT_ERROR_CODES = new Set([
+  "ECONNRESET", "ECONNABORTED", "ECONNREFUSED", "EPIPE", "ETIMEDOUT",
+  "EHOSTUNREACH", "EHOSTDOWN", "ENETUNREACH", "ENETDOWN", "ENETRESET",
+  "ESOCKETTIMEDOUT", "ERR_SOCKET_CONNECTION_TIMEOUT", "ERR_SOCKET_CLOSED"
+]);
+
+/**
+ * An explicit refusal: the remote answered, and the answer was "no". These
+ * are the shapes ssh2 produces when the channel or the exec request is
+ * refused (sshd's MaxSessions / MaxStartups, ForceCommand, an AllowUsers
+ * rule, a policy gate). The command was NEVER dispatched, so its outcome is
+ * known — it did not run.
+ */
+const NOT_DISPATCHED_ERROR_PATTERN = /channel open failure|administratively prohibited|open session|open failed|exec request failed|pty request failed|too many open sessions|maximum number of (open )?sessions/i;
+
+/**
+ * Whether one error means "the command never reached the remote". Only an
+ * explicit refusal qualifies. Everything else — a reset socket, a closed
+ * client, a handshake timeout — is a transport failure whose dispatch state
+ * is unknown, and those stay unknown (with the reason kept).
+ */
+function isNotDispatchedError(error) {
+  if (typeof error?.code === "string" && TRANSPORT_ERROR_CODES.has(error.code)) return false;
+  return NOT_DISPATCHED_ERROR_PATTERN.test(String(error?.message ?? ""));
+}
+
+/**
+ * A short, redacted, single-line description of one failure. The original
+ * reason is never swallowed: it travels with the result and into the local
+ * log, after the credential patterns have been masked.
+ */
+function describeExecError(error) {
+  const code = typeof error?.code === "string" ? error.code : "";
+  const message = redactForModel(String(error?.message ?? "")).text.replace(/\s+/g, " ").trim().slice(0, 300);
+  return { code, message, text: code === "" ? message : `${code}: ${message}` };
+}
+
+/** Why a run ended without an exit status. */
+function describeUnknownExecEnd(state, conn, client) {
+  if (state?.streamError === true) {
+    const text = "exec stream errored before the command finished";
+    return { code: "", message: text, text };
+  }
+  if (conn?.dead === true || conn?.client !== client) {
+    const text = "the SSH connection was lost before the command finished";
+    return { code: "", message: text, text };
+  }
+  const text = "the channel closed without an exit status";
+  return { code: "", message: text, text };
+}
+
 function promptFromTerminalData(text) {
   const visible = String(text)
     .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, "")
@@ -1019,11 +1075,7 @@ export default class SshOpsService extends TypertRemoteService {
     // Where the W3 partial-output logs go. Undefined on a service built
     // without the constructor (the panel and the unit tests build one with
     // Object.create): those never write a file to the operator's home.
-    this.partialLogDirPath = this.config.execPartialLogDir === false
-      ? null
-      : (typeof this.config.execPartialLogDir === "string" && this.config.execPartialLogDir !== ""
-        ? this.config.execPartialLogDir
-        : defaultPartialLogDir());
+    this.partialLogDirPath = resolvePartialLogDir({ config: this.config.execPartialLogDir });
     // Tear down all connections when the plugin fiber unloads.
     ctx.effect(() => () => {
       for (const task of this.transferTasks.entries.values()) task.controller.abort(new Error("Plugin unloaded"));
@@ -5413,27 +5465,35 @@ export default class SshOpsService extends TypertRemoteService {
     let state;
     try {
       state = await this.collectExecOutput(client, sent, timeoutMs);
-    } catch {
-      // The transport may have died between the liveness check and the exec:
-      // the channel never opened, so the command may or may not have reached
-      // the far side. The outcome is UNKNOWN. The service keeps the
-      // `exec-outcome-unknown` code (the safety test pins it, and the
-      // "dispatched exactly once" rule depends on it); the tool boundary maps
-      // it to a structured, incomplete result. Nothing here re-dispatches.
+    } catch (error) {
+      const reason = describeExecError(error);
+      // The remote REFUSED the channel: the command was never dispatched, so
+      // its outcome is KNOWN — it did not run. That must not be dressed up as
+      // "the transport broke, the command may have run".
+      if (isNotDispatchedError(error)) {
+        return await this.notDispatchedExecOutcome(commandId, conn, startedAt, startedAtMs, reason);
+      }
+      // Anything else: whether the command was dispatched is unknown. The
+      // reason travels with the result instead of being swallowed.
       return await this.unknownExecOutcome(commandId, conn, startedAt, startedAtMs, {
-        stdout: "", stderr: "", truncated: false
-      });
+        stdout: "", stderr: "", truncated: false, cwd: null
+      }, { reason });
     }
     if (!state.timedOut && state.exitCode === null) {
       // The channel closed without an exit status, the stream errored, or the
       // transport died underneath us. A close WITHOUT an exit code is not a
       // normal completion: the server never sent one, so reporting success
-      // would invent both the exit code and the completion.
+      // would invent both the exit code and the completion. The partial output
+      // goes through the same marker extraction as a normal run, so the
+      // internal cwd protocol never reaches the agent (or the log).
+      const extracted = extractExecCwd(state.stdout ?? "");
+      const reason = describeUnknownExecEnd(state, conn, client);
       return await this.unknownExecOutcome(commandId, conn, startedAt, startedAtMs, {
-        stdout: state.stdout ?? "",
+        stdout: extracted.stdout,
         stderr: state.stderr ?? "",
-        truncated: state.truncated === true
-      });
+        truncated: state.truncated === true,
+        cwd: extracted.cwd
+      }, { reason });
     }
     const { cwd, stdout: execStdout } = extractExecCwd(state.stdout);
     let stdout = execStdout;
@@ -5507,7 +5567,7 @@ export default class SshOpsService extends TypertRemoteService {
    * The service keeps the `exec-outcome-unknown` code; nothing here retries,
    * replays or re-dispatches the command.
    */
-  async unknownExecOutcome(commandId, conn, startedAt, startedAtMs, partial) {
+  async unknownExecOutcome(commandId, conn, startedAt, startedAtMs, partial, { reason = null } = {}) {
     const safeStdout = redactForModel(partial.stdout ?? "");
     const safeStderr = redactForModel(partial.stderr ?? "");
     const finishedAt = new Date().toISOString();
@@ -5519,9 +5579,9 @@ export default class SshOpsService extends TypertRemoteService {
       exitCode: null,
       stdout: safeStdout.text,
       stderr: safeStderr.text,
-      // The working directory is only reported when it was confirmed; a
-      // dropped transport never confirms it.
-      cwd: null,
+      // The working directory is only reported when the marker line proved
+      // it; a dropped transport that never got one confirms nothing.
+      cwd: partial.cwd ?? null,
       commandId,
       startedAt,
       finishedAt,
@@ -5529,26 +5589,65 @@ export default class SshOpsService extends TypertRemoteService {
       truncated: partial.truncated === true,
       redacted: safeStdout.redacted || safeStderr.redacted
     };
-    // One bounded, redacted file on the operator's machine. Best effort: a
-    // failed write only means no path is reported, never a failed command.
-    if (typeof this.partialLogDirPath === "string") {
-      const written = await writePartialExecLog({
-        commandId,
-        host: conn?.host ?? null,
-        stdout: safeStdout.text,
-        stderr: safeStderr.text,
-        startedAt,
-        finishedAt,
-        durationMs: error.partial.durationMs,
-        outcome: "unknown",
-        truncated: error.partial.truncated
-      }, { dir: this.partialLogDirPath, maxBytes: this.config?.maxCommandOutputBytes ?? 64 * 1024 });
-      if (written.ok) {
-        error.partial.partialLogPath = written.path;
-        error.partial.partialLogBytes = written.bytes;
-      }
-    }
+    // The original reason is never swallowed: it travels with the result and
+    // into the local log.
+    if (reason !== null && reason.text !== "") error.partial.reason = reason.text;
+    await this.attachPartialLog(error, conn, commandId, startedAt, finishedAt, error.partial.durationMs);
     return { ok: false, error };
+  }
+
+  /**
+   * W3: the remote refused the channel, so the command was never dispatched.
+   * Its outcome is KNOWN — it did not run — and saying "the transport broke,
+   * the command may have run" here would be a lie that makes the agent
+   * withhold a perfectly safe retry.
+   */
+  async notDispatchedExecOutcome(commandId, conn, startedAt, startedAtMs, reason) {
+    const finishedAt = new Date().toISOString();
+    const error = fail("exec-not-dispatched", t("SSH 未能打开执行通道，命令没有执行。请根据下面的原因处理后再试。"));
+    error.partial = {
+      outcome: "not-dispatched",
+      // The command did not run: nothing is missing, nothing is partial.
+      incomplete: false,
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      cwd: null,
+      commandId,
+      startedAt,
+      finishedAt,
+      durationMs: Date.now() - startedAtMs,
+      truncated: false,
+      redacted: false,
+      reason: reason?.text ?? ""
+    };
+    await this.attachPartialLog(error, conn, commandId, startedAt, finishedAt, error.partial.durationMs);
+    return { ok: false, error };
+  }
+
+  /**
+   * One bounded, redacted file on the operator's machine. Best effort: a
+   * failed write only means no path is reported, never a failed command.
+   */
+  async attachPartialLog(error, conn, commandId, startedAt, finishedAt, durationMs) {
+    if (typeof this.partialLogDirPath !== "string") return;
+    const partial = error.partial;
+    const written = await writePartialExecLog({
+      commandId,
+      host: conn?.host ?? null,
+      stdout: partial.stdout ?? "",
+      stderr: partial.stderr ?? "",
+      startedAt,
+      finishedAt,
+      durationMs,
+      outcome: partial.outcome,
+      reason: partial.reason ?? null,
+      truncated: partial.truncated === true
+    }, { dir: this.partialLogDirPath, maxBytes: this.config?.maxCommandOutputBytes ?? 64 * 1024 });
+    if (written.ok) {
+      partial.partialLogPath = written.path;
+      partial.partialLogBytes = written.bytes;
+    }
   }
 
   /**
@@ -10287,8 +10386,10 @@ export default class SshOpsService extends TypertRemoteService {
         // is a result whose exit code is unknown. The service keeps the
         // `exec-outcome-unknown` code; the tool boundary turns it into a
         // structured result so the bytes that did arrive reach the model
-        // instead of a plain-text error that drops them.
-        if (result.error?.code === "exec-outcome-unknown" && result.error.partial !== undefined) {
+        // instead of a plain-text error that drops them. A refused channel
+        // (`exec-not-dispatched`) is known to have run nothing and says so.
+        if ((result.error?.code === "exec-outcome-unknown" || result.error?.code === "exec-not-dispatched")
+          && result.error.partial !== undefined) {
           const partial = result.error.partial;
           const now = new Date().toISOString();
           return {
@@ -10307,8 +10408,9 @@ export default class SshOpsService extends TypertRemoteService {
               truncated: partial.truncated === true,
               timedOut: false,
               redacted: partial.redacted === true,
-              outcome: "unknown",
-              incomplete: true,
+              outcome: partial.outcome ?? "unknown",
+              incomplete: partial.incomplete === true,
+              ...(typeof partial.reason === "string" && partial.reason !== "" ? { reason: partial.reason } : {}),
               ...(typeof partial.partialLogPath === "string"
                 ? { partialLogPath: partial.partialLogPath, partialLogBytes: partial.partialLogBytes ?? 0 }
                 : {})

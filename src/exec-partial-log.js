@@ -49,6 +49,28 @@ export function defaultPartialLogDir() {
   return join(homedir(), ".dsh", PARTIAL_LOG_DIR_NAME);
 }
 
+/**
+ * Where the partial-output logs go, in one place so the rule is testable
+ * without a service instance:
+ *  1. the explicit config value: `false` turns the write off, a non-empty
+ *     string is that directory;
+ *  2. the environment: DSH_SSH_FLEET_EXEC_PARTIAL_LOG=off|0|false|no turns it
+ *     off, any other non-empty value is that directory, and
+ *     DSH_SSH_FLEET_EXEC_PARTIAL_LOG_DIR names a directory;
+ *  3. otherwise the default directory.
+ * Returns null when the write is off.
+ */
+export function resolvePartialLogDir({ config, env = {} } = {}) {
+  if (config === false) return null;
+  if (typeof config === "string" && config !== "") return config;
+  const flag = String(env.DSH_SSH_FLEET_EXEC_PARTIAL_LOG ?? "").trim();
+  if (/^(off|0|false|no|none|disabled)$/i.test(flag)) return null;
+  const named = String(env.DSH_SSH_FLEET_EXEC_PARTIAL_LOG_DIR ?? "").trim();
+  if (named !== "") return named;
+  if (flag !== "" && !/^(on|1|true|yes|enabled|default)$/i.test(flag)) return flag;
+  return defaultPartialLogDir();
+}
+
 /** Whether a command id may be used as a file name. */
 export function isSafeCommandId(value) {
   return typeof value === "string" && COMMAND_ID_PATTERN.test(value);
@@ -81,6 +103,8 @@ export function buildPartialLogPayload(entry, { maxBytes = 64 * 1024 } = {}) {
     commandId: entry.commandId,
     host: entry.host ?? null,
     outcome: entry.outcome ?? "unknown",
+    // Why the run ended the way it did — already redacted by the caller.
+    reason: entry.reason ?? null,
     startedAt: entry.startedAt ?? null,
     finishedAt: entry.finishedAt ?? null,
     durationMs: entry.durationMs ?? null,

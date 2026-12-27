@@ -22,6 +22,7 @@
  */
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -34,9 +35,10 @@ import {
   isSafeCommandId,
   partialLogFileName,
   prunePartialLogDir,
+  resolvePartialLogDir,
   writePartialExecLog
 } from "../src/exec-partial-log.js";
-import { EXEC_CWD_MARKER } from "../src/exec-cwd.js";
+import { EXEC_CWD_MARKER, extractExecCwd } from "../src/exec-cwd.js";
 
 const markerLine = (cwd) => `${EXEC_CWD_MARKER}${Buffer.from(`${cwd}\n`).toString("base64")}\n`;
 const UUID = "3f6c1a2e-9b7d-4c51-8a0e-2d5b7c9e1f34";
@@ -69,6 +71,166 @@ async function withTempDir(run) {
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+// ── the real collectExecOutput, over a fake ssh2 channel ───────────────────
+/**
+ * A fake ssh2 client. The exec callback is answered first (as ssh2 does) and
+ * the channel then behaves like the script says — so the REAL
+ * collectExecOutput is under test, not a stubbed one.
+ */
+function fakeClient(behavior) {
+  return {
+    exec(command, options, callback) {
+      const stream = new EventEmitter();
+      stream.stderr = new EventEmitter();
+      stream.close = () => { stream.closed = true; };
+      setImmediate(() => behavior(stream, command));
+      callback(null, stream);
+    }
+  };
+}
+
+/** A client whose exec request is refused before any channel exists. */
+function refusingClient(error) {
+  return {
+    exec(command, options, callback) {
+      setImmediate(() => callback(error));
+    }
+  };
+}
+
+test("the real collector keeps the bytes that arrived before a stream error", async () => {
+  const service = makeService();
+  const client = fakeClient((stream) => {
+    stream.emit("data", Buffer.from("第一行 中文\n", "utf8"));
+    stream.emit("data", Buffer.from("second line\n", "utf8"));
+    stream.emit("error", new Error("boom"));
+  });
+  const state = await service.collectExecOutput(client, "cat file", 2000);
+  assert.equal(state.streamError, true);
+  assert.equal(state.exitCode, null);
+  assert.match(state.stdout, /第一行 中文/, "the Chinese bytes survive the chunk boundary");
+  assert.match(state.stdout, /second line/);
+});
+
+test("a channel that closes without a code leaves the exit code unknown", async () => {
+  const service = makeService();
+  const client = fakeClient((stream) => {
+    stream.emit("data", Buffer.from("partial\n", "utf8"));
+    stream.emit("close");
+  });
+  const state = await service.collectExecOutput(client, "uptime", 2000);
+  assert.equal(state.exitCode, null);
+  assert.equal(state.timedOut, false);
+  assert.match(state.stdout, /partial/);
+});
+
+test("a channel that closes with a code completes normally", async () => {
+  const service = makeService();
+  const client = fakeClient((stream) => {
+    stream.emit("data", Buffer.from("done\n", "utf8"));
+    stream.emit("close", 0);
+  });
+  const state = await service.collectExecOutput(client, "echo done", 2000);
+  assert.equal(state.exitCode, 0);
+  assert.equal(state.timedOut, false);
+});
+
+test("a silent channel settles on the timeout and keeps what arrived", async () => {
+  const service = makeService();
+  const client = fakeClient((stream) => {
+    stream.emit("data", Buffer.from("still working\n", "utf8"));
+  });
+  const state = await service.collectExecOutput(client, "sleep 999", 60);
+  assert.equal(state.timedOut, true);
+  assert.equal(state.exitCode, null);
+  assert.match(state.stdout, /still working/);
+});
+
+test("a refused channel is a known non-execution, not an unknown outcome", async () => {
+  const service = makeService();
+  service.connections.get("live").client = refusingClient(
+    new Error("Channel open failure: (administratively prohibited)")
+  );
+  const result = await service.runPreparedExec("live", "rm -rf /tmp/x", "rm -rf /tmp/x", false, 30000, null);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, "exec-not-dispatched");
+  assert.equal(result.error.partial.outcome, "not-dispatched");
+  assert.equal(result.error.partial.incomplete, false, "nothing is missing: the command did not run");
+  assert.equal(result.error.partial.stdout, "");
+  assert.match(result.error.partial.reason, /administratively prohibited/, "the original reason is kept");
+});
+
+test("a transport failure at dispatch time stays unknown, with its reason", async () => {
+  const service = makeService();
+  service.connections.get("live").client = refusingClient(
+    Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })
+  );
+  const result = await service.runPreparedExec("live", "uptime", "uptime", false, 30000, null);
+  assert.equal(result.error.code, "exec-outcome-unknown");
+  assert.match(result.error.partial.reason, /ECONNRESET/, "the original reason is kept");
+});
+
+test("a refusal that also carries a transport code is treated as unknown", async () => {
+  const service = makeService();
+  service.connections.get("live").client = refusingClient(
+    Object.assign(new Error("Channel open failure: (administratively prohibited)"), { code: "ECONNRESET" })
+  );
+  const result = await service.runPreparedExec("live", "uptime", "uptime", false, 30000, null);
+  assert.equal(result.error.code, "exec-outcome-unknown", "a transport code wins over the wording");
+});
+
+// ── the internal cwd marker never reaches the agent or the log ──────────────
+test("extractExecCwd strips the internal marker in every shape", () => {
+  assert.deepEqual(extractExecCwd("plain output"), { cwd: null, stdout: "plain output" });
+  const complete = extractExecCwd(`${EXEC_CWD_MARKER}${Buffer.from("/home/u\n").toString("base64")}\nreal\n`);
+  assert.equal(complete.cwd, "/home/u");
+  assert.equal(complete.stdout, "real\n");
+  // A marker line that never got its newline: the protocol prefix and the
+  // base64 fragment go, no half marker is left behind.
+  const broken = extractExecCwd(`${EXEC_CWD_MARKER}YWJj`);
+  assert.equal(broken.cwd, null);
+  assert.equal(broken.stdout, "");
+  assert.doesNotMatch(broken.stdout, /DSH_SSH_OPS_CWD/);
+  // A marker line that carries a fragment AND real output after it.
+  const mixed = extractExecCwd(`${EXEC_CWD_MARKER}YWJj\nreal\n`);
+  assert.equal(mixed.cwd, null);
+  assert.equal(mixed.stdout, "real\n");
+});
+
+test("an unknown run strips the cwd marker and reports a confirmed directory", async () => {
+  const service = makeService();
+  service.collectExecOutput = async () => ({
+    exitCode: null,
+    stdout: `${markerLine("/home/u")}partial bytes\n`,
+    stderr: "",
+    truncated: false,
+    timedOut: false,
+    streamError: true
+  });
+  const result = await service.runPreparedExec("live", "cat file", "cat file", false, 30000, null);
+  const partial = result.error.partial;
+  assert.doesNotMatch(partial.stdout, /DSH_SSH_OPS_CWD/, "the internal marker never reaches the agent");
+  assert.equal(partial.stdout, "partial bytes\n");
+  assert.equal(partial.cwd, "/home/u", "a complete marker is a confirmed directory");
+});
+
+test("an unknown run with a broken marker line leaks no marker and claims no directory", async () => {
+  const service = makeService();
+  service.collectExecOutput = async () => ({
+    exitCode: null,
+    stdout: `${EXEC_CWD_MARKER}YWJj`,
+    stderr: "",
+    truncated: false,
+    timedOut: false,
+    streamError: true
+  });
+  const result = await service.runPreparedExec("live", "cat file", "cat file", false, 30000, null);
+  const partial = result.error.partial;
+  assert.doesNotMatch(partial.stdout, /DSH_SSH_OPS_CWD/);
+  assert.equal(partial.stdout, "");
+  assert.equal(partial.cwd, null);
+});
 
 // ── the stream error after partial output ───────────────────────────────────
 test("a stream error after partial output keeps the bytes and marks the outcome unknown", async () => {
@@ -379,4 +541,80 @@ test("the rendered unknown result is loud, claims no exit code and no directory"
   assert.doesNotMatch(text, /login directory/, "an unknown run does not claim the login directory");
   assert.match(text, /\[cwd: 未知/, "the directory is reported as unknown");
   assert.match(text, /partial bytes/, "the partial output is still there");
+});
+
+// ── a refused channel at the tool boundary ─────────────────────────────────
+test("the tool path reports a refused channel as not executed, without the unknown banner", async () => {
+  const service = makeToolService(makeService());
+  service.connections.get("live").client = refusingClient(
+    new Error("Channel open failure: (administratively prohibited)")
+  );
+  const tools = [];
+  registerSshSessionTools({ tools: { register: (tool) => tools.push(tool) } }, service);
+  const execTool = tools.find((tool) => tool.name === "ssh_exec");
+  const value = await execTool.execute({ command: "uptime" }, { agent: { id: "agent-1" } });
+  const violations = validateJsonSchemaValue(execTool.output.schema, JSON.parse(JSON.stringify(value)), "value");
+  assert.deepEqual(violations, [], "the not-dispatched shape satisfies the registered output schema");
+  assert.equal(value.outcome, "not-dispatched");
+  assert.equal(value.incomplete, false);
+  assert.equal(value.exitCode, null);
+  assert.match(value.reason, /administratively prohibited/, "the original reason reaches the agent");
+  const text = execTool.output.render({ command: "uptime" }, value)[0].text;
+  assert.match(text, /命令未执行/, "the render says the command did not run");
+  assert.match(text, /不是「结果未知」/, "it states that this is NOT an unknown outcome");
+  assert.doesNotMatch(text, /可能已经|可能已/, "it does not claim the command may have run");
+  assert.doesNotMatch(text, /断开前已收到的部分输出/, "it does not claim partial output");
+  assert.doesNotMatch(text, /不要自动重放/, "it does not demand a replay guard for a command that never ran");
+});
+
+// ── the log switch ─────────────────────────────────────────────────────────
+test("the log directory can be switched off by config or by the environment", () => {
+  assert.equal(resolvePartialLogDir({ config: false }), null, "the config switch turns the write off");
+  assert.equal(resolvePartialLogDir({ config: "/tmp/fleet-partial" }), "/tmp/fleet-partial");
+  assert.equal(resolvePartialLogDir({ config: undefined, env: { DSH_SSH_FLEET_EXEC_PARTIAL_LOG: "off" } }), null);
+  assert.equal(resolvePartialLogDir({ config: undefined, env: { DSH_SSH_FLEET_EXEC_PARTIAL_LOG: "0" } }), null);
+  assert.equal(resolvePartialLogDir({ config: undefined, env: { DSH_SSH_FLEET_EXEC_PARTIAL_LOG_DIR: "/tmp/from-env" } }), "/tmp/from-env");
+  assert.match(resolvePartialLogDir({ config: undefined, env: {} }), /ssh-fleet-exec-partial$/, "the default is unchanged");
+});
+
+test("a service with the log switched off writes no file and reports no path", async () => {
+  const service = makeService({ dir: null });
+  service.collectExecOutput = async () => ({
+    exitCode: null,
+    stdout: "partial\n",
+    stderr: "",
+    truncated: false,
+    timedOut: false,
+    streamError: true
+  });
+  const result = await service.runPreparedExec("live", "echo hi", "echo hi", false, 30000, null);
+  assert.equal(result.error.partial.partialLogPath, undefined, "no file, no path");
+});
+
+// ── the local log keeps the reason ──────────────────────────────────────────
+test("the local log keeps the reason that ended the run", async () => {
+  await withTempDir(async (dir) => {
+    const refused = makeService({ dir });
+    refused.connections.get("live").client = refusingClient(
+      new Error("Channel open failure: (administratically prohibited)")
+    );
+    const refusedResult = await refused.runPreparedExec("live", "uptime", "uptime", false, 30000, null);
+    const refusedPayload = JSON.parse(await readFile(refusedResult.error.partial.partialLogPath, "utf8"));
+    assert.equal(refusedPayload.outcome, "not-dispatched");
+    assert.ok(String(refusedPayload.reason).includes("Channel open failure"), `the original reason is kept: ${refusedPayload.reason}`);
+
+    const dropped = makeService({ dir });
+    dropped.collectExecOutput = async () => ({
+      exitCode: null,
+      stdout: "partial\n",
+      stderr: "",
+      truncated: false,
+      timedOut: false,
+      streamError: true
+    });
+    const droppedResult = await dropped.runPreparedExec("live", "uptime", "uptime", false, 30000, null);
+    const droppedPayload = JSON.parse(await readFile(droppedResult.error.partial.partialLogPath, "utf8"));
+    assert.equal(droppedPayload.outcome, "unknown");
+    assert.match(droppedPayload.reason, /stream errored/);
+  });
 });

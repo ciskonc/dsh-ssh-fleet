@@ -105,6 +105,8 @@ export function buildPartialLogPayload(entry, { maxBytes = 64 * 1024 } = {}) {
     outcome: entry.outcome ?? "unknown",
     // Why the run ended the way it did — already redacted by the caller.
     reason: entry.reason ?? null,
+    // Whether that reason itself carried a masked credential pattern.
+    reasonRedacted: entry.reasonRedacted === true,
     startedAt: entry.startedAt ?? null,
     finishedAt: entry.finishedAt ?? null,
     durationMs: entry.durationMs ?? null,

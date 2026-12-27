@@ -810,8 +810,9 @@ function isNotDispatchedError(error) {
  */
 function describeExecError(error) {
   const code = typeof error?.code === "string" ? error.code : "";
-  const message = redactForModel(String(error?.message ?? "")).text.replace(/\s+/g, " ").trim().slice(0, 300);
-  return { code, message, text: code === "" ? message : `${code}: ${message}` };
+  const safe = redactForModel(String(error?.message ?? ""));
+  const message = safe.text.replace(/\s+/g, " ").trim().slice(0, 300);
+  return { code, message, text: code === "" ? message : `${code}: ${message}`, redacted: safe.redacted };
 }
 
 /** Why a run ended without an exit status. */
@@ -1075,7 +1076,10 @@ export default class SshOpsService extends TypertRemoteService {
     // Where the W3 partial-output logs go. Undefined on a service built
     // without the constructor (the panel and the unit tests build one with
     // Object.create): those never write a file to the operator's home.
-    this.partialLogDirPath = resolvePartialLogDir({ config: this.config.execPartialLogDir });
+    // The environment is read HERE, in the production path: the operator can
+    // switch the log off (DSH_SSH_FLEET_EXEC_PARTIAL_LOG=off) or move it
+    // (DSH_SSH_FLEET_EXEC_PARTIAL_LOG_DIR=…) without touching the profile.
+    this.partialLogDirPath = resolvePartialLogDir({ config: this.config.execPartialLogDir, env: process.env });
     // Tear down all connections when the plugin fiber unloads.
     ctx.effect(() => () => {
       for (const task of this.transferTasks.entries.values()) task.controller.abort(new Error("Plugin unloaded"));
@@ -5587,11 +5591,14 @@ export default class SshOpsService extends TypertRemoteService {
       finishedAt,
       durationMs: Date.now() - startedAtMs,
       truncated: partial.truncated === true,
-      redacted: safeStdout.redacted || safeStderr.redacted
+      redacted: safeStdout.redacted || safeStderr.redacted || reason?.redacted === true
     };
     // The original reason is never swallowed: it travels with the result and
     // into the local log.
-    if (reason !== null && reason.text !== "") error.partial.reason = reason.text;
+    if (reason !== null && reason.text !== "") {
+      error.partial.reason = reason.text;
+      error.partial.reasonRedacted = reason.redacted === true;
+    }
     await this.attachPartialLog(error, conn, commandId, startedAt, finishedAt, error.partial.durationMs);
     return { ok: false, error };
   }
@@ -5618,8 +5625,11 @@ export default class SshOpsService extends TypertRemoteService {
       finishedAt,
       durationMs: Date.now() - startedAtMs,
       truncated: false,
-      redacted: false,
-      reason: reason?.text ?? ""
+      redacted: reason?.redacted === true,
+      reason: reason?.text ?? "",
+      // The reason may itself have carried a credential pattern; the flag
+      // tells the reader (and the log) that it was masked.
+      reasonRedacted: reason?.redacted === true
     };
     await this.attachPartialLog(error, conn, commandId, startedAt, finishedAt, error.partial.durationMs);
     return { ok: false, error };
@@ -5642,6 +5652,7 @@ export default class SshOpsService extends TypertRemoteService {
       durationMs,
       outcome: partial.outcome,
       reason: partial.reason ?? null,
+      reasonRedacted: partial.reasonRedacted === true,
       truncated: partial.truncated === true
     }, { dir: this.partialLogDirPath, maxBytes: this.config?.maxCommandOutputBytes ?? 64 * 1024 });
     if (written.ok) {

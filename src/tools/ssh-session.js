@@ -668,7 +668,9 @@ export function registerSshSessionTools(ctx, service) {
           // carry only the bytes that had arrived when it broke.
           // "not-dispatched" means the remote refused the channel, so the
           // command provably did NOT run. The fields below are absent on
-          // every other (older) result.
+          // every other (older) result — a normal run and a timeout keep
+          // their old shape (timedOut tells them apart), so "complete" and
+          // "timeout" are reserved values this build never emits.
           outcome: { type: "string", enum: ["complete", "timeout", "unknown", "not-dispatched"] },
           incomplete: { type: "boolean" },
           // The bounded, redacted local copy of the partial output.

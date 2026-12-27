@@ -21,6 +21,7 @@
  *    rejects a key the contract does not declare.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
@@ -575,6 +576,67 @@ test("the log directory can be switched off by config or by the environment", ()
   assert.equal(resolvePartialLogDir({ config: undefined, env: { DSH_SSH_FLEET_EXEC_PARTIAL_LOG: "0" } }), null);
   assert.equal(resolvePartialLogDir({ config: undefined, env: { DSH_SSH_FLEET_EXEC_PARTIAL_LOG_DIR: "/tmp/from-env" } }), "/tmp/from-env");
   assert.match(resolvePartialLogDir({ config: undefined, env: {} }), /ssh-fleet-exec-partial$/, "the default is unchanged");
+  // Precedence: an explicit config directory wins over the environment
+  // (including over an environment "off"), and config=false wins over
+  // everything — the operator's explicit choice is never overridden.
+  assert.equal(
+    resolvePartialLogDir({ config: "/tmp/from-config", env: { DSH_SSH_FLEET_EXEC_PARTIAL_LOG: "off" } }),
+    "/tmp/from-config",
+    "an explicit config directory outranks the environment"
+  );
+  assert.equal(
+    resolvePartialLogDir({ config: false, env: { DSH_SSH_FLEET_EXEC_PARTIAL_LOG_DIR: "/tmp/from-env" } }),
+    null,
+    "config=false outranks the environment"
+  );
+});
+
+/**
+ * The production wiring: a REAL service instance, built in a child process so
+ * the environment never leaks into this one. Only the constructor runs — no
+ * connection is opened.
+ */
+const SERVICE_MODULE_URL = new URL("../src/index.js", import.meta.url).href;
+const CONSTRUCT_SCRIPT = [
+  `import SshOpsService from ${JSON.stringify(SERVICE_MODULE_URL)};`,
+  "const ctx = {",
+  "  effect: (fn) => { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => {}; },",
+  "  reflect: { provide: () => {}, get: () => undefined },",
+  "  inject: () => {}, provide: () => {},",
+  "  set: () => {}, get: () => undefined",
+  "};",
+  "const service = new SshOpsService(ctx, {});",
+  "console.log(JSON.stringify({ path: service.partialLogDirPath }));"
+].join("\n");
+
+function constructedPath(env) {
+  const stdout = execFileSync(process.execPath, ["--input-type=module", "-e", CONSTRUCT_SCRIPT], {
+    env: { ...process.env, ...env },
+    encoding: "utf8"
+  });
+  return JSON.parse(stdout.trim()).path;
+}
+
+test("a real service reads the environment when it picks the log directory", () => {
+  assert.equal(constructedPath({ DSH_SSH_FLEET_EXEC_PARTIAL_LOG: "off" }), null, "the environment really switches the write off");
+  assert.equal(constructedPath({ DSH_SSH_FLEET_EXEC_PARTIAL_LOG: "0" }), null);
+  assert.equal(constructedPath({ DSH_SSH_FLEET_EXEC_PARTIAL_LOG: "false" }), null);
+  assert.equal(constructedPath({ DSH_SSH_FLEET_EXEC_PARTIAL_LOG: "no" }), null);
+  assert.equal(
+    constructedPath({ DSH_SSH_FLEET_EXEC_PARTIAL_LOG: "off", DSH_SSH_FLEET_EXEC_PARTIAL_LOG_DIR: "/tmp/ignored" }),
+    null,
+    "off outranks the directory variable"
+  );
+  assert.equal(
+    constructedPath({ DSH_SSH_FLEET_EXEC_PARTIAL_LOG: "", DSH_SSH_FLEET_EXEC_PARTIAL_LOG_DIR: "/tmp/from-env" }),
+    "/tmp/from-env",
+    "the directory variable really moves the log"
+  );
+  assert.match(
+    constructedPath({ DSH_SSH_FLEET_EXEC_PARTIAL_LOG: "", DSH_SSH_FLEET_EXEC_PARTIAL_LOG_DIR: "" }),
+    /ssh-fleet-exec-partial$/,
+    "the default path is unchanged"
+  );
 });
 
 test("a service with the log switched off writes no file and reports no path", async () => {
@@ -592,6 +654,20 @@ test("a service with the log switched off writes no file and reports no path", a
 });
 
 // ── the local log keeps the reason ──────────────────────────────────────────
+test("a reason that carried a credential pattern is reported as redacted", async () => {
+  await withTempDir(async (dir) => {
+    const service = makeService({ dir });
+    service.connections.get("live").client = refusingClient(
+      new Error("Channel open failure: PASSWORD=hunter2")
+    );
+    const result = await service.runPreparedExec("live", "uptime", "uptime", false, 30000, null);
+    assert.equal(result.error.partial.redacted, true, "the result says the text was masked");
+    assert.doesNotMatch(result.error.partial.reason, /hunter2/, "no plaintext in the reason");
+    const payload = JSON.parse(await readFile(result.error.partial.partialLogPath, "utf8"));
+    assert.equal(payload.reasonRedacted, true, "the log says the reason was masked too");
+    assert.doesNotMatch(JSON.stringify(payload), /hunter2/);
+  });
+});
 test("the local log keeps the reason that ended the run", async () => {
   await withTempDir(async (dir) => {
     const refused = makeService({ dir });

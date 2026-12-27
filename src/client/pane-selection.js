@@ -41,6 +41,8 @@ const NO_VIEW = Object.freeze({ connectionIds: [], activeConnectionId: null });
 const views = new Map();
 /** connectionId → Set<viewId> that currently show it. */
 const references = new Map();
+/** viewId → the pane is mounted (it may show nothing yet). */
+const liveViews = new Set();
 /** viewId → the chat session the pane belongs to ("" when the host gave none). */
 const viewSessions = new Map();
 /** viewId → Set<connectionId> hidden from this view's read-only tabs (v0.7.6 middle-click hide). */
@@ -105,6 +107,7 @@ export function anyViewShowsConnections() {
 
 /** Show `connectionId` in this view and select it. */
 export function openInView(viewId, connectionId) {
+  liveViews.add(viewId);
   const view = viewSession(viewId);
   if (view.connectionIds.includes(connectionId)) {
     if (view.activeConnectionId === connectionId) return;
@@ -162,6 +165,7 @@ function unhideForeign(viewId, connectionId) {
  * pull the selection either.
  */
 export function revealInView(viewId, connectionId) {
+  liveViews.add(viewId);
   const view = viewSession(viewId);
   if (view.connectionIds.includes(connectionId)) return;
   addReference(viewId, connectionId);
@@ -200,6 +204,13 @@ export function closeInView(viewId, connectionId) {
 /** Drop connections the host no longer reports (closed remotely or by another pane). */
 export function reconcileViews(connections) {
   const live = new Set(connections.map((connection) => connection.connectionId));
+  // W2: a connection the host no longer reports is gone for good — its
+  // record was cleaned up (the grace window expired) or it was closed. The
+  // pending "it was dead, restore it when it recovers" note dies with it,
+  // so nothing can resurrect a connection that no longer exists.
+  for (const connectionId of [...deferredDead.keys()]) {
+    if (!live.has(connectionId)) deferredDead.delete(connectionId);
+  }
   for (const [viewId, view] of [...views]) {
     const remaining = view.connectionIds.filter((connectionId) => live.has(connectionId));
     const selectionGone = view.activeConnectionId !== null && !live.has(view.activeConnectionId);
@@ -224,6 +235,15 @@ export function forgetView(viewId) {
   const view = views.get(viewId);
   viewSessions.delete(viewId);
   hiddenForeign.delete(viewId);
+  liveViews.delete(viewId);
+  // W2: the pane is gone for good, so its "this connection was dead, restore
+  // it when it recovers" notes go with it. Left behind, a later recovery
+  // would rebuild a GHOST view for the destroyed pane — and the reference it
+  // takes would stop the last real pane's close from disconnecting the
+  // connection (an invisible live connection nobody can close).
+  for (const [connectionId, owner] of [...deferredDead]) {
+    if (owner === viewId) deferredDead.delete(connectionId);
+  }
   foreignRevision += 1;
   if (view === undefined) {
     emit();
@@ -342,6 +362,8 @@ const deferredDead = new Map();
  */
 export function adoptIntoView(viewId, connections) {
   if (connections.length === 0 || anyViewShowsConnections()) return;
+  // The pane is mounted — even when it ends up showing nothing.
+  liveViews.add(viewId);
   const connectionIds = [];
   for (const connection of connections) {
     if (connection.connected === false) {
@@ -363,6 +385,16 @@ export function adoptIntoView(viewId, connections) {
  */
 export function adoptRecoveredIntoView(viewId, connections) {
   if (deferredDead.size === 0) return;
+  // W2: the pane is gone (its tab was closed, or the plugin unloaded). Its
+  // notes die with it: rebuilding a ghost view here would take a reference
+  // that no live pane can release, and the last REAL pane's close would no
+  // longer disconnect the connection — an invisible live connection.
+  if (!liveViews.has(viewId)) {
+    for (const [connectionId, owner] of [...deferredDead]) {
+      if (owner === viewId) deferredDead.delete(connectionId);
+    }
+    return;
+  }
   for (const connection of connections) {
     if (connection.connected === false) continue;
     const owner = deferredDead.get(connection.connectionId);
@@ -376,6 +408,7 @@ export function adoptRecoveredIntoView(viewId, connections) {
 export function resetPaneSessions() {
   views.clear();
   references.clear();
+  liveViews.clear();
   viewSessions.clear();
   hiddenForeign.clear();
   deferredDead.clear();

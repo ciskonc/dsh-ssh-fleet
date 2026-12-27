@@ -3070,6 +3070,11 @@ export default class SshOpsService extends TypertRemoteService {
         for (const hop of record.hops ?? []) { try { hop.end(); } catch {} }
         record.hops = [];
         for (const waiter of record.reconnectWaiters.splice(0)) { try { waiter(false); } catch {} }
+        // W2: the record is dead again and no retry will follow, so it needs a
+        // grace window of its own — otherwise it stays in the registry (and in
+        // the agent's default pointer) forever, with nothing left to heal it.
+        // Idempotent: a window that is already running is kept, not restarted.
+        this.startDeadGrace(record);
         try { console.warn("[dsh-ssh-fleet] Automatic reconnect stopped after an unexpected error:", error); } catch {}
       }
     }, delay);

@@ -13,8 +13,14 @@ import SshOpsService from "../src/index.js";
 import {
   adoptIntoView,
   adoptRecoveredIntoView,
+  anyViewShowsConnections,
+  closeInView,
   foreignPaneConnections,
+  forgetView,
+  openInView,
+  reconcileViews,
   resetPaneSessions,
+  viewSession,
   visiblePaneConnections
 } from "../src/client/pane-selection.js";
 
@@ -211,6 +217,31 @@ test("the idle reclaim never touches a dead connection", async () => {
   assert.equal(reclaimed, 0, "a dead record is the grace window's business, not the reclaim's");
 });
 
+test("a reconnect that fails halfway opens a fresh grace window", async () => {
+  const { service, records } = makeService({ deadGraceMs: 120, reconnectBaseDelayMs: 5 });
+  const record = makeRecord();
+  service.connections.set("c1", record);
+  service.connectClient = async (target) => {
+    target.dead = false;
+    target.lossRecorded = false;
+    return { ok: true };
+  };
+  // The transport comes back (which cancels the old grace window), but the
+  // work after it throws: the local listener rebuild fails synchronously, so
+  // the callback ends in its catch block.
+  record.tunnels.set("t2", { kind: "local", bindPort: 2222, active: false });
+  service.recreateLocalTunnelListener = () => { throw new Error("listener rebuild failed"); };
+  service.handleTransportLoss(record, record.client, Object.assign(new Error("socket lost"), { code: "ECONNRESET" }));
+
+  await sleep(40);
+  assert.equal(record.dead, true, "the record is marked dead again");
+  assert.notEqual(record.deadGraceTimer, null, "a fresh grace window runs (the old one was cancelled by the restore)");
+
+  await sleep(150);
+  assert.equal(service.connections.size, 0, "the record is cleaned up instead of lingering forever");
+  assert.equal(records.length, 1, "the outage is still recorded once");
+});
+
 // ── the honest "connected"口径 ───────────────────────────────────────────────
 
 test("a dead connection is not reported as connected anywhere", async () => {
@@ -295,4 +326,54 @@ test("a connection that recovers inside the grace window returns to the same tab
   adoptRecoveredIntoView("pane-1", [recovered]);
   assert.deepEqual(visiblePaneConnections([recovered], ["c1"]).map((c) => c.connectionId), ["c1"],
     "the same id is back — no duplicate row");
+});
+
+// ── the pane that saw the dead connection must not come back as a ghost ─────
+
+test("a closed pane is not resurrected when the connection recovers", () => {
+  resetPaneSessions();
+  const dead = { connectionId: "c1", host: "h", port: 22, username: "u", connected: false };
+  // Cold start: the only connection is dead → deferred, never adopted.
+  adoptIntoView("pane-1", [dead]);
+  assert.deepEqual(viewSession("pane-1").connectionIds, [], "no tab while the transport is dead");
+
+  // The operator closes the SSH tab: that pane is gone for good.
+  forgetView("pane-1");
+
+  // The transport comes back inside the grace window.
+  const recovered = { connectionId: "c1", host: "h", port: 22, username: "u", connected: true };
+  adoptRecoveredIntoView("pane-1", [recovered]);
+  assert.deepEqual(viewSession("pane-1").connectionIds, [], "the destroyed pane is not rebuilt");
+  assert.equal(anyViewShowsConnections(), false, "no ghost view holds the connection");
+
+  // A real pane opens it and closes it again: the close must still count as
+  // the last one, so the host can disconnect the connection.
+  openInView("pane-2", "c1");
+  assert.equal(closeInView("pane-2", "c1"), true, "the last view closing still disconnects");
+});
+
+test("two panes: the live pane keeps the connection, the closed one stays closed", () => {
+  resetPaneSessions();
+  const dead = { connectionId: "c1", host: "h", port: 22, username: "u", connected: false };
+  adoptIntoView("pane-1", [dead]);
+  openInView("pane-2", "c1");
+  forgetView("pane-1");
+
+  const recovered = { connectionId: "c1", host: "h", port: 22, username: "u", connected: true };
+  adoptRecoveredIntoView("pane-1", [recovered]);
+  assert.deepEqual(viewSession("pane-1").connectionIds, [], "no ghost view in the closed pane");
+  assert.deepEqual(viewSession("pane-2").connectionIds, ["c1"], "the live pane keeps it");
+  assert.equal(closeInView("pane-2", "c1"), true, "the last real close still disconnects");
+});
+
+test("the pending restore note dies with the connection", () => {
+  resetPaneSessions();
+  const dead = { connectionId: "c1", host: "h", port: 22, username: "u", connected: false };
+  adoptIntoView("pane-1", [dead]);
+
+  // The host cleaned the record up (the grace window expired): it is gone.
+  reconcileViews([]);
+  const recovered = { connectionId: "c1", host: "h", port: 22, username: "u", connected: true };
+  adoptRecoveredIntoView("pane-1", [recovered]);
+  assert.deepEqual(viewSession("pane-1").connectionIds, [], "a connection that no longer exists is not restored");
 });

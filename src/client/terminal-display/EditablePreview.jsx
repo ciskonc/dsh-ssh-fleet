@@ -19,7 +19,9 @@ function highlightLine(text, spans) {
 export function EditablePreview({ text, onChange, theme, entries }) {
   const { lines, error } = useRegexMatches(entries, text);
   const mirror = React.useRef(null);
-  const typography = { fontFamily: 'Menlo, Monaco, "Courier New", monospace', fontSize: 12, lineHeight: "20px", tabSize: 4, letterSpacing: "normal" };
+  // Same stack as the terminal itself: the CJK faces come last, so Chinese
+  // text in the preview is readable instead of a row of .notdef boxes.
+  const typography = { fontFamily: 'Menlo, Monaco, "Courier New", "Cascadia Mono", "Microsoft YaHei", "Noto Sans SC", "PingFang SC", "Noto Sans Mono CJK SC", monospace', fontSize: 12, lineHeight: "20px", tabSize: 4, letterSpacing: "normal" };
   return <>
     {error && <div role="status" style={{ fontSize: 11, color: "#e5484d", margin: "6px 0" }}>{error === "regex-timeout" ? t("正则匹配超时，请修改表达式；终端输入不受影响。") : t("后台高亮暂不可用，终端输入不受影响。")}</div>}
     <div style={{ position: "relative", flexShrink: 0, height: 188, background: theme.background,

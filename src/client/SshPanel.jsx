@@ -215,7 +215,10 @@ const terminalPool = createTerminalPool({
     const term = new Terminal({
       cursorBlink: true,
       fontSize: terminalFontSize,
-      fontFamily: 'Menlo, Monaco, "Courier New", monospace',
+      // The CJK faces come after the ASCII ones: the primary font still
+      // provides the cell metrics, while a Chinese character falls back to a
+      // face that actually has the glyph instead of a .notdef box.
+      fontFamily: 'Menlo, Monaco, "Courier New", "Cascadia Mono", "Microsoft YaHei", "Noto Sans SC", "PingFang SC", "Noto Sans Mono CJK SC", monospace',
       scrollback: 5000,
       // The search addon's match HIGHLIGHTS are gated behind this flag; the
       // search itself still works, but without it every find throws

@@ -1,4 +1,5 @@
 /** Bounded terminal history with UTF-16 offsets, shared by independent readers. */
+import { truncateUtf8Head, truncateUtf8Tail } from "./terminal-codec.js";
 export function createTerminalOutput(initial = '', maxBytes = 1024 * 1024) {
   let text = '';
   let end = 0;
@@ -31,14 +32,13 @@ export function createTerminalOutput(initial = '', maxBytes = 1024 * 1024) {
       let bytes = Buffer.from(available, "utf8");
       if (bytes.length > limit) {
         if (after === undefined) {
-          bytes = bytes.subarray(bytes.length - limit);
-          while (bytes.length > 0 && (bytes[0] & 0xc0) === 0x80) bytes = bytes.subarray(1);
-          available = bytes.toString("utf8");
+          // The tail must not start in the middle of a character.
+          available = truncateUtf8Tail(available, limit);
           from = end - available.length;
         } else {
-          bytes = bytes.subarray(0, limit);
-          while (bytes.length > 0 && (bytes[bytes.length - 1] & 0xc0) === 0x80) bytes = bytes.subarray(0, bytes.length - 1);
-          available = bytes.toString("utf8");
+          // The head must not end in the middle of a character either: a
+          // half character would decode to U+FFFD and fake mojibake.
+          available = truncateUtf8Head(available, limit);
         }
       }
       const nextOffset = from + available.length;

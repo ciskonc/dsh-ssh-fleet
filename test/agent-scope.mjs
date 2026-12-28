@@ -326,8 +326,18 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
   const jia = await service.executeCommand({ command: "hostname", agentKey: "jia" });
   assert.equal(jia.error.code, "no-default-connection");
   assert.match(jia.error.message, /请新建自己的连接|Open your own connection/);
-  assert.equal((await service.agentConnectProfile({ resource: "web", agentKey: "jia" })).ok, true);
-  assert.equal((await service.agentConnectProfile({ resource: "web", agentKey: "yi" })).ok, true);
+  // W4 revised decision 41: with NO live connection the first agent still
+  // connects directly; the second one is ASKED (the resource has one now) and
+  // then opens its own with an explicit "new".
+  const jiaFirst = await service.agentConnectProfile({ resource: "web", agentKey: "jia" });
+  assert.equal(jiaFirst.ok, true);
+  assert.equal(jiaFirst.value.status, "connected", "no candidate exists yet, so the first agent connects directly");
+  assert.equal(requests.length, 1);
+  const yiAsked = await service.agentConnectProfile({ resource: "web", agentKey: "yi" });
+  assert.equal(yiAsked.ok, true);
+  assert.equal(yiAsked.value.status, "choice_required", "the second agent is asked instead of silently connecting");
+  assert.equal(requests.length, 1, "no second connection before the second agent chose");
+  assert.equal((await service.agentConnectProfile({ resource: "web", agentKey: "yi", choice: "new" })).ok, true);
   assert.equal(requests.length, 2, "two sub-agents, two physical connections");
   assert.equal(requests.every((request) => request.reuseExisting === false), true, "neither one reuses a live connection");
   const jiaConn = scope.defaultConnectionOf("jia");
@@ -352,7 +362,13 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
     service.connections.set(id, connection(id, { profileId: request.profileId }));
     return { ok: true, value: { connectionId: id, host: "web.example.test", port: 22, username: "deploy" } };
   };
-  const result = await service.agentConnectProfile({ resource: "web", agentKey: "B" });
+  // W4 revised decision 41: B is asked first (A's live connection is a
+  // candidate); an explicit "new" then gives B its own connection.
+  const asked = await service.agentConnectProfile({ resource: "web", agentKey: "B" });
+  assert.equal(asked.ok, true);
+  assert.equal(asked.value.status, "choice_required");
+  assert.equal(asked.value.candidates[0].connectionId, "a-conn");
+  const result = await service.agentConnectProfile({ resource: "web", agentKey: "B", choice: "new" });
   assert.equal(result.ok, true);
   assert.equal(result.value.connectionId, "b-conn", "B opens its own connection to the same host");
   assert.equal(scope.defaultConnectionOf("A"), "a-conn", "A's default is untouched");
@@ -756,4 +772,3 @@ function makeService({ profiles = PROFILES, connections = [], agentAutoConnect =
 }
 
 console.log("agent scope: ownership module, routing branches, flipped collisions, S1/S2/S3, step-two A bookkeeping (permissions, lease, queue, working) all passed");
-

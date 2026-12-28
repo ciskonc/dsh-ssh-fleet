@@ -12,6 +12,7 @@ import { createReadStream, createWriteStream } from "node:fs";
 import { mkdir, open, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { completeUtf8Prefix, truncateUtf8Head } from "./terminal-codec.js";
 
 /** Defaults: one session may keep 8 MB, the directory 256 MB. */
 export const SESSION_LOG_LIMITS = Object.freeze({
@@ -108,7 +109,7 @@ export class SessionLogStore {
       return;
     }
     const slice = Buffer.byteLength(chunk, "utf8") > remaining
-      ? Buffer.from(chunk, "utf8").subarray(0, remaining).toString("utf8")
+      ? truncateUtf8Head(chunk, remaining)
       : chunk;
     entry.bytes += Buffer.byteLength(slice, "utf8");
     if (entry.bytes >= this.limits.maxSessionBytes) entry.truncated = true;
@@ -230,11 +231,18 @@ export class SessionLogStore {
       stream.on("error", () => resolve());
       stream.on("end", resolve);
     });
+    // A byte range can end in the middle of a character. Decode only the
+    // complete characters and leave the rest for the next read, so the log
+    // viewer never shows a replacement character at a page boundary.
+    const raw = Buffer.concat(chunks);
+    const complete = completeUtf8Prefix(raw);
+    const atEnd = start + read >= size;
+    const data = atEnd ? raw.toString("utf8") : raw.subarray(0, complete).toString("utf8");
     return {
       ok: true,
-      data: Buffer.concat(chunks).toString("utf8"),
+      data,
       startOffset: start,
-      nextOffset: start + read,
+      nextOffset: atEnd ? start + read : start + complete,
       eof: start + read >= size,
       size
     };

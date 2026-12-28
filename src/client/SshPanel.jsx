@@ -38,6 +38,7 @@ import { TIER_ORDER, execPolicyLabel, execPolicyLooseningDetail } from "./exec-p
 import {
   DEFAULT_VIEW_ID,
   adoptIntoView,
+  adoptRecoveredIntoView,
   bindViewSession,
   claimPendingOpens,
   closeInView,
@@ -214,7 +215,12 @@ const terminalPool = createTerminalPool({
     const term = new Terminal({
       cursorBlink: true,
       fontSize: terminalFontSize,
-      fontFamily: 'Menlo, Monaco, "Courier New", monospace',
+      // The CJK faces come after the ASCII ones: the primary font still
+      // provides the cell metrics, and a Chinese character can now be drawn
+      // by a face that has the glyph. This lowers the odds of a missing
+      // glyph on a machine without a CJK fallback; it cannot remove them
+      // (a character no installed font covers still renders as a box).
+      fontFamily: 'Menlo, Monaco, "Courier New", "Cascadia Mono", "Microsoft YaHei", "Noto Sans SC", "PingFang SC", "Noto Sans Mono CJK SC", monospace',
       scrollback: 5000,
       // The search addon's match HIGHLIGHTS are gated behind this flag; the
       // search itself still works, but without it every find throws
@@ -1042,10 +1048,20 @@ function BorrowCard({ api }) {
         // it covers the whole terminal, and it carries the danger-matrix
         // authorization for the borrower's subagents. Say so on the card.
         const shared = entry.restricted === true;
+        // W4: an ordinary-host borrow may adopt an existing PHYSICAL
+        // connection: the borrower then shares that connection's terminal —
+        // it can READ its history and the output that follows, and it can
+        // WRITE into the connection's interactive terminals (ssh_write). The
+        // operator must know both before pressing 同意, so the card says so.
+        const sharedTerminal = entry.sharedTerminal === true;
+        // The reuse request carries no command, so the digest line would be
+        // empty — name the intent instead so the operator knows WHAT they
+        // are approving.
+        const reuseRequest = entry.reuseRequest === true;
         return (
           <div key={key} style={panelStyles.borrowRow}>
             <span style={panelStyles.borrowDigest} title={entry.commandDigest ?? ""}>
-              {entry.agentTitle ? t(`对话「${entry.agentTitle}」`) : `${t("Agent")} ${entry.agentLabel ?? entry.agentKey}`} {t("请求借用连接")} {shortConn(entry.connectionId)}{entry.commandDigest ? `: ${entry.commandDigest}` : ""}
+              {entry.agentTitle ? t(`对话「${entry.agentTitle}」`) : `${t("Agent")} ${entry.agentLabel ?? entry.agentKey}`} {reuseRequest ? t("请求复用连接") : t("请求借用连接")} {shortConn(entry.connectionId)}{entry.commandDigest ? `: ${entry.commandDigest}` : ""}
             </span>
             {shared ? (
               <span style={{ ...panelStyles.borrowDigest, display: "block", whiteSpace: "normal" }}>
@@ -1060,6 +1076,15 @@ function BorrowCard({ api }) {
                 {t("③ 对方可在本连接上使用文件传输、隧道等工具。")}
                 {"\n"}
                 {t(`当前生效的危险命令策略：${entry.policyMode ? execPolicyLabel(entry.policyMode) : "—"}`)}
+              </span>
+            ) : null}
+            {sharedTerminal && !shared ? (
+              <span style={{ ...panelStyles.borrowDigest, display: "block", whiteSpace: "normal" }}>
+                {reuseRequest
+                  ? t("对方要复用这条已存在的物理连接作为自己的默认连接（不会新建连接）。")
+                  : t("对方正在借用这条已存在的物理连接。")}
+                {"\n"}
+                {t("因此对方可读取该连接终端的历史输出与后续输出，也可在该连接的交互终端上输入内容（写入会进入对方正在使用的终端）。")}
               </span>
             ) : null}
             <button type="button" style={panelStyles.btnPrimary} disabled={busyKey === key} onClick={() => decide("approve", entry)}>
@@ -1468,6 +1493,14 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   useEffect(() => {
     reconcileViews(ui.connections);
   }, [ui.connections]);
+
+  // W2: a connection that was dead when this pane mounted is alive again —
+  // the automatic reconnect won the race inside the grace window. It returns
+  // to the SAME tab (the host keeps one record per connection), so no
+  // duplicate row can appear.
+  useEffect(() => {
+    adoptRecoveredIntoView(viewId, ui.connections);
+  }, [ui.connections, viewId]);
 
   // Host-side sessions outlive a page reload; without adopting them into the
   // first pane to mount they would be invisible zombies no pane can disconnect.

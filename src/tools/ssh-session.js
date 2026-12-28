@@ -21,7 +21,7 @@ export function execPolicyLabel(mode) {
 const CONNECTION_ID_DESCRIPTION = "SSH ID. Default: your own default connection (each agent has its own).";
 
 /** ssh_list description (kept next to its output contract). */
-const SSH_LIST_DESCRIPTION = "List SSH connections without credentials. Every agent (this conversation's main agent and each sub-agent) has its OWN default connection; by default this returns one row per agent default connection, with `mine` marking yours. detail: \"full\" returns every open connection, the panel's viewing pointer and (if AI auto-connect is enabled) the saved servers for ssh_connect_profile. Before using a connection_id that comes from conversation history rather than your own ssh_connect result, run ssh_inspect on it: forked or resumed sessions do not inherit connection ownership.";
+const SSH_LIST_DESCRIPTION = "List SSH connections without credentials. Every agent (this conversation's main agent and each sub-agent) has its OWN default connection; by default this returns one row per agent default connection, with `mine` marking yours and `connected` telling you whether that connection's transport is still live. detail: \"full\" returns every open connection, the panel's viewing pointer and (if AI auto-connect is enabled) the saved servers for ssh_connect_profile. Before using a connection_id that comes from conversation history rather than your own ssh_connect result, run ssh_inspect on it: forked or resumed sessions do not inherit connection ownership.";
 
 /**
  * ssh_list's output contract, as the host validates it (additionalProperties
@@ -59,6 +59,9 @@ const SSH_LIST_OUTPUT_SCHEMA = {
           owner: { type: "string", required: true },
           mine: { type: "boolean", required: true },
           restrictedHost: { type: "boolean" },
+          // W2: whether the transport is LIVE. A row whose connection was
+          // confirmed dead says so instead of looking usable.
+          connected: { type: "boolean", required: true },
           ownerWorking: { oneOf: [{ type: "boolean" }, { type: "null" }] },
           lastUsedAt: { type: "string" },
           lastUsedAgoMs: { type: "integer" }
@@ -481,7 +484,7 @@ export function registerSshSessionTools(ctx, service) {
           lines.push(t("还没有任何 Agent 建立默认连接。用 ssh_connect_profile（或 ssh_connect）新建你自己的连接。"));
         } else {
           for (const row of value.defaultConnections) {
-            lines.push(`${row.mine ? "* " : "- "}${row.name ?? row.host}: ${row.username}@${row.host}:${row.port} — ${t("归属")} ${row.mine ? t("你") : row.owner} (id: ${row.connectionId})`);
+            lines.push(`${row.mine ? "* " : "- "}${row.name ?? row.host}: ${row.username}@${row.host}:${row.port} — ${t("归属")} ${row.mine ? t("你") : row.owner} (id: ${row.connectionId})${row.connected === false ? ` — ${t("已断开")}` : ""}`);
           }
         }
         return [{ type: "text", text: lines.join("\n") }];
@@ -575,35 +578,96 @@ export function registerSshSessionTools(ctx, service) {
 
   ctx.tools.register(defineTool({
     name: "ssh_connect_profile",
-    description: "Open a saved server by name and make it YOUR default connection; it appears in the right-side terminal. On an ordinary server each agent opens its own connection (reused is false). On a server that keeps only ONE login session alive (a single-session host), opening a second connection would drop the session another agent is using, so the existing connection is shared instead (reused is true) and the borrow has to be approved in the SSH panel first. Requires AI auto-connect. If disabled, ask the operator to connect. Never fall back to ssh_connect with credentials from chat.",
+    description: "Open a saved server by name and make it YOUR default connection; it appears in the right-side terminal. If that saved server ALREADY has a usable connection (yours, another agent's, or the operator's), this call opens nothing and returns status \"choice_required\" with the candidates — call it again with choice: \"new\" to open your own connection, or choice: \"reuse\" plus the connection_id of the candidate to adopt it (reusing another agent's connection still needs the SSH panel's approval). On a server that keeps only ONE login session alive (a single-session host) there is no choice to make: the existing connection is shared instead (reused is true) and the borrow has to be approved in the SSH panel first. Requires AI auto-connect. If disabled, ask the operator to connect. Never fall back to ssh_connect with credentials from chat.",
     parameters: {
-      resource: { type: "string", required: true, description: "The saved resource's name as shown by ssh_list (e.g. 'dev', 'prod'), or its profile id. A unique partial name is accepted; unknown or ambiguous names fail with the list of available resources. Saved names are often the raw host/IP literal — check ssh_list detail:'full' first instead of guessing a name." }
+      resource: { type: "string", required: true, description: "The saved resource's name as shown by ssh_list (e.g. 'dev', 'prod'), or its profile id. A unique partial name is accepted; unknown or ambiguous names fail with the list of available resources. Saved names are often the raw host/IP literal — check ssh_list detail:'full' first instead of guessing a name." },
+      choice: { type: "string", enum: ["new", "reuse"], description: "What to do when the saved server already has a usable connection: \"new\" opens your own connection, \"reuse\" adopts an existing one (name it with connection_id). Omit it and the call only reports the candidates for you to choose from." },
+      connection_id: { type: "string", description: "The connection to reuse, as listed in the candidates of a previous choice_required answer. Only valid with choice: \"reuse\" (or on its own, which means the same thing)." }
     },
     output: {
       schema: {
-        type: "object",
-        additionalProperties: false,
-        properties: {
-          connectionId: { type: "string", required: true },
-          profileId: { type: "string", required: true },
-          name: { type: "string", required: true },
-          host: { type: "string", required: true },
-          port: { type: "integer", required: true },
-          username: { type: "string", required: true },
-          reused: { type: "boolean", required: true },
-          // True when the connection was shared instead of opened: the host
-          // keeps one login session, so a second one would have dropped the
-          // session another agent is using. Optional so an older caller shape
-          // still validates.
-          shared: { type: "boolean" },
-          // True when the shared connection belongs to another conversation and
-          // the borrow was granted (by the operator or by the borrow switch).
-          borrowed: { type: "boolean" },
-          terminalOpened: { type: "boolean", required: true },
-          warning: { type: "string" }
-        }
+        oneOf: [
+          {
+            // W4: the call connected (or adopted) a connection.
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              status: { type: "string", const: "connected", required: true },
+              connectionId: { type: "string", required: true },
+              profileId: { type: "string", required: true },
+              name: { type: "string", required: true },
+              host: { type: "string", required: true },
+              port: { type: "integer", required: true },
+              username: { type: "string", required: true },
+              reused: { type: "boolean", required: true },
+              // True when the connection was shared instead of opened: the host
+              // keeps one login session, so a second one would have dropped the
+              // session another agent is using. Optional so an older caller shape
+              // still validates.
+              shared: { type: "boolean" },
+              // True when the shared connection belongs to another conversation and
+              // the borrow was granted (by the operator or by the borrow switch).
+              borrowed: { type: "boolean" },
+              terminalOpened: { type: "boolean", required: true },
+              // How this call ended: "new" opened the agent's own connection,
+              // "reuse-own"/"reuse-unowned"/"reuse-borrowed" adopted one.
+              outcome: { type: "string", required: true },
+              // Who owns the adopted connection: self / unowned / other.
+              ownership: { type: "string", required: true },
+              // Short owner label ("you", "unowned", "agent-xxxx") — never
+              // another conversation's title.
+              owner: { type: "string", required: true },
+              warning: { type: "string" }
+            }
+          },
+          {
+            // W4: the call asked nothing and the server already had a usable
+            // connection — nothing was opened, nothing was borrowed.
+            type: "object",
+            additionalProperties: false,
+            properties: {
+              status: { type: "string", const: "choice_required", required: true },
+              profileId: { type: "string", required: true },
+              name: { type: "string", required: true },
+              host: { type: "string", required: true },
+              port: { type: "integer", required: true },
+              username: { type: "string", required: true },
+              reused: { type: "boolean", required: true },
+              shared: { type: "boolean" },
+              borrowed: { type: "boolean" },
+              terminalOpened: { type: "boolean", required: true },
+              outcome: { type: "string", required: true },
+              candidates: {
+                type: "array",
+                required: true,
+                items: {
+                  type: "object",
+                  additionalProperties: false,
+                  properties: {
+                    connectionId: { type: "string", required: true },
+                    ownership: { type: "string", required: true },
+                    owner: { type: "string", required: true },
+                    restrictedHost: { type: "boolean", required: true },
+                    terminalOpen: { type: "boolean", required: true },
+                    ownerWorking: { oneOf: [{ type: "boolean" }, { type: "null" }] },
+                    lastUsedAgoMs: { type: "integer" },
+                    host: { type: "string", required: true },
+                    port: { type: "integer", required: true },
+                    username: { type: "string", required: true }
+                  }
+                }
+              },
+              message: { type: "string", required: true }
+            }
+          }
+        ]
       },
       render(_args, value) {
+        // W4: the "please choose" answer — the model must see the candidates
+        // and the second call it has to make.
+        if (value?.status === "choice_required") {
+          return [{ type: "text", text: value.message ?? "" }];
+        }
         // The share note is resolved first so the template keeps one
         // interpolation per value — the i18n catalog keys messages by their
         // template source and needs the English form to have the same number
@@ -611,22 +675,30 @@ export function registerSshSessionTools(ctx, service) {
         const shareNote = value.borrowed === true ? t("借用已获批准") : t("连接属于你");
         const base = value.shared === true
           ? t(`已连接保存的服务器「${value.name}」（${value.username}@${value.host}:${value.port}，id: ${value.connectionId}）。该服务器只允许 1 个登录会话，本次没有新建连接，而是共用已有连接（${shareNote}），并已设为你的默认 SSH 连接，后续 ssh_exec 等工具默认作用于这台机器。`)
-          : t(`已连接保存的服务器「${value.name}」（${value.username}@${value.host}:${value.port}，id: ${value.connectionId}），并已设为你的默认 SSH 连接，后续 ssh_exec 等工具默认作用于这台机器。${value.terminalOpened ? t("已为它打开终端会话（可在右侧 SSH 面板查看该机器）。") : ""}`);
+          : value.reused === true
+            ? t(`已复用保存的服务器「${value.name}」的现有连接（${value.username}@${value.host}:${value.port}，id: ${value.connectionId}），本次没有新建连接，并已设为你的默认 SSH 连接，后续 ssh_exec 等工具默认作用于这台机器。${value.terminalOpened ? t("已为它打开终端会话（可在右侧 SSH 面板查看该机器）。") : ""}`)
+            : t(`已连接保存的服务器「${value.name}」（${value.username}@${value.host}:${value.port}，id: ${value.connectionId}），并已设为你的默认 SSH 连接，后续 ssh_exec 等工具默认作用于这台机器。${value.terminalOpened ? t("已为它打开终端会话（可在右侧 SSH 面板查看该机器）。") : ""}`);
         return [{ type: "text", text: value.warning ? `${base}\n⚠️ ${value.warning}` : base }];
       }
     },
     async execute(args, exec) {
-      const result = await service.agentConnectProfile({ resource: args.resource, agentKey: agentKeyOf(exec), signal: exec?.signal ?? null });
+      const result = await service.agentConnectProfile({
+        resource: args.resource,
+        agentKey: agentKeyOf(exec),
+        choice: typeof args.choice === "string" ? args.choice : null,
+        connectionId: typeof args.connection_id === "string" && args.connection_id !== "" ? args.connection_id : null,
+        signal: exec?.signal ?? null
+      });
       if (!result.ok) throw new Error(`ssh_connect_profile failed: ${result.error.message}`);
       // Same background shell probe as ssh_connect (optional for the same reason).
-      void service.probeRemoteShell?.(result.value.connectionId);
+      if (typeof result.value.connectionId === "string") void service.probeRemoteShell?.(result.value.connectionId);
       return result.value;
     }
   }));
 
   ctx.tools.register(defineTool({
     name: "ssh_exec",
-    description: "Run one non-interactive SSH command. Omit connection_id for your own default connection. A connection_id taken from conversation history rather than your own ssh_connect result must be checked with ssh_inspect first: ownership is per session and is not inherited by forked or resumed sessions, and using someone else's connection suspends this call until the operator approves. Use ssh_write for interactive shells, containers or onward SSH. On Linux, starts in the verified CWD of one idle terminal shell, or login CWD if no shell is detected. Busy, ambiguous or inaccessible CWD fails. DSH permissions apply. Destructive commands require operator approval to run once. Never retry or bypass rejection. The terminal also shows the command and output. Results may open with up to two notes under the cwd line: the remote shell (when its syntax differs from bash — e.g. zsh fails on an unmatched glob; shown once per session per connection) and a warning that another session ran a command on this host seconds ago (not shown while the connection is shared through an approved borrow). Read them before composing the next command.",
+    description: "Run one non-interactive SSH command. Omit connection_id for your own default connection. A connection_id taken from conversation history rather than your own ssh_connect result must be checked with ssh_inspect first: ownership is per session and is not inherited by forked or resumed sessions, and using someone else's connection suspends this call until the operator approves. Use ssh_write for interactive shells, containers or onward SSH. On Linux, starts in the verified CWD of one idle terminal shell, or login CWD if no shell is detected. Busy, ambiguous or inaccessible CWD fails. DSH permissions apply. Destructive commands require operator approval to run once. Never retry or bypass rejection. The terminal also shows the command and output. Results may open with up to two notes under the cwd line: the remote shell (when its syntax differs from bash — e.g. zsh fails on an unmatched glob; shown once per session per connection) and a warning that another session ran a command on this host seconds ago (not shown while the connection is shared through an approved borrow). Read them before composing the next command. If the transport drops before the command finishes, the result carries outcome \"unknown\" and incomplete: true — exitCode is null and stdout/stderr hold only the bytes that arrived before the break. That output is partial: the command may or may not have run on the remote, and it is never replayed automatically, so check the remote state before deciding to retry. If the remote refuses the channel itself (a session limit, a policy refusal), the result carries outcome \"not-dispatched\" and a reason: the command provably did NOT run, so there is nothing to check remotely.",
     parameters: {
       connection_id: { type: "string", description: CONNECTION_ID_DESCRIPTION },
       command: { type: "string", required: true, description: "The shell command to execute." },
@@ -660,6 +732,19 @@ export function registerSshSessionTools(ctx, service) {
           truncated: { type: "boolean", required: true },
           timedOut: { type: "boolean", required: true },
           redacted: { type: "boolean", required: true },
+          // W3: the outcome of the run. "unknown" means the transport dropped
+          // before the command finished: exitCode is null and stdout/stderr
+          // carry only the bytes that had arrived when it broke.
+          // "not-dispatched" means the remote refused the channel, so the
+          // command provably did NOT run. The fields below are absent on
+          // every other (older) result — a normal run and a timeout keep
+          // their old shape (timedOut tells them apart), so "complete" and
+          // "timeout" are reserved values this build never emits.
+          outcome: { type: "string", enum: ["complete", "timeout", "unknown", "not-dispatched"] },
+          incomplete: { type: "boolean" },
+          // The bounded, redacted local copy of the partial output.
+          partialLogPath: { type: "string" },
+          partialLogBytes: { type: "integer" },
           blocked: { type: "boolean" },
           reason: { type: "string" },
           command: { type: "string" },
@@ -698,21 +783,42 @@ export function registerSshSessionTools(ctx, service) {
         }
         const out = value.stdout ?? "";
         const err = value.stderr ?? "";
+        // W3: an unknown outcome is not a normal result — the transport
+        // dropped before the command finished, so the output is only what had
+        // arrived when it broke and there is no exit code at all. A refused
+        // channel is the opposite: the command provably did not run.
+        const unknown = value.outcome === "unknown";
+        const notDispatched = value.outcome === "not-dispatched";
+        if (notDispatched) {
+          // Nothing ran, so there is no output, no exit code and no directory
+          // to report — and no "maybe it ran" warning either.
+          return [{
+            type: "text",
+            text: [
+              t("⚠️ 命令未执行：远端拒绝或未能打开执行通道"),
+              `${t("· 原因：")}${value.reason ?? t("远端没有说明原因")}`,
+              t("· 命令确定没有在远端执行（这不是「结果未知」）；本次调用没有自动重试。")
+            ].join("\n")
+          }];
+        }
         let body = out;
         if (err.length > 0) {
           if (body.length > 0 && !body.endsWith("\n")) body += "\n";
           body += `[stderr]\n${err}`;
         }
-        if (body.length === 0) body = "(no output)";
+        if (body.length === 0) body = unknown ? t("(断开前没有收到任何输出)") : "(no output)";
         if (value.exitCode !== null && value.exitCode !== 0) body += `\n[exit code: ${value.exitCode}]`;
         if (value.timedOut) body += "\n[command timed out]";
         if (value.truncated) body += "\n[output truncated for safe model context]";
         if (value.redacted) body += "\n[sensitive values redacted]";
         // Where the command ran. First line, so relative-path output always
-        // has its context above it; null spells out the home fallback.
+        // has its context above it; null spells out the home fallback — but
+        // an unknown outcome confirms nothing, so it must not claim a home.
         const cwdNote = value.cwd
           ? `[cwd: ${value.cwd}]`
-          : "[cwd: login directory — no interactive shell directory detected]";
+          : unknown
+            ? t("[cwd: 未知（传输在命令完成前断开，未确认执行目录）]")
+            : "[cwd: login directory — no interactive shell directory detected]";
         // 0.6.4 hints, directly under the cwd line so they are read before the
         // output: which shell answers here, and who else just used this host.
         const notes = [];
@@ -724,7 +830,18 @@ export function registerSshSessionTools(ctx, service) {
         if (value.peerActivity) {
           notes.push(t(`⚠ 另一个会话（${value.peerActivity.agent}）${value.peerActivity.secondsAgo} 秒前在这台主机执行过：${value.peerActivity.digest}`));
         }
-        return [{ type: "text", text: `${cwdNote}\n${notes.length > 0 ? `${notes.join("\n")}\n` : ""}${body}` }];
+        // The unknown banner comes first: it is the one thing the agent must
+        // read before it treats the output below as a finished command.
+        const banner = unknown
+          ? [
+            t("⚠️ 结果未知：SSH 传输在命令完成前断开"),
+            t("· 命令可能已经在远端执行，也可能没有；本次不会自动重放"),
+            t("· 以下只是断开前已收到的部分输出，不是完整结果"),
+            t("· 请先检查远端状态，再决定是否重试")
+          ].join("\n")
+          : "";
+        const head = [cwdNote, ...notes].join("\n");
+        return [{ type: "text", text: `${banner.length > 0 ? `${banner}\n` : ""}${head}\n${body}` }];
       }
     },
     async execute(args, exec) {

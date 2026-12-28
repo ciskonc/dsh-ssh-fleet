@@ -120,6 +120,7 @@ const expectedPackedFiles = [
   "docs/product-guide.md",
   "docs/terminal-display.md",
   "docs/terminal-appearance-cleanroom.md",
+  "docs/terminal-encoding.md",
   "icon.svg",
   "lib/client.js",
   ...chunkFiles,

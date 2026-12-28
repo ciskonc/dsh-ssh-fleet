@@ -5,9 +5,11 @@
  * ...) so the main conversation can drive the same sessions the panel shows.
  */
 import { createTerminalOutput } from "./terminal-output.js";
+import { createByteDecoder, normalizeTerminalEncoding, truncateUtf8Head, truncateUtf8Tail } from "./terminal-codec.js";
 import { extractCliPrompt, promptReturned, cliPageRequested, stripCliOutput, sanitizeCliCommand } from "./network-cli.js";
 import { createHash, randomUUID } from "node:crypto";
 import { findReusableProfileConnection } from "./profile-connection.js";
+import { collectProfileCandidates, decideProfileReuse } from "./reuse-choice.js";
 import { resolveProfileRef, noConnectionGuidance, AUTO_CONNECT_DISABLED_MESSAGE, formatSavedResources } from "./agent-connect.js";
 import { agentKeyOf, ancestorsFromHeader, BORROWED_CALL_MAX_AGE_MS, createAgentScope, isAgentKey } from "./agent-scope.js";
 import { migrateLegacyStorageDomains } from "./legacy-migration.js";
@@ -27,7 +29,20 @@ import { EXEC_CWD_ERROR_PREFIX, buildAgentCwdCommand, buildCwdAwareCommand, exec
 import { buildTrashCommand, parseSimpleDeleteCommand, parseTrashOutput } from "./trash.js";
 import { scpCommand, scpDownload, scpDownloadToFile, scpUpload, scpUploadFromFile } from "./scp.js";
 import { redactForModel } from "./redact.js";
+import { resolvePartialLogDir, writePartialExecLog } from "./exec-partial-log.js";
 import { createUsageLog, digestCommand, isExpiredUsageRecord, usageEventRowId } from "./usage-log.js";
+import {
+  CLOSE_REASON_AGENT,
+  CLOSE_REASON_CLEANUP,
+  CLOSE_REASON_OPERATOR,
+  CLOSE_REASON_PROFILE,
+  CLOSE_REASON_ROLLBACK,
+  CLOSE_REASON_TRANSPORT_LOST,
+  isCloseReason,
+  normalizeCloseReason,
+  reclaimCloseReason,
+  transportCloseSource
+} from "./close-reason.js";
 import { PEER_ACTIVITY_WINDOW_MS, REMOTE_PROBE_COMMAND, REMOTE_PROBE_RETRY_MS, hostKeyOf, maskPeerDigest, parseRemoteProbe, shouldSuppressPeerActivity, shellSyntaxNoteKey } from "./exec-hints.js";
 import { isTransientConnectError } from "./net-errors.js";
 import { buildSingleSessionEvidence, detectPeerSqueeze, findRestrictedHostConnection, looksLikeSessionLimit, parseSshdConfig, restrictedHostState } from "./restricted-host.js";
@@ -140,6 +155,13 @@ const { Client } = ssh2;
 
 const RECONNECT_BASE_DELAY_MS = 1000;
 const RECONNECT_MAX_DELAY_MS = 30000;
+// W2: how long a CONFIRMED-dead connection keeps its record before the plugin
+// cleans it up for good. The tab is gone the moment the transport loss is
+// confirmed (the record reports connected:false); this window only decides
+// how long the automatic reconnect may still bring the SAME record — and so
+// the SAME tab — back. Five minutes per the user's ruling: a short network
+// blip heals itself, a real outage does not leave a dead record behind.
+const DEAD_CONNECTION_GRACE_MS = 5 * 60_000;
 // A local tunnel whose transport is gone keeps accepting but every accept's
 // forwardOut fails — a half-dead port that invites callers to hunt down the
 // "process holding the port" (which IS this host process, since ssh2 tunnels
@@ -244,6 +266,21 @@ function parseDbToolRegistration(raw = process.env.DSH_SSH_FLEET_REGISTER_DB_TOO
   if (raw === undefined || raw === "1" || raw?.toLowerCase() === "true") return true;
   if (raw === "0" || raw?.toLowerCase() === "false") return false;
   throw new Error("DSH_SSH_FLEET_REGISTER_DB_TOOLS must be 0, 1, true, or false");
+}
+
+/**
+ * The encoding of the remote's output. UTF-8 is the default and the only
+ * safe automatic choice: a GBK byte pair such as `c2 a1` is also a valid
+ * UTF-8 sequence, so guessing would lock the whole stream onto the wrong
+ * decoding. An operator who knows the remote speaks GBK/GB18030 can say so
+ * explicitly (env var or plugin config).
+ */
+export function parseTerminalEncoding(raw = process.env.DSH_SSH_FLEET_TERMINAL_ENCODING ?? process.env.DSH_SSH_OPS_TERMINAL_ENCODING) {
+  if (raw === undefined || raw === null || String(raw).trim() === "") return undefined;
+  const name = String(raw).trim().toLowerCase();
+  if (name === "utf8" || name === "utf-8") return "utf-8";
+  if (name === "gbk" || name === "gb18030" || name === "gb-18030") return "gb18030";
+  throw new Error("DSH_SSH_FLEET_TERMINAL_ENCODING must be utf-8, gbk or gb18030");
 }
 
 const profileRecordSchema = z.object({
@@ -404,6 +441,11 @@ const usageRecordSchema = z.object({
   connectionId: z.string().nullable(),
   digest: z.string().nullable(),
   source: z.string().nullable(),
+  // W1: the optional close reason. It MUST be declared here or the storage
+  // domain's read filter strips it and the reason is gone after a restart.
+  // Optional (not required): records written before W1 have no reason and
+  // must still load — they read as "unknown", never as a silent "operator".
+  reason: z.string().nullable().optional(),
   at: z.string()
 });
 
@@ -721,12 +763,71 @@ function appendCapped(current, next, maxBytes) {
   if (existing >= maxBytes) return { text: current, truncated: incoming.length > 0 };
   const remaining = maxBytes - existing;
   if (incoming.length <= remaining) return { text: current + next, truncated: false };
-  return { text: current + incoming.subarray(0, remaining).toString("utf8"), truncated: true };
+  // The cut must not land inside a character: a half character would become
+  // U+FFFD and corrupt the very text the cap is supposed to protect.
+  return { text: current + truncateUtf8Head(next, remaining), truncated: true };
 }
 
 function tailCapped(text, maxBytes) {
   const bytes = Buffer.from(text, "utf8");
-  return bytes.length <= maxBytes ? text : bytes.subarray(bytes.length - maxBytes).toString("utf8");
+  return bytes.length <= maxBytes ? text : truncateUtf8Tail(text, maxBytes);
+}
+
+/**
+ * Transport-level error codes: the connection died rather than the remote
+ * refusing anything. A run that failed with one of these may or may not have
+ * reached the far side, so it stays in the "unknown" bucket.
+ */
+const TRANSPORT_ERROR_CODES = new Set([
+  "ECONNRESET", "ECONNABORTED", "ECONNREFUSED", "EPIPE", "ETIMEDOUT",
+  "EHOSTUNREACH", "EHOSTDOWN", "ENETUNREACH", "ENETDOWN", "ENETRESET",
+  "ESOCKETTIMEDOUT", "ERR_SOCKET_CONNECTION_TIMEOUT", "ERR_SOCKET_CLOSED"
+]);
+
+/**
+ * An explicit refusal: the remote answered, and the answer was "no". These
+ * are the shapes ssh2 produces when the channel or the exec request is
+ * refused (sshd's MaxSessions / MaxStartups, ForceCommand, an AllowUsers
+ * rule, a policy gate). The command was NEVER dispatched, so its outcome is
+ * known — it did not run.
+ */
+const NOT_DISPATCHED_ERROR_PATTERN = /channel open failure|administratively prohibited|open session|open failed|exec request failed|pty request failed|too many open sessions|maximum number of (open )?sessions/i;
+
+/**
+ * Whether one error means "the command never reached the remote". Only an
+ * explicit refusal qualifies. Everything else — a reset socket, a closed
+ * client, a handshake timeout — is a transport failure whose dispatch state
+ * is unknown, and those stay unknown (with the reason kept).
+ */
+function isNotDispatchedError(error) {
+  if (typeof error?.code === "string" && TRANSPORT_ERROR_CODES.has(error.code)) return false;
+  return NOT_DISPATCHED_ERROR_PATTERN.test(String(error?.message ?? ""));
+}
+
+/**
+ * A short, redacted, single-line description of one failure. The original
+ * reason is never swallowed: it travels with the result and into the local
+ * log, after the credential patterns have been masked.
+ */
+function describeExecError(error) {
+  const code = typeof error?.code === "string" ? error.code : "";
+  const safe = redactForModel(String(error?.message ?? ""));
+  const message = safe.text.replace(/\s+/g, " ").trim().slice(0, 300);
+  return { code, message, text: code === "" ? message : `${code}: ${message}`, redacted: safe.redacted };
+}
+
+/** Why a run ended without an exit status. */
+function describeUnknownExecEnd(state, conn, client) {
+  if (state?.streamError === true) {
+    const text = "exec stream errored before the command finished";
+    return { code: "", message: text, text };
+  }
+  if (conn?.dead === true || conn?.client !== client) {
+    const text = "the SSH connection was lost before the command finished";
+    return { code: "", message: text, text };
+  }
+  const text = "the channel closed without an exit status";
+  return { code: "", message: text, text };
 }
 
 function promptFromTerminalData(text) {
@@ -965,8 +1066,21 @@ export default class SshOpsService extends TypertRemoteService {
       // ~/.dsh/ssh-fleet-logs and is resolved lazily on first use.
       sessionLogEnabled: true,
       sessionLogDir: undefined,
+      // The remote's output encoding. Undefined means UTF-8; an operator who
+      // knows the remote speaks GBK/GB18030 sets it explicitly.
+      terminalEncoding: parseTerminalEncoding(),
+      // W3: the local partial-output log directory. `false` turns the write
+      // off, a string overrides the default location.
+      execPartialLogDir: undefined,
       ...config
     };
+    // Where the W3 partial-output logs go. Undefined on a service built
+    // without the constructor (the panel and the unit tests build one with
+    // Object.create): those never write a file to the operator's home.
+    // The environment is read HERE, in the production path: the operator can
+    // switch the log off (DSH_SSH_FLEET_EXEC_PARTIAL_LOG=off) or move it
+    // (DSH_SSH_FLEET_EXEC_PARTIAL_LOG_DIR=…) without touching the profile.
+    this.partialLogDirPath = resolvePartialLogDir({ config: this.config.execPartialLogDir, env: process.env });
     // Tear down all connections when the plugin fiber unloads.
     ctx.effect(() => () => {
       for (const task of this.transferTasks.entries.values()) task.controller.abort(new Error("Plugin unloaded"));
@@ -974,6 +1088,8 @@ export default class SshOpsService extends TypertRemoteService {
       for (const conn of this.connections.values()) {
         conn.closing = true;
         if (conn.reconnectTimer !== null) clearTimeout(conn.reconnectTimer);
+        // W2: the pending cleanup of a dead record dies with the plugin.
+        this.cancelDeadGrace(conn);
         // Unload closes tunnel listeners too: a surviving listener's late
         // accept would call forwardOut on an ended client (#32).
         this.closeConnectionTunnels(conn);
@@ -1200,7 +1316,7 @@ export default class SshOpsService extends TypertRemoteService {
       history.sort((left, right) => String(left.record?.at ?? "").localeCompare(String(right.record?.at ?? "")));
       for (const { record } of history.slice(-500)) {
         if (typeof record?.kind === "string") {
-          this.usageLog.record({ kind: record.kind, agentKey: record.agentKey ?? null, connectionId: record.connectionId ?? null, source: record.source ?? null, command: record.digest === null ? undefined : record.digest });
+          this.usageLog.record({ kind: record.kind, agentKey: record.agentKey ?? null, connectionId: record.connectionId ?? null, source: record.source ?? null, command: record.digest === null ? undefined : record.digest, reason: normalizeCloseReason(record.reason) });
         }
       }
       // Boot-time retention prune (design §3): drops events older than the
@@ -1449,7 +1565,7 @@ export default class SshOpsService extends TypertRemoteService {
       return session !== undefined && session.exited === null && session.stream !== null;
     });
     const rollback = async (error) => {
-      if (!state.reused) await this.disconnect({ connectionId }).catch(() => {});
+      if (!state.reused) await this.disconnect({ connectionId }, { reason: CLOSE_REASON_ROLLBACK }).catch(() => {});
       else if (openedSessionId !== null) await this.closeSession({ sessionId: openedSessionId }).catch(() => {});
       throw new RemoteWorkspacePathError(error.message, REMOTE_WORKSPACE_OFFLINE);
     };
@@ -1566,7 +1682,10 @@ export default class SshOpsService extends TypertRemoteService {
   async remoteWorkspaceList() {
     if (this.remoteWorkspaces === null) return { ok: false, error: fail("storage-not-ready", t("远程工作区存储尚未就绪")) };
     try {
-      const connectedProfileIds = new Set([...this.connections.values()].map((connection) => connection.profileId).filter(Boolean));
+      // W2: only a live connection counts as connected here.
+      const connectedProfileIds = new Set([...this.connections.values()]
+        .filter((connection) => connection.dead !== true && connection.closing !== true)
+        .map((connection) => connection.profileId).filter(Boolean));
       const bindings = [];
       for (const record of this.remoteWorkspaces.list()) {
         const profile = this.requireProfileTable().get(record.profileId);
@@ -1630,7 +1749,9 @@ export default class SshOpsService extends TypertRemoteService {
         port: profile.port,
         username: profile.username,
         autoConnect: record.autoConnect === true,
-        connected: [...this.connections.values()].some((connection) => connection.profileId === record.profileId)
+        // W2: a dead/closing connection is not "connected" for the binding.
+        connected: [...this.connections.values()].some((connection) =>
+          connection.profileId === record.profileId && connection.dead !== true && connection.closing !== true)
       } } };
     } catch (error) {
       return { ok: false, error: fail("remote-workspace-save-failed", error.message) };
@@ -1720,6 +1841,10 @@ export default class SshOpsService extends TypertRemoteService {
         owner: ownerKey === agentKey ? "you" : `agent-${ownerKey.slice(-8)}`,
         mine: ownerKey === agentKey,
         restrictedHost: connection.restrictedHost === true,
+        // W2: the agent-facing row says whether the transport is LIVE. A
+        // record whose transport is confirmed dead (or closing) must not
+        // look like a usable connection.
+        connected: connection.dead !== true && connection.closing !== true,
         // Strict Typert results: an absent name is omitted, never null.
         ...(connection.name !== undefined ? { name: connection.name } : {})
       });
@@ -2058,8 +2183,12 @@ export default class SshOpsService extends TypertRemoteService {
    * `list()` down, so callers wrap this in try/catch.
    */
   savedResourceSummaries() {
+    // W2: a dead (or closing) connection is not a live connection — the
+    // agent-facing saved-server list must not claim it is connected.
     const connectedProfileIds = new Set(
-      [...this.connections.values()].map((connection) => connection.profileId).filter(Boolean)
+      [...this.connections.values()]
+        .filter((connection) => connection.dead !== true && connection.closing !== true)
+        .map((connection) => connection.profileId).filter(Boolean)
     );
     return [...this.requireProfileTable().entries()]
       .map(([profileId, record]) => ({
@@ -2250,13 +2379,23 @@ export default class SshOpsService extends TypertRemoteService {
       dead: true,
       closing: false,
       connecting: true,
+      // W1: whether this connection's transport loss was already recorded as
+      // a usage event (so a later close of the dead record is not logged
+      // twice). Cleared when the transport is restored.
+      lossRecorded: false,
       // Single-session-host flag copied from the saved resource after the
       // handshake (step two G): it feeds the panel rows and the failure
       // guidance when a second login under the same profile fails.
       restrictedHost: false,
       reconnectTimer: null,
       reconnectAttempts: 0,
-      reconnectWaiters: []
+      reconnectWaiters: [],
+      // W2: the grace window of a confirmed-dead connection (see
+      // startDeadGrace). While it runs, the automatic reconnect may still
+      // restore this very record; when it expires the record is cleaned up
+      // for good. `deadGraceStartedAt` says when the window opened.
+      deadGraceTimer: null,
+      deadGraceStartedAt: null
     };
     this.connections.set(id, record);
     let connected;
@@ -2495,6 +2634,10 @@ export default class SshOpsService extends TypertRemoteService {
         });
         record.dead = false;
         record.reconnectAttempts = 0;
+        // W1: the transport is back. The outage was already recorded (reason
+        // transport-lost), so a later deliberate close of THIS connection is a
+        // new event of its own and must be recorded again.
+        record.lossRecorded = false;
         await this.persistFirstSeenHostKey(record);
         return { ok: true };
       } catch (error) {
@@ -2807,10 +2950,118 @@ export default class SshOpsService extends TypertRemoteService {
     // of a dead connection) and a held write lease is torn down so parked
     // owners/waiters wake instead of circling a dead socket. Active
     // permissions survive; the reconnect path stamps them (S10).
-    this.handleConnectionLostForAgents(record.id);
+    // The one and only failure class: the transport really died. The detail
+    // rides in `source` as a WHITELISTED token (never a raw error message).
+    record.lossRecorded = true;
+    this.handleConnectionLostForAgents(record.id, {
+      reason: CLOSE_REASON_TRANSPORT_LOST,
+      source: transportCloseSource(error, { squeezed: squeeze.squeezed === true })
+    });
     try { this.agentScope().releaseLease(record.id, null); } catch {}
     try { this.kickLeaseWaiters(record.id); } catch {}
     this.scheduleReconnect(record);
+    // W2: the tab is already gone (the record reports connected:false), but
+    // the record itself survives for a grace window: the automatic reconnect
+    // may still bring THIS record — and so the same tab — back.
+    this.startDeadGrace(record);
+  }
+
+  /**
+   * Whether this record is still the live one in the host's registry. A
+   * record that was cleaned up (W2 grace expiry) or replaced is not: a late
+   * close/error event or a stale reconnect timer must not revive it.
+   */
+  isLiveRecord(record) {
+    const registry = this.connections;
+    if (registry === undefined || registry === null || typeof registry.get !== "function") return true;
+    if (record?.id === undefined || record?.id === null) return true;
+    return registry.get(record.id) === record;
+  }
+
+  /**
+   * W2: how long a confirmed-dead connection may keep its record. Five
+   * minutes in production; a test shortens it through the `deadGraceMs`
+   * property on the service instead of waiting five real minutes.
+   */
+  deadGraceWindowMs() {
+    const override = Number(this.deadGraceMs);
+    return Number.isFinite(override) && override >= 0 ? override : DEAD_CONNECTION_GRACE_MS;
+  }
+
+  /**
+   * W2: open the grace window of a confirmed-dead connection.
+   *
+   * The transport loss is already confirmed, so the tab is gone at once — but
+   * the RECORD stays, together with its automatic reconnect, for the grace
+   * window. A short outage therefore heals itself and the operator sees the
+   * SAME tab again (same id, no duplicate row); a real outage is cleaned up
+   * when the window expires.
+   *
+   * Idempotent: a repeated transport loss while the window runs does NOT
+   * restart the clock (the outage is one outage).
+   */
+  startDeadGrace(record) {
+    if (record === undefined || record === null) return;
+    if (record.closing || !record.dead) return;
+    if (record.deadGraceTimer !== null) return;
+    record.deadGraceStartedAt = Date.now();
+    const timer = setTimeout(() => {
+      record.deadGraceTimer = null;
+      void this.expireDeadConnection(record);
+    }, this.deadGraceWindowMs());
+    // Unref'd: the grace window must never keep the host process alive.
+    timer.unref?.();
+    record.deadGraceTimer = timer;
+  }
+
+  /**
+   * W2: close the grace window. The transport came back, the operator closed
+   * the connection, or a reclaim took it — any of them makes the pending
+   * cleanup obsolete.
+   */
+  cancelDeadGrace(record) {
+    if (record === undefined || record === null) return;
+    if (record.deadGraceTimer !== null) {
+      clearTimeout(record.deadGraceTimer);
+      record.deadGraceTimer = null;
+    }
+    record.deadGraceStartedAt = null;
+  }
+
+  /**
+   * W2: the grace window expired and the connection is still dead. Clean the
+   * record up for good through the EXISTING disconnect path, so the cleanup
+   * semantics stay the ones the rest of the plugin already knows: the
+   * reconnect stops, the waiters wake, the ownership/default/queue state is
+   * released, the tunnels and the DB connections close, and the record leaves
+   * the host's registry (no view can show it any more).
+   *
+   * Idempotent and race-safe: a late close/error event, or a reconnect timer
+   * that fires after this point, finds a closing or unregistered record and
+   * does nothing. The outage itself was already recorded as `transport-lost`
+   * when the transport died, so this cleanup never logs a second loss.
+   */
+  async expireDeadConnection(record) {
+    if (record === undefined || record === null) return false;
+    if (record.closing || !record.dead) return false;
+    if (!this.isLiveRecord(record)) return false;
+    // Stop the reconnect storm first: the window is over.
+    if (record.reconnectTimer !== null) {
+      clearTimeout(record.reconnectTimer);
+      record.reconnectTimer = null;
+    }
+    for (const waiter of record.reconnectWaiters.splice(0)) {
+      try { waiter(false); } catch { /* a waiter must never break the cleanup */ }
+    }
+    // The outage is already in the usage log (reason: transport-lost), so the
+    // cleanup must not be logged as a second, differently-attributed loss.
+    record.lossRecorded = true;
+    this.cancelDeadGrace(record);
+    try {
+      await this.disconnect({ connectionId: record.id }, { reason: CLOSE_REASON_CLEANUP });
+    } catch { /* the record is gone either way */ }
+    try { this.borrowDeadConnections?.delete(record.id); } catch { /* best effort */ }
+    return true;
   }
 
   /** Auto-reconnect a dead record with capped exponential backoff. */
@@ -2823,13 +3074,20 @@ export default class SshOpsService extends TypertRemoteService {
     if (record.profileId !== undefined && record.profileId !== null && this.isRestrictedHost(record.profileId)) return;
     const delay = Math.min(
       RECONNECT_MAX_DELAY_MS,
-      RECONNECT_BASE_DELAY_MS * 2 ** Math.min(record.reconnectAttempts, 5)
+      // The base delay is a test seam: a test shortens it instead of waiting
+      // a real second for the first attempt. Production always uses the
+      // constant.
+      (Number.isFinite(this.reconnectBaseDelayMs) ? this.reconnectBaseDelayMs : RECONNECT_BASE_DELAY_MS)
+        * 2 ** Math.min(record.reconnectAttempts, 5)
     );
     record.reconnectAttempts += 1;
     record.reconnectTimer = setTimeout(async () => {
       try {
         record.reconnectTimer = null;
         if (record.closing || !record.dead) return;
+        // W2: the record may have been cleaned up while this timer waited
+        // (the grace window expired). A stale timer must never revive it.
+        if (!this.isLiveRecord(record)) return;
         const connected = await this.connectClient(record, 0);
         if (!connected.ok) {
           // A host-key mismatch/unseen must NOT trigger a reconnect storm against
@@ -2843,8 +3101,17 @@ export default class SshOpsService extends TypertRemoteService {
           this.scheduleReconnect(record);
           return;
         }
+        // W2: the cleanup may have landed while the connect was in flight.
+        if (record.closing || !this.isLiveRecord(record)) {
+          try { record.client?.end(); } catch {}
+          for (const waiter of record.reconnectWaiters.splice(0)) { try { waiter(false); } catch {} }
+          return;
+        }
         this.attachTransportHandlers(record);
         this.log(`SSH transport restored: connection=${record.id}`);
+        // W2: the transport is back inside the grace window. The cleanup is
+        // cancelled, so this very record — same id, same tab — serves again.
+        this.cancelDeadGrace(record);
         // Re-verify signal C on every reconnect (m9): the admin may have
         // changed the sshd config while we were away, so the stored evidence
         // gets a fresh check here too. Still silent and non-blocking.
@@ -2893,6 +3160,11 @@ export default class SshOpsService extends TypertRemoteService {
         for (const hop of record.hops ?? []) { try { hop.end(); } catch {} }
         record.hops = [];
         for (const waiter of record.reconnectWaiters.splice(0)) { try { waiter(false); } catch {} }
+        // W2: the record is dead again and no retry will follow, so it needs a
+        // grace window of its own — otherwise it stays in the registry (and in
+        // the agent's default pointer) forever, with nothing left to heal it.
+        // Idempotent: a window that is already running is kept, not restarted.
+        this.startDeadGrace(record);
         try { console.warn("[dsh-ssh-fleet] Automatic reconnect stopped after an unexpected error:", error); } catch {}
       }
     }, delay);
@@ -3000,7 +3272,11 @@ export default class SshOpsService extends TypertRemoteService {
       this.ctx.credentials.describe(credentialRef(refs.passphrase)),
       this.ctx.credentials.describe(credentialRef(secondaryRef))
     ]);
-    const connected = [...this.connections.values()].some((connection) => connection.profileId === profileId);
+    // W2: "connected" means a LIVE connection. A record whose transport is
+    // confirmed dead (or whose close is in progress) must not light up the
+    // resource page's badge — that was the false "已连接" report.
+    const connected = [...this.connections.values()].some((connection) =>
+      connection.profileId === profileId && connection.dead !== true && connection.closing !== true);
     const group = record.groupId === null ? undefined : this.requireGroupTable().get(record.groupId);
     return {
       profileId,
@@ -3041,7 +3317,7 @@ export default class SshOpsService extends TypertRemoteService {
   async profileConnectionStatus() {
     const ids = new Set();
     for (const connection of this.connections.values()) {
-      if (connection.profileId && !connection.dead) ids.add(connection.profileId);
+      if (connection.profileId && !connection.dead && !connection.closing) ids.add(connection.profileId);
     }
     return { ok: true, value: { profileIds: [...ids] } };
   }
@@ -3306,7 +3582,7 @@ export default class SshOpsService extends TypertRemoteService {
   async profileDisconnect(request) {
     try {
       const targets = [...this.connections.values()].filter((connection) => connection.profileId === request.profileId);
-      for (const record of targets) await this.disconnect({ connectionId: record.id });
+      for (const record of targets) await this.disconnect({ connectionId: record.id }, { reason: CLOSE_REASON_PROFILE });
       // Disconnecting every live connection for a profile also retires its
       // persisted ownership record (0.7.5 搭车小修): no connection remains to
       // own, so the row would otherwise linger as ghost data. Best effort.
@@ -3857,11 +4133,15 @@ export default class SshOpsService extends TypertRemoteService {
    * operator's switch gates the whole verb (the risk is waking a machine, not
    * switching between live ones).
    *
-   * Multi-agent scoping: an agent NEVER reuses a live connection for that
-   * profile (decision 41) — it always opens its own, becomes that
-   * connection's owner and makes it its default. `reused` is therefore always
-   * false. The panel's profileConnect keeps the reuse behavior. A terminal is
-   * opened so the operator can always see which machine the agent uses.
+   * W4 (decision 41 revised): when the saved resource ALREADY has a usable
+   * connection, the calling agent chooses — "new" (its own connection, the
+   * historical path) or "reuse" (adopt one of the candidates). Without a
+   * choice the call changes NOTHING and answers with the candidate list, so
+   * the model can decide on the second call. Reuse never takes ownership
+   * away: the default pointer only points (setDefaultConnectionUnowned), and
+   * another agent's connection is adopted through the existing borrow gate.
+   * The panel's profileConnect keeps the reuse behavior. A terminal is opened
+   * so the operator can always see which machine the agent uses.
    */
   async agentConnectProfile(request) {
     if (!this.agentAutoConnect) {
@@ -3906,74 +4186,309 @@ export default class SshOpsService extends TypertRemoteService {
     // instead; that is still a borrow, so the gate decides and the owner is
     // reminded. With no live connection to share, the caller falls through to
     // the normal path and opens one (safe: nobody else holds the host).
+    // This branch comes BEFORE the ordinary choice gate: a single-session
+    // host keeps its old automatic share/borrow behaviour and never shows a
+    // choice prompt.
     if (isAgentKey(agentKey) && this.isRestrictedHost(resolved.profileId)) {
       // Another agent may be connecting to the same host right now. On a
       // single-session host two overlapping logins take turns kicking each
       // other off, so wait for the first attempt to settle and share its
       // result instead of racing it.
       await this.waitForConnectingProfile(resolved.profileId);
+      // An explicit "new" would take the single session slot away from the
+      // session that is using it — refused with an explanation instead.
+      if (request.choice === "new" && this.restrictedHostConnection(resolved.profileId) !== null) {
+        return { ok: false, error: fail("restricted-host-new-refused", t("该服务器只允许 1 个登录会话（单会话主机），新建连接会把正在使用的会话挤下线，因此已拒绝本次新建。请复用现有连接；或请操作者取消勾选该服务器的「单会话主机」后再新建。")) };
+      }
       const shared = await this.shareRestrictedHostConnection(resolved, agentKey, request.signal ?? null);
       if (shared !== null) return shared;
     }
-    // Always a fresh physical connection: never reuse another agent's (or
-    // even one's own) live connection for the same profile.
-    const connected = await this.profileConnect({ profileId: resolved.profileId, reuseExisting: false, agentKey });
-    if (!connected.ok) return connected;
-    const connectionId = connected.value.connectionId;
-    const rollback = async (error) => {
-      // Undo the default/owner this attempt set, then drop the transport.
-      if (isAgentKey(agentKey)) this.agentScope().clearDefaultConnection(agentKey, connectionId);
-      await this.disconnect({ connectionId }).catch(() => {});
-      return { ok: false, error };
+    // The ordinary host. Everything below runs under a per-(agent, profile)
+    // lock so two concurrent calls of the same agent on the same resource
+    // cannot both decide "no candidate" and open two connections (or file two
+    // borrow cards).
+    return await this.withAgentProfileLock(`${agentKey ?? "panel"}|${resolved.profileId}`, async () => {
+      const candidates = isAgentKey(agentKey) ? this.profileReuseCandidates(resolved.profileId, agentKey) : [];
+      const decision = decideProfileReuse({
+        choice: typeof request.choice === "string" ? request.choice : null,
+        connectionId: typeof request.connectionId === "string" && request.connectionId !== "" ? request.connectionId : null,
+        candidates
+      });
+      if (decision.kind === "invalid") {
+        return { ok: false, error: fail(decision.code, this.reuseChoiceErrorMessage(decision, candidates)) };
+      }
+      if (decision.kind === "choose") {
+        // No side effects at all: no connection, no borrow card, no default
+        // pointer, no panel change. The model decides on the second call.
+        void this.logUsage("reuse-prompted", { agentKey, source: "choice_required" });
+        return { ok: true, value: this.choiceRequiredValue(resolved, candidates, agentKey) };
+      }
+      if (decision.kind === "reuse") {
+        return await this.adoptProfileConnection(resolved, agentKey, decision.candidate, request.signal ?? null);
+      }
+      // decision.kind === "new": always a fresh physical connection that
+      // belongs to the calling agent.
+      const connected = await this.profileConnect({ profileId: resolved.profileId, reuseExisting: false, agentKey });
+      if (!connected.ok) return connected;
+      const connectionId = connected.value.connectionId;
+      const rollback = async (error) => {
+        // Undo the default/owner this attempt set, then drop the transport.
+        if (isAgentKey(agentKey)) this.agentScope().clearDefaultConnection(agentKey, connectionId);
+        await this.disconnect({ connectionId }, { reason: CLOSE_REASON_ROLLBACK }).catch(() => {});
+        return { ok: false, error };
+      };
+      let terminalOpened = false;
+      const connection = this.connections.get(connectionId);
+      if (connection === undefined) return rollback(fail("no-connection", `connection "${connectionId}" disappeared before its terminal opened`));
+      // The calling agent owns the new connection and it becomes its default.
+      if (isAgentKey(agentKey)) {
+        this.agentScope().setDefaultConnection(agentKey, connectionId);
+        // Persist the ownership (step two F; revised 2026-12-17): runtime
+        // bookkeeping only — boot clears this table, so the record never gates
+        // a re-bind after a restart anymore. Written at connect time — the
+        // unload path is a synchronous cleanup and cannot await storage.
+        try {
+          await this.ownershipTable?.put(resolved.profileId, { ownerKey: agentKey, at: new Date().toISOString() });
+        } catch { /* best effort: a failed record only skips the confirm gate */ }
+      }
+      // Visibility is the safeguard: the agent's target machine must appear in
+      // the right-side panel, not just exist as an invisible transport.
+      if (connection.sessions.size === 0) {
+        const opened = await this.openSession({ connectionId, openedBy: "agent", agentKey });
+        if (!opened.ok) return rollback(opened.error);
+        terminalOpened = true;
+      }
+      // Only the operator's own path moves the viewing pointer. An agent's
+      // connect must not switch the terminal the operator is looking at
+      // (decision 8); visibility comes from agentRevealId below, which lets
+      // the panel SHOW the new server without switching to it.
+      if (!isAgentKey(agentKey)) {
+        const selected = await this.selectConnection({ connectionId });
+        if (!selected.ok) return rollback(selected.error);
+      }
+      // A new token on every request lets the browser open the new server
+      // after its pane was closed.
+      connection.agentRevealId = randomUUID();
+      void this.logUsage("reuse-adopted", { agentKey, connectionId, source: "new" });
+      return {
+        ok: true,
+        value: {
+          status: "connected",
+          connectionId,
+          profileId: resolved.profileId,
+          name: resolved.name,
+          host: connected.value.host,
+          port: connected.value.port,
+          username: connected.value.username,
+          reused: false,
+          shared: false,
+          borrowed: false,
+          terminalOpened,
+          outcome: "new",
+          ownership: "self",
+          owner: "you",
+          ...(connected.value.warning !== undefined ? { warning: connected.value.warning } : {})
+        }
+      };
+    });
+  }
+
+  /**
+   * The reusable connections of one saved resource, as the choice gate sees
+   * them. Pure lookup — no side effect, no borrow, no pointer change.
+   */
+  profileReuseCandidates(profileId, agentKey) {
+    const scope = this.agentScope();
+    return collectProfileCandidates(this.connections.values(), {
+      profileId,
+      agentKey,
+      ownerOf: (id) => scope.ownerOf(id),
+      ownerLabelOf: (owner) => this.shortAgentLabel(owner),
+      isRestrictedHost: (id) => this.isRestrictedHost(id),
+      agentWorkingState: (owner) => this.agentWorkingState(owner),
+      lastUsedAt: (id) => scope.lastUsedAt(id)
+    });
+  }
+
+  /**
+   * The answer to a call that did not say what to do: which connections may
+   * be reused and what the second call must look like. No side effect.
+   */
+  choiceRequiredValue(resolved, candidates, agentKey) {
+    const record = this.requireProfileTable().get(resolved.profileId);
+    const prompts = (this.reusePrompts ??= new Map());
+    const key = `${agentKey}|${resolved.profileId}`;
+    const seen = (prompts.get(key) ?? 0) + 1;
+    prompts.set(key, seen);
+    const lines = candidates.map((candidate, index) => {
+      const owner = this.reuseOwnerLabel(candidate);
+      const busy = candidate.ownerWorking === true ? t("拥有者正在工作") : candidate.ownerWorking === false ? t("拥有者空闲") : t("拥有者状态未知");
+      const terminal = candidate.terminalOpen ? t("终端已开") : t("没有终端");
+      const ago = candidate.lastUsedAgoMs === undefined ? t("从未使用") : t(`上次使用距今 ${this.formatAgo(candidate.lastUsedAgoMs)}`);
+      const restricted = candidate.restrictedHost ? t("是") : t("否");
+      return t(`${index + 1}. ${candidate.connectionId}（${candidate.username}@${candidate.host}:${candidate.port}）归属：${owner}；${busy}；${terminal}；${ago}；受限主机：${restricted}`);
+    });
+    const hint = seen >= 3
+      ? t("你已经多次收到这个候选列表：请明确给出 choice（\"new\" 新建，或 \"reuse\" 复用），不要反复重试同一次调用。")
+      : t("请再次调用 ssh_connect_profile，并明确选择新建还是复用。");
+    return {
+      status: "choice_required",
+      profileId: resolved.profileId,
+      name: resolved.name,
+      host: record?.host ?? "",
+      port: record?.port ?? 22,
+      username: record?.username ?? "",
+      reused: false,
+      shared: false,
+      borrowed: false,
+      terminalOpened: false,
+      outcome: "choice_required",
+      candidates: candidates.map((candidate) => ({
+        connectionId: candidate.connectionId,
+        ownership: candidate.ownership,
+        owner: candidate.owner,
+        restrictedHost: candidate.restrictedHost,
+        terminalOpen: candidate.terminalOpen,
+        ownerWorking: candidate.ownerWorking,
+        ...(candidate.lastUsedAgoMs === undefined ? {} : { lastUsedAgoMs: candidate.lastUsedAgoMs }),
+        host: candidate.host,
+        port: candidate.port,
+        username: candidate.username
+      })),
+      message: [
+        t("本次没有新建连接：该服务器已有可用连接。"),
+        ...lines,
+        t("复用时带上要复用的 connection_id（例如 connection_id: \"<编号>\"）；选择新建则带上 choice: \"new\"。"),
+        hint
+      ].join("\n")
     };
+  }
+
+  /**
+   * The honest refusal for a contradictory or stale reuse request. The
+   * fresh candidate list rides along so the model can correct itself in one
+   * more call instead of guessing.
+   */
+  reuseChoiceErrorMessage(decision, candidates) {
+    const list = candidates.length === 0
+      ? t("当前没有可复用的连接。")
+      : candidates.map((candidate) => t(`${candidate.connectionId}（${this.reuseOwnerLabel(candidate)}）`)).join(t("、"));
+    switch (decision.message) {
+      case "invalid-choice":
+        return t("choice 只能是 \"new\"（新建自己的连接）或 \"reuse\"（复用已有连接）。");
+      case "conflicting-choice":
+        return t("choice: \"new\" 表示新建自己的连接，不能同时指定 connection_id；请二选一。");
+      case "no-candidate":
+        return t("该服务器当前没有可复用的连接；请用 choice: \"new\" 新建自己的连接。");
+      case "ambiguous-candidates":
+        return t(`该服务器有多条可用连接，请用 connection_id 指定要复用哪一条。可选：${list}`);
+      default:
+        return t(`指定的 connection_id 不属于该服务器，或已失效（断开、被关闭或已回收）。请从下面选择：${list}`);
+    }
+  }
+
+  /**
+   * Who a candidate connection belongs to, in words. Never carries another
+   * conversation's title (decision 51) — only "you", "unowned" or a short
+   * agent label.
+   */
+  reuseOwnerLabel(candidate) {
+    if (candidate.ownership === "self") return t("属于你");
+    if (candidate.ownership === "unowned") return t("无归属");
+    return `${t("对话")} ${candidate.owner}`;
+  }
+
+  /**
+   * Adopt an existing connection as the calling agent's default.
+   *
+   * Ownership is NEVER taken away: the default pointer only points
+   * (setDefaultConnectionUnowned), so the operator's unowned connection stays
+   * unowned and another agent's connection stays theirs. Another agent's
+   * connection is adopted through the SAME borrow gate as everywhere else
+   * (allowBorrow auto-grant, same-conversation idle grant, otherwise the
+   * operator's card) — no rule is relaxed or bypassed here.
+   */
+  async adoptProfileConnection(resolved, agentKey, candidate, signal = null) {
+    const scope = this.agentScope();
+    const connection = this.connections.get(candidate.connectionId);
+    if (connection === undefined) {
+      return { ok: false, error: fail("reuse-target-gone", t("要复用的连接已经不存在（可能已断开或被回收），请重新选择。")) };
+    }
+    if (connection.dead === true || connection.closing === true) {
+      return { ok: false, error: fail("reuse-target-gone", t("要复用的连接已经断开，请重新选择或新建一条连接。")) };
+    }
+    const owner = scope.ownerOf(candidate.connectionId);
+    const foreign = owner !== null && owner !== agentKey;
+    if (foreign) {
+      // Somebody else's connection: the borrow gate decides exactly as it
+      // does everywhere else. A refusal leaves NO default pointer behind.
+      // sharedTerminal: the borrower adopts an existing PHYSICAL connection,
+      // so the terminal history of that connection is shared with it — and
+      // the borrower may also write into that connection's interactive
+      // terminals. The operator's card says so (W4).
+      const borrow = await this.acquireBorrow(candidate.connectionId, agentKey, { command: "", signal, sharedTerminal: true, reuseRequest: true });
+      if (!borrow.ok) return { ok: false, error: borrow.error };
+    }
+    // Point at it WITHOUT claiming ownership.
+    scope.setDefaultConnectionUnowned(agentKey, candidate.connectionId);
     let terminalOpened = false;
-    const connection = this.connections.get(connectionId);
-    if (connection === undefined) return rollback(fail("no-connection", `connection "${connectionId}" disappeared before its terminal opened`));
-    // The calling agent owns the new connection and it becomes its default.
-    if (isAgentKey(agentKey)) {
-      this.agentScope().setDefaultConnection(agentKey, connectionId);
-      // Persist the ownership (step two F; revised 2026-12-17): runtime
-      // bookkeeping only — boot clears this table, so the record never gates
-      // a re-bind after a restart anymore. Written at connect time — the
-      // unload path is a synchronous cleanup and cannot await storage.
-      try {
-        await this.ownershipTable?.put(resolved.profileId, { ownerKey: agentKey, at: new Date().toISOString() });
-      } catch { /* best effort: a failed record only skips the confirm gate */ }
-    }
-    // Visibility is the safeguard: the agent's target machine must appear in
-    // the right-side panel, not just exist as an invisible transport.
+    let warning;
     if (connection.sessions.size === 0) {
-      const opened = await this.openSession({ connectionId, openedBy: "agent", agentKey });
-      if (!opened.ok) return rollback(opened.error);
-      terminalOpened = true;
+      // Minimal visible handling: a connection with no terminal at all gets
+      // one, so the operator sees the machine the agent is on. The operator's
+      // active pointer is never moved.
+      const opened = await this.openSession({ connectionId: candidate.connectionId, openedBy: "agent", agentKey });
+      if (opened.ok) terminalOpened = true;
+      else warning = t("已复用该连接，但没能为它打开终端会话；命令类工具仍可使用。");
     }
-    // Only the operator's own path moves the viewing pointer. An agent's
-    // connect must not switch the terminal the operator is looking at
-    // (decision 8); visibility comes from agentRevealId below, which lets
-    // the panel SHOW the new server without switching to it.
-    if (!isAgentKey(agentKey)) {
-      const selected = await this.selectConnection({ connectionId });
-      if (!selected.ok) return rollback(selected.error);
-    }
-    // A new token on every request lets the browser open the new server
-    // after its pane was closed.
+    // Reveal the EXISTING connection (no new tab, no duplicate label).
     connection.agentRevealId = randomUUID();
+    void this.logUsage("reuse-adopted", { agentKey, connectionId: candidate.connectionId, source: foreign ? "borrowed" : owner === null ? "unowned" : "own" });
     return {
       ok: true,
       value: {
-        connectionId,
+        status: "connected",
+        connectionId: candidate.connectionId,
         profileId: resolved.profileId,
         name: resolved.name,
-        host: connected.value.host,
-        port: connected.value.port,
-        username: connected.value.username,
-        reused: false,
+        host: connection.host,
+        port: connection.port,
+        username: connection.username,
+        reused: true,
         shared: false,
-        borrowed: false,
+        borrowed: foreign,
         terminalOpened,
-        ...(connected.value.warning !== undefined ? { warning: connected.value.warning } : {})
+        outcome: foreign ? "reuse-borrowed" : owner === null ? "reuse-unowned" : "reuse-own",
+        ownership: candidate.ownership,
+        owner: candidate.owner,
+        ...(warning === undefined ? {} : { warning })
       }
     };
+  }
+
+  /**
+   * Serialize the per-(agent, resource) part of a profile connect. Two
+   * concurrent calls of the same agent on the same resource must not both
+   * decide "no candidate" and open two connections, nor file two borrow
+   * cards. Different agents / different resources never wait for each other.
+   */
+  async withAgentProfileLock(key, task) {
+    const locks = (this.agentProfileLocks ??= new Map());
+    const previous = locks.get(key) ?? Promise.resolve();
+    let release;
+    const current = new Promise((resolve) => { release = resolve; });
+    // The chain entry resolves only after `current` is released, so the next
+    // caller waits for this one. The chain promise is kept so the entry can be
+    // dropped when it is still the tail.
+    const chain = previous.then(() => current);
+    locks.set(key, chain);
+    await previous;
+    try {
+      return await task();
+    } finally {
+      release();
+      if (locks.get(key) === chain) locks.delete(key);
+    }
   }
 
   /** Connect a saved profile, run one command, then disconnect. Batch channel only. */
@@ -3997,7 +4512,7 @@ export default class SshOpsService extends TypertRemoteService {
       return { ok: false, error: fail("exec-failed", error.message) };
     } finally {
       // Only a connection this call opened may be closed again.
-      if (live === null) await this.disconnect({ connectionId }).catch(() => {});
+      if (live === null) await this.disconnect({ connectionId }, { reason: CLOSE_REASON_CLEANUP }).catch(() => {});
     }
   }
 
@@ -4109,6 +4624,11 @@ export default class SshOpsService extends TypertRemoteService {
       cols,
       rows,
       buffer: "",
+      // Bytes arrive in arbitrary chunks, so a Chinese character can be
+      // split across two of them. The decoder keeps the split tail until the
+      // rest arrives. The encoding is UTF-8 unless the operator configured
+      // another one (see terminalEncoding) — it is never guessed.
+      decoder: createByteDecoder({ encoding: this.terminalEncoding() }),
       // Browser reads drain `buffer`. Retain a separate bounded capture for
       // an explicit ssh_read without coupling it to UI polling.
       captureBuffer: "",
@@ -4150,7 +4670,7 @@ export default class SshOpsService extends TypertRemoteService {
       session.stream = stream;
       conn.terminalOpened = true;
       stream.on("data", (chunk) => {
-        this.appendSessionOutput(session, chunk.toString("utf8"));
+        this.appendSessionOutput(session, session.decoder.write(chunk));
       });
       let remoteExit;
       stream.on("exit", (code, signal) => {
@@ -4443,6 +4963,15 @@ export default class SshOpsService extends TypertRemoteService {
     }
   }
 
+  /**
+   * The encoding used to read a remote's output. UTF-8 unless the operator
+   * configured another one; an unknown name falls back to UTF-8 rather than
+   * silently changing how a stream is read.
+   */
+  terminalEncoding() {
+    return normalizeTerminalEncoding(this.config?.terminalEncoding);
+  }
+
   terminalOutput(session) {
     session.outputJournal ??= createTerminalOutput(session.buffer ?? "", this.config.maxBufferBytes);
     return session.outputJournal;
@@ -4573,11 +5102,43 @@ export default class SshOpsService extends TypertRemoteService {
     return { ok: true, value: { closed: true } };
   }
 
-  async disconnect(request) {
+  /**
+   * Close one connection.
+   *
+   * W1: `options.reason` says WHY (the closed vocabulary in
+   * src/close-reason.js). The RPC entry (`disconnect` from the panel) is the
+   * operator's close; every internal caller names its own reason, so the
+   * usage log can tell an operator's click, an agent's request, a reclaim, a
+   * rollback and a temporary cleanup apart — and none of them is ever
+   * mistaken for a transport failure.
+   */
+  async disconnect(request, options = {}) {
     const conn = this.connections.get(request.connectionId);
     if (conn === void 0) return { ok: false, error: fail("no-connection", noConnectionGuidance(request.connectionId, this.savedResourceNameList(), this.agentAutoConnect)) };
+    // The RPC entry carries no reason at all: the panel's close is the
+    // operator's. A caller that DOES name a reason gets exactly that reason
+    // or, when the value is outside the closed vocabulary, an honest
+    // "unknown" (no reason stored) — never a silent "operator" (which would
+    // blame the operator for somebody else's typo) and never
+    // "transport-lost" (which would turn a typo into a fault).
+    const reason = options?.reason === undefined
+      ? CLOSE_REASON_OPERATOR
+      : (isCloseReason(options.reason) ? options.reason : null);
+    if (options?.reason !== undefined && reason === null) {
+      this.log?.(`SSH close reason rejected (outside the closed vocabulary): ${String(options.reason)}`);
+    }
+    // A record whose transport already died was recorded as a loss when it
+    // died (reason: transport-lost). Closing that dead record afterwards must
+    // NOT write a second loss record — the operator's click on a dead tab is
+    // cleanup, not a new outage. The flag is cleared when the transport comes
+    // back, so a LATER deliberate close of the recovered connection is logged
+    // as its own (operator/agent/…) event.
+    const alreadyLost = conn.lossRecorded === true;
     // Explicit disconnect: never auto-reconnect, and stop any in-flight one.
     conn.closing = true;
+    // W2: an explicit close ends the grace window of a dead record — the
+    // pending cleanup must not fire for a connection that is already gone.
+    this.cancelDeadGrace(conn);
     if (conn.reconnectTimer !== null) {
       clearTimeout(conn.reconnectTimer);
       conn.reconnectTimer = null;
@@ -4603,7 +5164,7 @@ export default class SshOpsService extends TypertRemoteService {
     // and wake every queued exec with "connection lost" (step two C/F).
     this.cancelExecQueue(request.connectionId);
     this.kickLeaseWaiters(request.connectionId);
-    this.handleConnectionLostForAgents(request.connectionId);
+    this.handleConnectionLostForAgents(request.connectionId, { reason, record: !alreadyLost });
     this.agentScope().forgetConnection(request.connectionId);
     try { conn.client.end(); } catch {}
     for (const hop of conn.hops ?? []) { try { hop.end(); } catch {} }
@@ -4847,6 +5408,12 @@ export default class SshOpsService extends TypertRemoteService {
       });
     });
     const state = { exitCode: null, stdout: "", stderr: "", truncated: false, timedOut: false };
+    // stdout and stderr are byte streams: a Chinese character can be split
+    // across two chunks, and a host that does not speak UTF-8 needs the
+    // configured encoding. Without a stream decoder the agent reads U+FFFD
+    // debris.
+    const stdoutDecoder = createByteDecoder({ encoding: this.terminalEncoding() });
+    const stderrDecoder = createByteDecoder({ encoding: this.terminalEncoding() });
     // Settling is local-first: the timeout resolves NOW and only then tries
     // to close the channel. Settling via the 'close' event alone would depend
     // on the peer answering CHANNEL_CLOSE — a device that never responded to
@@ -4863,12 +5430,12 @@ export default class SshOpsService extends TypertRemoteService {
       await new Promise((resolve) => {
         settle = resolve;
         stream.on("data", (chunk) => {
-          const result = appendCapped(state.stdout, chunk.toString("utf8"), this.config.maxCommandOutputBytes);
+          const result = appendCapped(state.stdout, stdoutDecoder.write(chunk), this.config.maxCommandOutputBytes);
           state.stdout = result.text;
           state.truncated ||= result.truncated;
         });
         stream.stderr.on("data", (chunk) => {
-          const result = appendCapped(state.stderr, chunk.toString("utf8"), this.config.maxCommandOutputBytes);
+          const result = appendCapped(state.stderr, stderrDecoder.write(chunk), this.config.maxCommandOutputBytes);
           state.stderr = result.text;
           state.truncated ||= result.truncated;
         });
@@ -4880,6 +5447,19 @@ export default class SshOpsService extends TypertRemoteService {
       });
     } finally {
       clearTimeout(timer);
+    }
+    // Flush both decoders so a trailing character is not lost.
+    const stdoutTail = stdoutDecoder.end();
+    if (stdoutTail !== "") {
+      const result = appendCapped(state.stdout, stdoutTail, this.config.maxCommandOutputBytes);
+      state.stdout = result.text;
+      state.truncated ||= result.truncated;
+    }
+    const stderrTail = stderrDecoder.end();
+    if (stderrTail !== "") {
+      const result = appendCapped(state.stderr, stderrTail, this.config.maxCommandOutputBytes);
+      state.stderr = result.text;
+      state.truncated ||= result.truncated;
     }
     return state;
   }
@@ -5021,10 +5601,18 @@ export default class SshOpsService extends TypertRemoteService {
     const maxBytes = this.config.maxCommandOutputBytes;
     let collected = "";
     let truncated = false;
+    const cliDecoder = createByteDecoder({ encoding: this.terminalEncoding() });
     const onData = (chunk) => {
-      const next = collected + chunk.toString("utf8");
+      const next = collected + cliDecoder.write(chunk);
       if (Buffer.byteLength(next, "utf8") > maxBytes) truncated = true;
       collected = tailCapped(next, maxBytes);
+    };
+    // Flush the decoder: a character that was still incomplete when the
+    // command ended must not be dropped. `end()` is idempotent.
+    const flushCliDecoder = () => {
+      const tail = cliDecoder.end();
+      if (tail !== "") collected = tailCapped(collected + tail, maxBytes);
+      return collected;
     };
     try {
       session.stream.on("data", onData);
@@ -5044,6 +5632,7 @@ export default class SshOpsService extends TypertRemoteService {
         if (promptReturned(text, promptLine)) break;
         if (cliPageRequested(text)) {
           if (pages >= 200) {
+            flushCliDecoder();
             return { ok: false, error: fail("cli-paging-loop", t("终端分页请求超过 200 次，查询已中止")) };
           }
           pages += 1;
@@ -5053,7 +5642,7 @@ export default class SshOpsService extends TypertRemoteService {
         if (Date.now() >= deadline) {
           // Unfinished output: drop the echoed command line but keep the
           // tail as-is (there is no prompt to strip), and say timedOut.
-          const stdout = stripCliOutput(text, promptLine, cliCommand, { timedOut: true });
+          const stdout = stripCliOutput(flushCliDecoder(), promptLine, cliCommand, { timedOut: true });
           return {
             ok: true,
             value: {
@@ -5071,6 +5660,8 @@ export default class SshOpsService extends TypertRemoteService {
           };
         }
       }
+      // Flush the decoder so a trailing character is not lost.
+      flushCliDecoder();
       const stdout = stripCliOutput(collected, promptLine, cliCommand);
       return {
         ok: true,
@@ -5119,14 +5710,34 @@ export default class SshOpsService extends TypertRemoteService {
     try {
       state = await this.collectExecOutput(client, sent, timeoutMs);
     } catch (error) {
-      // The transport may have died between the liveness check and the exec.
-      if (conn.dead || conn.client !== client) {
-        return { ok: false, error: fail("exec-outcome-unknown", t("SSH 在收到命令结果前断开。执行结果未知，请检查远端状态后再决定是否重试。")) };
+      const reason = describeExecError(error);
+      // The remote REFUSED the channel: the command was never dispatched, so
+      // its outcome is KNOWN — it did not run. That must not be dressed up as
+      // "the transport broke, the command may have run".
+      if (isNotDispatchedError(error)) {
+        return await this.notDispatchedExecOutcome(commandId, conn, startedAt, startedAtMs, reason);
       }
-      return { ok: false, error: fail("exec-failed", error.message) };
+      // Anything else: whether the command was dispatched is unknown. The
+      // reason travels with the result instead of being swallowed.
+      return await this.unknownExecOutcome(commandId, conn, startedAt, startedAtMs, {
+        stdout: "", stderr: "", truncated: false, cwd: null
+      }, { reason });
     }
-    if (!state.timedOut && state.exitCode === null && (conn.dead || conn.client !== client || state.streamError)) {
-      return { ok: false, error: fail("exec-outcome-unknown", t("SSH 在收到命令结果前断开。执行结果未知，请检查远端状态后再决定是否重试。")) };
+    if (!state.timedOut && state.exitCode === null) {
+      // The channel closed without an exit status, the stream errored, or the
+      // transport died underneath us. A close WITHOUT an exit code is not a
+      // normal completion: the server never sent one, so reporting success
+      // would invent both the exit code and the completion. The partial output
+      // goes through the same marker extraction as a normal run, so the
+      // internal cwd protocol never reaches the agent (or the log).
+      const extracted = extractExecCwd(state.stdout ?? "");
+      const reason = describeUnknownExecEnd(state, conn, client);
+      return await this.unknownExecOutcome(commandId, conn, startedAt, startedAtMs, {
+        stdout: extracted.stdout,
+        stderr: state.stderr ?? "",
+        truncated: state.truncated === true,
+        cwd: extracted.cwd
+      }, { reason });
     }
     const { cwd, stdout: execStdout } = extractExecCwd(state.stdout);
     let stdout = execStdout;
@@ -5188,6 +5799,106 @@ export default class SshOpsService extends TypertRemoteService {
       ));
     }
     return { ok: true, value };
+  }
+
+  /**
+   * W3: the transport dropped before the command finished. The outcome is
+   * UNKNOWN — the command may or may not have run on the far side, and no
+   * exit code exists. The bytes that DID arrive travel with the error as
+   * `partial`, so the tool boundary can hand them to the agent instead of
+   * dropping them on the floor.
+   *
+   * The service keeps the `exec-outcome-unknown` code; nothing here retries,
+   * replays or re-dispatches the command.
+   */
+  async unknownExecOutcome(commandId, conn, startedAt, startedAtMs, partial, { reason = null } = {}) {
+    const safeStdout = redactForModel(partial.stdout ?? "");
+    const safeStderr = redactForModel(partial.stderr ?? "");
+    const finishedAt = new Date().toISOString();
+    const error = fail("exec-outcome-unknown", t("SSH 在收到命令结果前断开。执行结果未知，请检查远端状态后再决定是否重试。"));
+    error.partial = {
+      outcome: "unknown",
+      incomplete: true,
+      // Unknown means unknown: there is no exit code to report.
+      exitCode: null,
+      stdout: safeStdout.text,
+      stderr: safeStderr.text,
+      // The working directory is only reported when the marker line proved
+      // it; a dropped transport that never got one confirms nothing.
+      cwd: partial.cwd ?? null,
+      commandId,
+      startedAt,
+      finishedAt,
+      durationMs: Date.now() - startedAtMs,
+      truncated: partial.truncated === true,
+      redacted: safeStdout.redacted || safeStderr.redacted || reason?.redacted === true
+    };
+    // The original reason is never swallowed: it travels with the result and
+    // into the local log.
+    if (reason !== null && reason.text !== "") {
+      error.partial.reason = reason.text;
+      error.partial.reasonRedacted = reason.redacted === true;
+    }
+    await this.attachPartialLog(error, conn, commandId, startedAt, finishedAt, error.partial.durationMs);
+    return { ok: false, error };
+  }
+
+  /**
+   * W3: the remote refused the channel, so the command was never dispatched.
+   * Its outcome is KNOWN — it did not run — and saying "the transport broke,
+   * the command may have run" here would be a lie that makes the agent
+   * withhold a perfectly safe retry.
+   */
+  async notDispatchedExecOutcome(commandId, conn, startedAt, startedAtMs, reason) {
+    const finishedAt = new Date().toISOString();
+    const error = fail("exec-not-dispatched", t("SSH 未能打开执行通道，命令没有执行。请根据下面的原因处理后再试。"));
+    error.partial = {
+      outcome: "not-dispatched",
+      // The command did not run: nothing is missing, nothing is partial.
+      incomplete: false,
+      exitCode: null,
+      stdout: "",
+      stderr: "",
+      cwd: null,
+      commandId,
+      startedAt,
+      finishedAt,
+      durationMs: Date.now() - startedAtMs,
+      truncated: false,
+      redacted: reason?.redacted === true,
+      reason: reason?.text ?? "",
+      // The reason may itself have carried a credential pattern; the flag
+      // tells the reader (and the log) that it was masked.
+      reasonRedacted: reason?.redacted === true
+    };
+    await this.attachPartialLog(error, conn, commandId, startedAt, finishedAt, error.partial.durationMs);
+    return { ok: false, error };
+  }
+
+  /**
+   * One bounded, redacted file on the operator's machine. Best effort: a
+   * failed write only means no path is reported, never a failed command.
+   */
+  async attachPartialLog(error, conn, commandId, startedAt, finishedAt, durationMs) {
+    if (typeof this.partialLogDirPath !== "string") return;
+    const partial = error.partial;
+    const written = await writePartialExecLog({
+      commandId,
+      host: conn?.host ?? null,
+      stdout: partial.stdout ?? "",
+      stderr: partial.stderr ?? "",
+      startedAt,
+      finishedAt,
+      durationMs,
+      outcome: partial.outcome,
+      reason: partial.reason ?? null,
+      reasonRedacted: partial.reasonRedacted === true,
+      truncated: partial.truncated === true
+    }, { dir: this.partialLogDirPath, maxBytes: this.config?.maxCommandOutputBytes ?? 64 * 1024 });
+    if (written.ok) {
+      partial.partialLogPath = written.path;
+      partial.partialLogBytes = written.bytes;
+    }
   }
 
   /**
@@ -6042,7 +6753,7 @@ export default class SshOpsService extends TypertRemoteService {
       // use is recorded.
       scope.setDefaultConnectionUnowned(agentKey, existing.id);
       void this.logUsage("share-adopt", { agentKey, connectionId: existing.id, source: ownerKey === null ? "unowned" : "own" });
-      return { ok: true, value: { ...base, reused: true, shared: true, borrowed: false, terminalOpened: false } };
+      return { ok: true, value: { ...base, status: "connected", reused: true, shared: true, borrowed: false, terminalOpened: false, outcome: "reuse-own", ownership: ownerKey === null ? "unowned" : "self", owner: ownerKey === null ? "unowned" : "you" } };
     }
     // Somebody else's connection: this is a borrow, exactly as if the agent
     // had named the id by hand. The gate decides; the owner is reminded.
@@ -6050,7 +6761,7 @@ export default class SshOpsService extends TypertRemoteService {
     if (!borrow.ok) return { ok: false, error: borrow.error };
     scope.setDefaultConnectionUnowned(agentKey, existing.id);
     void this.logUsage("share-granted", { agentKey, connectionId: existing.id, source: "restricted-host" });
-    return { ok: true, value: { ...base, reused: true, shared: true, borrowed: true, terminalOpened: false } };
+    return { ok: true, value: { ...base, status: "connected", reused: true, shared: true, borrowed: true, terminalOpened: false, outcome: "reuse-borrowed", ownership: "other", owner: this.shortAgentLabel(ownerKey) } };
   }
 
   /**
@@ -6884,6 +7595,7 @@ export default class SshOpsService extends TypertRemoteService {
           return;
         }
         let stderr = "";
+        const scpStderrDecoder = createByteDecoder({ encoding: this.terminalEncoding() });
         let exit = null;
         let started = false;
         let broken = false;
@@ -6893,8 +7605,15 @@ export default class SshOpsService extends TypertRemoteService {
           try { stream.destroy(); } catch {}
         };
         stream.stderr.on("data", (chunk) => {
-          stderr = tailCapped(stderr + Buffer.from(chunk).toString("utf8"), MAX_COMMAND_OUTPUT_BYTES);
+          stderr = tailCapped(stderr + scpStderrDecoder.write(chunk), MAX_COMMAND_OUTPUT_BYTES);
         });
+        // Flush the decoder when the channel ends: a character that was still
+        // incomplete must not be dropped from the diagnostic text.
+        const flushStderr = () => {
+          const tail = scpStderrDecoder.end();
+          if (tail !== "") stderr = tailCapped(stderr + tail, MAX_COMMAND_OUTPUT_BYTES);
+          return stderr;
+        };
         stream.on("exit", (code, signal) => {
           exit = { code, signal: signal ?? null };
         });
@@ -6906,7 +7625,7 @@ export default class SshOpsService extends TypertRemoteService {
           this.ctx.logger.warn(new Error(`ssh-fleet archive stream failed: ${remotePath}: ${streamError.message}`));
           teardown();
           if (started && !res.writableEnded) res.destroy();
-          settle(started ? { streamed: true } : { streamed: false, code: null, stderr: stderr || streamError.message });
+          settle(started ? { streamed: true } : { streamed: false, code: null, stderr: flushStderr() || streamError.message });
         });
         stream.on("data", (chunk) => {
           if (broken) return;
@@ -6935,12 +7654,12 @@ export default class SshOpsService extends TypertRemoteService {
           }
           const code = exit === null ? 0 : exit.code;
           if (!started) {
-            settle({ streamed: false, code: exit === null ? null : code, stderr });
+            settle({ streamed: false, code: exit === null ? null : code, stderr: flushStderr() });
             return;
           }
           if (exit !== null && code !== 0) {
             // Truncated chunked body = fail-closed signal for a broken archive.
-            this.ctx.logger.warn(new Error(`ssh-fleet archive exited ${String(code)}${exit.signal ? ` (${exit.signal})` : ""}: ${remotePath}: ${stderr.trim() || "no stderr"}`));
+            this.ctx.logger.warn(new Error(`ssh-fleet archive exited ${String(code)}${exit.signal ? ` (${exit.signal})` : ""}: ${remotePath}: ${flushStderr().trim() || "no stderr"}`));
             broken = true;
             if (!res.writableEnded) res.destroy();
           } else if (!res.writableEnded) {
@@ -6964,9 +7683,19 @@ export default class SshOpsService extends TypertRemoteService {
           // SCP itself reports startup failures (not installed, exec denied)
           // on stderr rather than through the binary protocol channel.
           stream.scpStderr = "";
+          const scpDecoder = createByteDecoder({ encoding: this.terminalEncoding() });
           stream.stderr?.on("data", (chunk) => {
-            stream.scpStderr = tailCapped(stream.scpStderr + Buffer.from(chunk).toString("utf8"), MAX_COMMAND_OUTPUT_BYTES);
+            stream.scpStderr = tailCapped(stream.scpStderr + scpDecoder.write(chunk), MAX_COMMAND_OUTPUT_BYTES);
           });
+          // Flush the decoder when the channel ends: a character that was
+          // still incomplete must not be dropped from the diagnostic text.
+          const flushScpStderr = () => {
+            const tail = scpDecoder.end();
+            if (tail !== "") stream.scpStderr = tailCapped(stream.scpStderr + tail, MAX_COMMAND_OUTPUT_BYTES);
+            return stream.scpStderr;
+          };
+          stream.on("close", () => { flushScpStderr(); });
+          stream.on("exit", () => { flushScpStderr(); });
           resolve(stream);
         }
       });
@@ -8105,9 +8834,30 @@ export default class SshOpsService extends TypertRemoteService {
    * flow, and a storage hiccup must never surface to the caller.
    */
   async logUsage(kind, { agentKey = null, connectionId = null, command = undefined, source = null } = {}) {
+    return this.logUsageWithReason(kind, { agentKey, connectionId, command, source });
+  }
+
+  /**
+   * The usage log's writer with the W1 close reason attached.
+   *
+   * `reason` is optional and comes from the CLOSED vocabulary in
+   * src/close-reason.js: a value outside it is dropped (never stored), and a
+   * missing reason stays missing — an old record reads as "unknown", never as
+   * a silent "operator". The reason rides along in `source` when the caller
+   * has no better place for it, so old consumers of `source` keep working.
+   */
+  async logUsageWithReason(kind, { agentKey = null, connectionId = null, command = undefined, source = null, reason = null } = {}) {
     // Guard: bare-prototype test worlds (Object.create(SshOpsService
     // .prototype)) have no usageLog field; the log must stay decoration-only.
-    const entry = this.usageLog?.record({ kind, agentKey, connectionId, command, source });
+    const normalized = normalizeCloseReason(reason);
+    const entry = this.usageLog?.record({
+      kind,
+      agentKey,
+      connectionId,
+      command,
+      source,
+      ...(normalized === null ? {} : { reason: normalized })
+    });
     if (entry === undefined) return;
     try {
       // v0.8.0 step 3b (design §3 / D12): NEW events carry the day-shard key
@@ -8123,6 +8873,9 @@ export default class SshOpsService extends TypertRemoteService {
         source: entry.source,
         at: entry.at
       };
+      // Only a real reason is persisted; a missing one stays absent so old
+      // rows keep loading and the read filter never has to guess.
+      if (entry.reason !== undefined && entry.reason !== null) record.reason = entry.reason;
       await this.usageTable.put(rowId, record);
       this.usageIndex?.set(rowId, record);
       // Write-time on-demand prune (design §3): debounced to at most once an
@@ -8241,6 +8994,9 @@ export default class SshOpsService extends TypertRemoteService {
             connectionId: record.connectionId ?? null,
             digest: record.digest ?? null,
             source: record.source ?? null,
+            // W1: absent on records written before the close reason existed —
+            // the panel then reads it as "unknown", never as a fault.
+            reason: normalizeCloseReason(record.reason),
             ...(title !== null ? { agentTitle: title } : {})
           };
         })
@@ -8289,6 +9045,14 @@ export default class SshOpsService extends TypertRemoteService {
           host: connection?.host ?? null,
           port: connection?.port ?? null,
           restricted: connection !== undefined && this.isRestrictedHost(connection.profileId),
+         // W4: an ordinary-host borrow that adopts an existing physical
+         // connection shares that connection's terminal history with the
+         // borrower — the card must say so.
+         sharedTerminal: record.sharedTerminal === true,
+          // W4: the request adopts an existing connection as the borrower's
+          // default; there is no command to summarize, so the card names the
+          // intent instead of showing an empty digest.
+          reuseRequest: record.reuseRequest === true,
           policyMode: connection === undefined ? null : (this.resolveExecPolicy(connection.id)?.mode ?? null)
         });
       }
@@ -8932,14 +9696,14 @@ export default class SshOpsService extends TypertRemoteService {
    * `cancelExecQueue` (排队部分) are called by the disconnect/transport paths
    * already; they stay there so manual disconnects behave identically.
    */
-  handleConnectionLostForAgents(connectionId) {
+  handleConnectionLostForAgents(connectionId, { reason = null, source = null, record = true } = {}) {
     if (connectionId === undefined || connectionId === null) return;
     const scope = this.agentScope();
     // Remember the outage: NEW borrow requests for this connection are
     // refused immediately instead of parking on a dead transport (the flag
     // clears when the transport is restored).
     this.borrowDeadConnections?.add(connectionId);
-    void this.logUsage("connection-lost", { connectionId });
+    if (record) void this.logUsageWithReason("connection-lost", { connectionId, reason, source });
     // Wake suspended borrow calls on THIS connection with "connection lost".
     for (const waitKey of [...(this.borrowWaits ?? []).keys()]) {
       if (!waitKey.endsWith(`\u0000${connectionId}`)) continue;
@@ -8966,7 +9730,7 @@ export default class SshOpsService extends TypertRemoteService {
    * @param {string|null} agentKey - the borrowing agent
    * @param {{ meta?: {key:string|null,isSubagent:boolean,ancestors:string[]}|null, command?: string, signal?: AbortSignal|null }} context
    */
-  async acquireBorrow(connectionId, agentKey, { meta = null, command = "", signal = null } = {}) {
+  async acquireBorrow(connectionId, agentKey, { meta = null, command = "", signal = null, sharedTerminal = false, reuseRequest = false } = {}) {
     if (!isAgentKey(agentKey)) {
       return { ok: false, error: fail("borrow-required", t("该连接属于其他对话，请先建立自己的连接。")) };
     }
@@ -9002,7 +9766,9 @@ export default class SshOpsService extends TypertRemoteService {
     if (borrowTarget?.dead === true || borrowTarget?.closing === true) {
       return { ok: false, error: fail("borrow-denied", t("这条连接已断开，现在不能借用；请稍后重试或改用自己的连接。")) };
     }
-    const digest = this.borrowCommandDigest(command);
+    // A reuse request carries no command: the card says "wants to reuse this
+    // connection" instead of showing an empty command digest.
+    const digest = reuseRequest ? null : this.borrowCommandDigest(command);
     // Switch on: grant directly (source "auto"), still leaving a trace.
     if (this.allowBorrow === true) {
       const granted = scope.grantPermission(agentKey, connectionId, { source: "auto", direct: true, at: now, commandDigest: digest });
@@ -9036,7 +9802,14 @@ export default class SshOpsService extends TypertRemoteService {
     if (cap === "connection-cap") {
       return { ok: false, error: fail("borrow-request-capped", t("该连接的待批借用申请已达上限（3 条），请稍后再试，或改用自己的连接。")) };
     }
-    if (cap === null) scope.requestPermission(agentKey, connectionId, { at: now, commandDigest: digest });
+    if (cap === null) scope.requestPermission(agentKey, connectionId, { at: now, commandDigest: digest, sharedTerminal, reuseRequest });
+    else if (cap === "self-pending" && sharedTerminal) {
+      // W4: this agent already has a pending request for the SAME connection
+      // and now asks to reuse it. The one card on screen must also disclose
+      // the shared-terminal risk — upgrade the existing record in place, do
+      // not file a second card and do not touch the authorization semantics.
+      scope.markPendingSharedTerminal(agentKey, connectionId);
+    }
     const waitKey = `${agentKey}\u0000${connectionId}`;
     const outcome = await this.waitBorrowDecision(waitKey, { timeoutMs: this.borrowRequestTimeoutMs, signal });
     if (!outcome.granted) {
@@ -9563,7 +10336,7 @@ export default class SshOpsService extends TypertRemoteService {
       //    bypasses the borrower no-disconnect guard, which only guards
       //    AGENT-initiated disconnectCurrentConnection. disconnect() clears
       //    ownership, permissions, directories, queue and lease (forgetConnection).
-      await this.disconnect({ connectionId });
+      await this.disconnect({ connectionId }, { reason: reclaimCloseReason(reason) });
       void this.logUsage("reclaim", { agentKey: endedOwnerKey, connectionId, source: reason });
       return true;
     } finally {
@@ -9876,7 +10649,44 @@ export default class SshOpsService extends TypertRemoteService {
           }
         };
       }
-      if (!result.ok) return result;
+      if (!result.ok) {
+        // W3: an unknown outcome is not a failure the agent can act on — it
+        // is a result whose exit code is unknown. The service keeps the
+        // `exec-outcome-unknown` code; the tool boundary turns it into a
+        // structured result so the bytes that did arrive reach the model
+        // instead of a plain-text error that drops them. A refused channel
+        // (`exec-not-dispatched`) is known to have run nothing and says so.
+        if ((result.error?.code === "exec-outcome-unknown" || result.error?.code === "exec-not-dispatched")
+          && result.error.partial !== undefined) {
+          const partial = result.error.partial;
+          const now = new Date().toISOString();
+          return {
+            ok: true,
+            value: {
+              connectionId: selected.connectionId,
+              host: selected.connection.host,
+              exitCode: null,
+              stdout: partial.stdout ?? "",
+              stderr: partial.stderr ?? "",
+              cwd: partial.cwd ?? null,
+              commandId: partial.commandId ?? "",
+              startedAt: partial.startedAt ?? now,
+              finishedAt: partial.finishedAt ?? now,
+              durationMs: partial.durationMs ?? 0,
+              truncated: partial.truncated === true,
+              timedOut: false,
+              redacted: partial.redacted === true,
+              outcome: partial.outcome ?? "unknown",
+              incomplete: partial.incomplete === true,
+              ...(typeof partial.reason === "string" && partial.reason !== "" ? { reason: partial.reason } : {}),
+              ...(typeof partial.partialLogPath === "string"
+                ? { partialLogPath: partial.partialLogPath, partialLogBytes: partial.partialLogBytes ?? 0 }
+                : {})
+            }
+          };
+        }
+        return result;
+      }
       const { exitCode, stdout, stderr, cwd, commandId, startedAt, finishedAt, durationMs, truncated, timedOut } = result.value;
       const safeStdout = redactForModel(stdout);
       const safeStderr = redactForModel(stderr);
@@ -10205,7 +11015,7 @@ export default class SshOpsService extends TypertRemoteService {
     // agent's own teardown clears it — a failed connect's rollback and the
     // operator's disconnect leave the record alone.
     const connProfileId = this.connections.get(selected.connectionId)?.profileId ?? null;
-    const result = await this.disconnect({ connectionId: selected.connectionId });
+    const result = await this.disconnect({ connectionId: selected.connectionId }, { reason: CLOSE_REASON_AGENT });
     if (result.ok && isAgentKey(request?.agentKey ?? null) && connProfileId !== null
         && this.agentScope().ownerOf(selected.connectionId) === null) {
       try { await this.ownershipTable?.delete(connProfileId); } catch {}
@@ -10298,6 +11108,12 @@ export default class SshOpsService extends TypertRemoteService {
 
   recordExit(session, exit) {
     if (session.exited !== null) return;
+    // Flush the decoder: a character that was still incomplete when the
+    // channel closed must not be silently dropped.
+    try {
+      const tail = session.decoder?.end?.() ?? "";
+      if (tail !== "") this.appendSessionOutput(session, tail, { observePrompt: false });
+    } catch { /* a broken decoder must not hide the exit */ }
     session.exited = exit;
     if (exit?.reason) this.log(`SSH terminal ended: connection=${session.connectionId}, session=${session.id}, reason=${exit.reason}, code=${exit.code}`);
     try { void this.sessionLogStore()?.end(session.id, { exitCode: exit?.code ?? null, reason: exit?.reason }).catch(() => {}); } catch { /* best-effort */ }

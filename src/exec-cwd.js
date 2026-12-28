@@ -120,7 +120,14 @@ export function extractExecCwd(stdout) {
   const text = String(stdout ?? '');
   if (!text.startsWith(EXEC_CWD_MARKER)) return { cwd: null, stdout: text };
   const newline = text.indexOf('\n');
-  if (newline === -1) return { cwd: null, stdout: '' };
+  // An incomplete marker line (the transport dropped mid-line): strip the
+  // protocol prefix and the base64 fragment that came with it, so the
+  // internal marker never leaks into the output — but never swallow real
+  // output that may follow it.
+  if (newline === -1) {
+    const tail = text.slice(EXEC_CWD_MARKER.length).replace(/^[A-Za-z0-9+/=]+/, '');
+    return { cwd: null, stdout: tail };
+  }
   const encoded = text.slice(EXEC_CWD_MARKER.length, newline);
   // The encoded pwd may or may not carry a trailing newline (legacy report
   // kept the base64 line break; the step-two builder strips it with tr -d).

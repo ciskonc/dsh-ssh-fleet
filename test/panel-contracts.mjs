@@ -260,4 +260,20 @@ function makeRegistry(entries) {
   }
 }
 
+// ── W4: the reuse borrow card discloses what is being approved ───────────────
+{
+  const panel = await readFile(new URL("../src/client/SshPanel.jsx", import.meta.url), "utf8");
+  assert.match(panel, /entry\.sharedTerminal === true/, "the borrow card reads the shared-terminal flag");
+  assert.match(panel, /entry\.reuseRequest === true/, "the borrow card reads the reuse-request flag");
+  // The disclosure must name BOTH halves of sharing a physical connection:
+  // reading the terminal history AND writing into the interactive terminals.
+  const service = await readFile(new URL("../src/index.js", import.meta.url), "utf8");
+  assert.match(service, /sharedTerminal: record\.sharedTerminal === true/, "the pending summary carries the shared-terminal flag");
+  assert.match(service, /reuseRequest: record\.reuseRequest === true/, "the pending summary carries the reuse-request flag");
+  const at = panel.indexOf("sharedTerminal && !shared");
+  const card = panel.slice(at, at + 2_000);
+  assert.match(card, /历史输出与后续输出/, "the card discloses that the terminal history and the following output are readable");
+  assert.match(card, /交互终端上输入内容/, "the card discloses that the interactive terminals can be written to");
+}
+
 console.log("step-two H panel contracts (agentsList, set-default pointing, badges, gates, copy) all passed");

@@ -222,7 +222,12 @@ function makeRemindersService({ registry = null, stale = [], timeoutMs = 60_000 
   service.openSession = async () => ({ ok: true, value: {} });
   service.connections.set("conn-new-1", connection("conn-new-1", { profileId: PROFILE }));
 
-  const reconnected = await service.agentConnectProfile({ resource: PROFILE, agentKey: STRANGER });
+  // W4: the resource already has a live connection, so the agent is asked
+  // first; an explicit "new" is what opens its own connection.
+  const asked = await service.agentConnectProfile({ resource: PROFILE, agentKey: STRANGER });
+  assert.equal(asked.ok, true);
+  assert.equal(asked.value.status, "choice_required");
+  const reconnected = await service.agentConnectProfile({ resource: PROFILE, agentKey: STRANGER, choice: "new" });
   assert.equal(reconnected.ok, true, "after the boot clear any agent re-binds the profile");
   assert.notEqual(reconnected.error?.code, "ownership-unconfirmed", "the ownership-unconfirmed wall is gone by design");
 
@@ -240,7 +245,7 @@ function makeRemindersService({ registry = null, stale = [], timeoutMs = 60_000 
   service.openSession = async () => ({ ok: true, value: {} });
   service.connections.set("conn-new-2", connection("conn-new-2", { profileId: PROFILE }));
 
-  const outcome = await service.agentConnectProfile({ resource: PROFILE, agentKey: STRANGER });
+  const outcome = await service.agentConnectProfile({ resource: PROFILE, agentKey: STRANGER, choice: "new" });
   assert.equal(outcome.ok, true);
   assert.equal(service.ownershipCalls.put.length, 1, "the ownership record is persisted at connect time");
   assert.deepEqual(service.ownershipCalls.put[0][0], PROFILE);
@@ -248,7 +253,7 @@ function makeRemindersService({ registry = null, stale = [], timeoutMs = 60_000 
   assert.equal(service.agentScope().ownerOf("conn-new-2"), STRANGER, "the agent owns the new connection");
   // Since v0.7.5 the record is runtime bookkeeping only: boot clears it, so a
   // stranger's re-bind after the next restart is never gated (empty map).
-  const regated = await service.agentConnectProfile({ resource: PROFILE, agentKey: "another-agent-1" });
+  const regated = await service.agentConnectProfile({ resource: PROFILE, agentKey: "another-agent-1", choice: "new" });
   assert.equal(regated.ok, true, "the persisted record no longer gates the next restart's re-bind");
 }
 

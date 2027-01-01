@@ -86,7 +86,9 @@ import {
   normalizeRemoteRoot,
   resolveRemotePath,
   isRemotePathInside,
-  workspaceRelativePart,
+  canonicalizeHostDirectory,
+  hostDirectoryDepth,
+  hostDirectoryRelative,
   REMOTE_WORKSPACE_OFFLINE,
   REMOTE_WORKSPACE_OUTSIDE
 } from "./remote-workspace.js";
@@ -885,6 +887,93 @@ export function workspaceHostPath(workspace, registry) {
   }
 }
 
+/**
+ * Every local directory a workspace stands for, main directory first.
+ * Legacy hosts expose one `workspace.path`; DSH 0.4 stores the directories
+ * on the workspace's default environment (`environments.get`), and any
+ * resource may be a session's cwd — membership, not the main directory
+ * alone, decides which workspace a session belongs to. Returns `[]` when no
+ * directory can be resolved; never throws.
+ */
+export function workspaceDirectories(workspace, registry) {
+  if (typeof workspace?.path === "string" && workspace.path !== "") return [workspace.path];
+  const environmentId = workspace?.defaultEnvironmentId;
+  const directories = [];
+  try {
+    const env = registry?.environments?.get?.(environmentId);
+    for (const resource of env?.resources ?? []) {
+      if (resource?.kind === "dir" && typeof resource.path === "string" && resource.path !== "") directories.push(resource.path);
+    }
+  } catch {}
+  // The main directory leads the list: the host documents it as the first
+  // resource, and `environments.mainDirectory` is its own reader.
+  const main = workspaceHostPath(workspace, registry);
+  if (main !== undefined) {
+    const at = directories.indexOf(main);
+    if (at > 0) directories.splice(at, 1);
+    if (at !== 0) directories.unshift(main);
+  }
+  return directories;
+}
+
+/** The main directory of a workspace, or `undefined` when unresolvable. */
+export function workspaceMainDirectory(workspace, registry) {
+  return workspaceDirectories(workspace, registry)[0];
+}
+
+/** The stable DSH 0.4 identity of a workspace, or `undefined` on old hosts. */
+export function workspaceIdOf(workspace) {
+  return typeof workspace?.id === "string" && workspace.id !== "" ? workspace.id : undefined;
+}
+
+/**
+ * Resolve a local directory spelling to the workspace that owns it, through
+ * the registry's async lookups (`resolveByPath`, then `findByMainDirectory`),
+ * falling back to a canonicalized scan of `list()`. `undefined` when no
+ * workspace claims the directory; never throws.
+ */
+export async function resolveWorkspaceByDirectory(registry, directory) {
+  if (typeof directory !== "string" || directory === "" || registry === undefined || registry === null) return undefined;
+  try {
+    const found = await registry.resolveByPath?.(directory);
+    if (found !== undefined && found !== null) return found;
+  } catch {}
+  try {
+    const found = await registry.findByMainDirectory?.(directory);
+    if (Array.isArray(found) && found.length > 0) return found[0];
+  } catch {}
+  try {
+    const target = canonicalizeHostDirectory(directory);
+    for (const workspace of registry.list?.() ?? []) {
+      for (const candidate of workspaceDirectories(workspace, registry)) {
+        if (canonicalizeHostDirectory(candidate) === target) return workspace;
+      }
+    }
+  } catch {}
+  return undefined;
+}
+
+/** The workspace that accounts a session, by session id. `undefined` when none. */
+export function workspaceForSessionId(registry, sessionId) {
+  if (typeof sessionId !== "string" || sessionId === "" || typeof registry?.resolveBySession !== "function") return undefined;
+  try {
+    const workspace = registry.resolveBySession(sessionId);
+    return workspace !== undefined && workspace !== null ? workspace : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The non-local execution host a session selected, or `undefined` (local). */
+export function sessionExecHost(service, session) {
+  try {
+    const host = service?.ctx?.get?.("workingDirectory")?.host?.(session);
+    return host !== undefined && host !== null && typeof host.id === "string" && host.id !== "" ? host : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export default class SshOpsService extends TypertRemoteService {
   /**
    * Host-owned profiles and secrets never cross the agent tool boundary.
@@ -1407,6 +1496,77 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /**
+   * The binding governing one Session, by identity first and directory second.
+   * DSH 0.4 workspaces have no `path` and may own several directories: a
+   * session whose cwd sits in ANY directory of the workspace its id belongs
+   * to (`registry.resolveBySession`) matches that workspace's id binding,
+   * regardless of where the cwd is. Failing that, every stored binding is
+   * tried against its directory set (the workspace's live directories for id
+   * bindings, the stored path for legacy ones), canonicalized, deepest win.
+   * A non-local execution host (`workingDirectory.host`) makes the binding
+   * inapplicable: the caller must treat the session as unbound, and `execHost`
+   * carries the host for prompt wording. Never throws.
+   * @param {object|undefined} session - Agent Session.
+   * @returns {{record: object|undefined, relative: string|undefined, execHost: object|undefined}|undefined}
+   *   binding plus relative part (undefined when the session has no binding),
+   *   and the execution host when the session runs off the local host.
+   */
+  remoteBindingForSession(session) {
+    if (this.remoteWorkspaces === null || session === undefined || session === null) return undefined;
+    const execHost = sessionExecHost(this, session);
+    const directory = this.sessionDirectory(session);
+    let registry;
+    try { registry = this.ctx.get("workspaceRegistry"); } catch { registry = undefined; }
+    // Membership first: the workspace that accounts this session id decides,
+    // even when the cwd is elsewhere. `relative` is computed against every
+    // directory of that workspace; `null` (cwd in none of them) is a valid
+    // answer meaning "bound, but from the remote root".
+    const member = workspaceForSessionId(registry, session.id);
+    if (member !== undefined && typeof member.id === "string") {
+      const byId = this.remoteWorkspaces.getById(member.id);
+      if (byId !== undefined) {
+        let relative = null;
+        if (typeof directory === "string" && directory !== "") {
+          let deepest = -1;
+          for (const candidate of workspaceDirectories(member, registry)) {
+            const part = hostDirectoryRelative(candidate, directory);
+            if (part === null) continue;
+            const depth = hostDirectoryDepth(candidate);
+            if (depth > deepest) {
+              relative = part;
+              deepest = depth;
+            }
+          }
+        }
+        return { record: byId, relative, execHost };
+      }
+    }
+    if (typeof directory !== "string" || directory === "") return { record: undefined, relative: undefined, execHost };
+    let best;
+    for (const record of this.remoteWorkspaces.list()) {
+      let directories;
+      if (typeof record.workspaceId === "string" && registry !== undefined) {
+        let workspace;
+        try { workspace = registry.get?.(record.workspaceId); } catch { workspace = undefined; }
+        directories = workspace !== undefined ? workspaceDirectories(workspace, registry) : [];
+        if (directories.length === 0 && typeof record.workspacePath === "string" && record.workspacePath !== "") {
+          directories = [record.workspacePath];
+        }
+      } else {
+        directories = typeof record.workspacePath === "string" && record.workspacePath !== "" ? [record.workspacePath] : [];
+      }
+      for (const candidate of directories) {
+        const relative = hostDirectoryRelative(candidate, directory);
+        if (relative === null) continue;
+        const depth = hostDirectoryDepth(candidate);
+        if (best === undefined || depth > best.depth) best = { record, relative, depth };
+      }
+    }
+    if (best !== undefined) return { record: best.record, relative: best.relative, execHost };
+    return { record: undefined, relative: undefined, execHost };
+  }
+
+  /**
    * The committed working directory of one Agent Session. New hosts expose the
    * live projection through `workingDirectory`; older supported hosts only
    * carry the original directory in `session.header.cwd`. Prefer the projection
@@ -1532,12 +1692,22 @@ export default class SshOpsService extends TypertRemoteService {
    * @throws {RemoteWorkspacePathError} on an escape or an offline binding.
    */
   async resolveRemoteToolPath(request, exec) {
-    const sessionDirectory = this.sessionDirectoryOf(exec);
-    const binding = this.remoteBindingFor(sessionDirectory);
-    if (binding === undefined) return { connectionId: request.connectionId, path: request.path, bound: false };
+    const session = exec?.agent?.session;
+    // A session identifies its workspace by id; the panel context has no
+    // session and keeps the directory lookup it always had.
+    const binding = session !== undefined && session !== null
+      ? this.remoteBindingForSession(session)
+      : this.remoteBindingFor(this.sessionDirectoryOf(exec));
+    // A session on a non-local execution host keeps its own file tools: never
+    // point fleet's sftp at the bound server, which would be a second remote.
+    if (binding?.execHost !== undefined) return { connectionId: request.connectionId, path: request.path, bound: false };
+    if (binding === undefined || binding.record === undefined) return { connectionId: request.connectionId, path: request.path, bound: false };
     const agentKey = agentKeyOf(exec);
     const record = binding.record;
-    const subdirectory = binding.relative === undefined ? workspaceRelativePart(record.workspacePath, sessionDirectory) : binding.relative;
+    // `relative` is null when the session belongs to the bound workspace but
+    // works outside every one of its directories: the remote root is then the
+    // correct base, and the stored main directory must not override it.
+    const subdirectory = binding.relative ?? null;
     const base = subdirectory === null || subdirectory === "" ? record.remotePath : `${record.remotePath}/${subdirectory}`;
     let resolvedPath;
     try {
@@ -1678,19 +1848,30 @@ export default class SshOpsService extends TypertRemoteService {
    */
   remoteWorkspacePromptFor(session) {
     if (session === undefined || session === null || this.remoteWorkspaces === null) return "";
-    const directory = this.sessionDirectory(session);
-    const binding = this.remoteBindingFor(directory);
-    if (binding === undefined) return "";
+    const binding = this.remoteBindingForSession(session);
+    if (binding === undefined || binding.record === undefined) return "";
     const profile = this.requireProfileTable().get(binding.record.profileId);
     if (profile === undefined) return "";
+    // The stored directory is a snapshot from save time; the registry knows
+    // where the workspace lives now.
+    let workspacePath = binding.record.workspacePath ?? "";
+    if (typeof binding.record.workspaceId === "string" && binding.record.workspaceId !== "") {
+      try {
+        const registry = this.ctx.get("workspaceRegistry");
+        const workspace = registry?.get?.(binding.record.workspaceId);
+        const main = workspace !== undefined ? workspaceMainDirectory(workspace, registry) : undefined;
+        if (main !== undefined) workspacePath = main;
+      } catch {}
+    }
     return remoteWorkspacePromptText({
-      workspacePath: binding.record.workspacePath,
+      workspacePath,
       remotePath: binding.record.remotePath,
       resourceName: profile.name,
       username: profile.username,
       host: profile.host,
       port: profile.port,
-      relative: binding.relative
+      relative: binding.relative,
+      ...(binding.execHost !== undefined ? { execHostId: binding.execHost.id } : {})
     });
   }
 
@@ -1702,6 +1883,8 @@ export default class SshOpsService extends TypertRemoteService {
   async remoteWorkspaceList() {
     if (this.remoteWorkspaces === null) return { ok: false, error: fail("storage-not-ready", t("远程工作区存储尚未就绪")) };
     try {
+      let registry;
+      try { registry = this.ctx.get("workspaceRegistry"); } catch { registry = undefined; }
       // W2: only a live connection counts as connected here.
       const connectedProfileIds = new Set([...this.connections.values()]
         .filter((connection) => connection.dead !== true && connection.closing !== true)
@@ -1709,8 +1892,38 @@ export default class SshOpsService extends TypertRemoteService {
       const bindings = [];
       for (const record of this.remoteWorkspaces.list()) {
         const profile = this.requireProfileTable().get(record.profileId);
+        let workspacePath = record.workspacePath ?? "";
+        let workspaceId = typeof record.workspaceId === "string" && record.workspaceId !== "" ? record.workspaceId : undefined;
+        // Lazy migration: a legacy path-keyed record that resolves to a
+        // 0.4 workspace is re-keyed by id, so future main-directory moves
+        // and resource reorders cannot orphan it. Dual-mode matching makes
+        // this invisible to sessions either way.
+        if (workspaceId === undefined && workspacePath !== "" && registry !== undefined) {
+          try {
+            const workspace = await resolveWorkspaceByDirectory(registry, workspacePath);
+            if (workspace !== undefined && typeof workspace.id === "string" && workspace.id !== "") {
+              const migrated = await this.remoteWorkspaces.save({
+                workspaceId: workspace.id,
+                workspacePath: workspaceMainDirectory(workspace, registry) ?? workspacePath,
+                profileId: record.profileId,
+                remotePath: record.remotePath,
+                autoConnect: record.autoConnect === true
+              });
+              workspaceId = migrated.workspaceId;
+              workspacePath = migrated.workspacePath ?? workspacePath;
+            }
+          } catch {}
+        } else if (workspaceId !== undefined && registry !== undefined) {
+          // Refresh the human-readable main directory from the registry;
+          // the stored snapshot may be stale after a move or reorder.
+          try {
+            const workspace = registry.get?.(workspaceId);
+            const main = workspace !== undefined ? workspaceMainDirectory(workspace, registry) : undefined;
+            if (main !== undefined) workspacePath = main;
+          } catch {}
+        }
         bindings.push({
-          workspacePath: record.workspacePath,
+          workspacePath,
           remotePath: record.remotePath,
           profileId: record.profileId,
           profileName: profile?.name ?? "",
@@ -1719,18 +1932,25 @@ export default class SshOpsService extends TypertRemoteService {
           username: profile?.username ?? "",
           autoConnect: record.autoConnect === true,
           connected: connectedProfileIds.has(record.profileId),
-          ...(profile === undefined ? { missingResource: true } : {})
+          ...(profile === undefined ? { missingResource: true } : {}),
+          ...(workspaceId !== undefined ? { workspaceId } : {})
         });
       }
-      const registry = this.ctx.get("workspaceRegistry");
       // DSH 0.4 removed Workspace.path: resolve each directory through the
-      // workspace default environment (workspaceHostPath) and skip entries
-      // whose directory cannot be resolved.
+      // workspace's default environment and skip entries whose main directory
+      // cannot be resolved. `directories` carries every resource directory,
+      // so a session in a non-main directory still maps to its workspace.
       const workspaces = [];
       for (const workspace of registry?.list?.() ?? []) {
-        const path = workspaceHostPath(workspace, registry);
-        if (path === undefined) continue;
-        workspaces.push({ path, title: workspace.title ?? path });
+        const directories = workspaceDirectories(workspace, registry);
+        if (directories.length === 0) continue;
+        const path = directories[0];
+        workspaces.push({
+          path,
+          title: workspace.title ?? path,
+          directories,
+          ...(workspaceIdOf(workspace) !== undefined ? { id: workspaceIdOf(workspace) } : {})
+        });
       }
       return { ok: true, value: { bindings, workspaces } };
     } catch (error) {
@@ -1739,9 +1959,13 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /**
-   * Create or replace one binding. The workspace path must be one DSH itself
-   * registered (a typo would otherwise bind a directory no session ever uses)
-   * and the resource must still exist.
+   * Create or replace one binding. The target must be one DSH itself
+   * registered — by stable workspace id, or by a directory its registry
+   * knows (a typo would otherwise bind a directory no session ever uses) —
+   * and the resource must still exist. When the registry holds any entry
+   * but the target resolves to no known directory, the save is refused
+   * instead of silently accepting an arbitrary path (the W9B hole: a
+   * registry whose entries all fail to resolve used to pass anything).
    */
   async remoteWorkspaceSave(request) {
     if (this.remoteWorkspaces === null) return { ok: false, error: fail("storage-not-ready", t("远程工作区存储尚未就绪")) };
@@ -1749,11 +1973,30 @@ export default class SshOpsService extends TypertRemoteService {
       const profile = this.requireProfileTable().get(request.profileId);
       if (profile === undefined) return { ok: false, error: fail("no-profile", `SSH resource "${request.profileId}" does not exist`) };
       const registry = this.ctx.get("workspaceRegistry");
-      const known = new Set((registry?.list?.() ?? [])
-        .map((workspace) => workspaceHostPath(workspace, registry))
-        .filter((path) => path !== undefined));
-      if (known.size > 0 && !known.has(request.workspacePath)) {
-        return { ok: false, error: fail("no-workspace", `workspace "${request.workspacePath}" is not registered in DSH`) };
+      let workspace;
+      let workspaceId;
+      if (typeof request.workspaceId === "string" && request.workspaceId !== "") {
+        try { workspace = registry?.get?.(request.workspaceId); } catch { workspace = undefined; }
+        if (workspace !== undefined && workspace !== null) workspaceId = workspace.id;
+      }
+      if (workspace === undefined && typeof request.workspacePath === "string" && request.workspacePath !== "") {
+        workspace = await resolveWorkspaceByDirectory(registry, request.workspacePath);
+        if (workspace !== undefined && typeof workspace.id === "string" && workspace.id !== "") workspaceId = workspace.id;
+      }
+      if (workspace === undefined && workspaceId === undefined && typeof request.workspacePath === "string" && request.workspacePath !== "") {
+        // Legacy hosts (no registry) and unresolved directories keep the
+        // path as the binding identity; the validation below still guards it.
+        workspaceId = undefined;
+      }
+      const listed = registry?.list?.() ?? [];
+      const known = new Set();
+      for (const candidate of listed) {
+        for (const directory of workspaceDirectories(candidate, registry)) known.add(canonicalizeHostDirectory(directory));
+      }
+      const targetMain = workspace !== undefined ? workspaceMainDirectory(workspace, registry) : undefined;
+      const targetDirectory = targetMain ?? request.workspacePath;
+      if (listed.length > 0 && (targetDirectory === undefined || !known.has(canonicalizeHostDirectory(targetDirectory)))) {
+        return { ok: false, error: fail("no-workspace", `workspace "${request.workspacePath ?? request.workspaceId ?? ""}" is not registered in DSH`) };
       }
       let remotePath;
       try {
@@ -1762,12 +2005,14 @@ export default class SshOpsService extends TypertRemoteService {
         return { ok: false, error: fail(REMOTE_WORKSPACE_OUTSIDE, error.message) };
       }
       const record = await this.remoteWorkspaces.save({
-        workspacePath: request.workspacePath,
+        ...(workspaceId !== undefined ? { workspaceId } : {}),
+        ...(typeof targetDirectory === "string" && targetDirectory !== "" ? { workspacePath: targetDirectory } : {}),
         profileId: request.profileId,
         remotePath,
         autoConnect: request.autoConnect === true
       });
       return { ok: true, value: { binding: {
+        ...(record.workspaceId !== undefined ? { workspaceId: record.workspaceId } : {}),
         workspacePath: record.workspacePath,
         remotePath: record.remotePath,
         profileId: record.profileId,
@@ -1785,11 +2030,11 @@ export default class SshOpsService extends TypertRemoteService {
     }
   }
 
-  /** Unbind one workspace. Unknown paths are an idempotent no-op. */
+  /** Unbind one workspace, by id or by directory. Unknown keys are an idempotent no-op. */
   async remoteWorkspaceDelete(request) {
     if (this.remoteWorkspaces === null) return { ok: false, error: fail("storage-not-ready", t("远程工作区存储尚未就绪")) };
     try {
-      const removed = await this.remoteWorkspaces.remove(request.workspacePath);
+      const removed = await this.remoteWorkspaces.remove(request);
       return { ok: true, value: { removed } };
     } catch (error) {
       return { ok: false, error: fail("remote-workspace-delete-failed", error.message) };
@@ -3591,7 +3836,7 @@ export default class SshOpsService extends TypertRemoteService {
       if (this.remoteWorkspaces !== null) {
         try {
           for (const binding of this.remoteWorkspaces.list()) {
-            if (binding.profileId === request.profileId) await this.remoteWorkspaces.remove(binding.workspacePath);
+            if (binding.profileId === request.profileId) await this.remoteWorkspaces.remove(binding);
           }
         } catch {}
       }

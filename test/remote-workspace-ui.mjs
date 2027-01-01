@@ -61,4 +61,15 @@ for (const key of ["基本", "高级选项", "远程工作区", "选择工作区
   assert.match(messages, new RegExp(`"${key}":`), `messages.en.js translates ${key}`);
 }
 
+// ── DSH 0.4 identity: the binder speaks in workspaces, not path strings ────
+assert.match(workspaces, /value=\{form\.workspaceId \|\| form\.workspacePath\}/, "the selector is keyed by the workspace id when the host knows one");
+assert.match(workspaces, /workspaceId: selected\?\.id \?\? ""/, "the selected workspace contributes its stable id");
+assert.match(workspaces, /workspaceId: form\.workspaceId/, "the save payload carries the workspace id");
+assert.match(workspaces, /remoteWorkspaceDelete\(binding\.workspaceId/, "the unbind payload carries the workspace id");
+assert.match(workspaces, /bindingKeyOf = \(binding\) => binding\.workspaceId \?\? binding\.workspacePath/, "a binding is identified by its id first");
+assert.match(workspaces, /另有 \$\{workspace\.directories\.length - 1\} 个目录/, "a multi-directory workspace says how many more it has");
+assert.match(messages, /"另有 \$\{x\} 个目录":/, "the English dictionary translates the extra-directory note");
+assert.match(api, /typeof input === "string" \? \{ workspacePath: input \} : input/, "the delete API takes a bare path or a binding identity");
+assert.match(api, /remoteWorkspaceSave\(input\)/, "the save API passes the payload through unchanged");
+
 console.log("remote workspace ui: tab wiring, three RPCs and the local/remote boundary passed");

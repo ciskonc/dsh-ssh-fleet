@@ -164,8 +164,9 @@ export class SshApi {
     return this.call("remoteWorkspaceSave", input);
   }
 
-  remoteWorkspaceDelete(workspacePath) {
-    return this.call("remoteWorkspaceDelete", { workspacePath });
+  remoteWorkspaceDelete(input) {
+    // Accepts a bare path (legacy callers) or { workspaceId, workspacePath }.
+    return this.call("remoteWorkspaceDelete", typeof input === "string" ? { workspacePath: input } : input);
   }
 
   profileDelete(profileId) {

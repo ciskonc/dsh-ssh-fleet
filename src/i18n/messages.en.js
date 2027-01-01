@@ -869,6 +869,7 @@ export const en = {
   "远程工作区": "Remote workspace",
   "该工作区已绑定到其他 SSH 资源：${x}；请先在原资源中解除绑定": "This workspace is already bound to another SSH resource: ${x}; unbind it there first",
   "已绑定到其他 SSH 资源：${x}": "Bound to another SSH resource: ${x}",
+  "另有 ${x} 个目录": "plus ${x} more directories",
   "sftp_* 默认落在这个目录；原生 read/write/glob/grep 与本地 bash 不变": "sftp_* lands in this directory; the native read/write/glob/grep and the local bash are unchanged",
   "远端绝对路径，例如 /srv/app": "Absolute remote path, e.g. /srv/app",
   "远端绝对路径": "Absolute remote path",

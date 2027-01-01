@@ -4,9 +4,16 @@
  */
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve as hostResolve, sep } from "node:path";
 import {
   RemoteWorkspacePathError,
   RemoteWorkspaceStore,
+  canonicalizeHostDirectory,
+  hostDirectoryDepth,
+  hostDirectoryRelative,
+  remoteWorkspaceBindingKey,
   remoteWorkspaceDomainSpec,
   remoteWorkspaceRecordSchema,
   isRemotePathInside,
@@ -81,6 +88,41 @@ test("workspaceRelativePart maps a host path into its workspace", () => {
   assert.equal(workspaceRelativePart("/work/app", "/"), null);
 });
 
+test("canonicalizeHostDirectory resolves a spelling to the directory it names", () => {
+  assert.equal(canonicalizeHostDirectory("/work/app"), hostResolve("/work/app"), "a path that does not exist falls back to lexical resolution");
+  assert.equal(canonicalizeHostDirectory("/work/app/../app"), hostResolve("/work/app"), "a `..` segment is resolved");
+  assert.equal(canonicalizeHostDirectory(""), "", "an empty value stays empty instead of throwing");
+  assert.equal(canonicalizeHostDirectory(undefined), undefined);
+});
+
+test("hostDirectoryRelative compares canonical directories, not spellings", () => {
+  const root = mkdtempSync(join(tmpdir(), "fleet-canon-"));
+  try {
+    const real = join(root, "app");
+    mkdirSync(join(real, "sub"), { recursive: true });
+    const link = join(root, "link");
+    let linked = true;
+    try { symlinkSync(real, link, "junction"); } catch { linked = false; }
+    assert.equal(hostDirectoryRelative(real, real), "", "the root itself is an empty relative part");
+    assert.equal(hostDirectoryRelative(`${real}${sep}`, join(real, "src")), "src", "a trailing separator is tolerated");
+    assert.equal(hostDirectoryRelative(real, `${real}${sep}sub${sep}..${sep}lib`), "lib", "a `..` segment is resolved");
+    assert.equal(hostDirectoryRelative(real, join(root, "other")), null, "a sibling does not match");
+    assert.equal(hostDirectoryRelative(real, "/"), null, "a filesystem root does not match a subdirectory");
+    assert.equal(hostDirectoryDepth(join(real, "sub")), hostDirectoryDepth(real) + 1, "depth counts path segments, not characters");
+    if (linked) {
+      assert.equal(canonicalizeHostDirectory(link), canonicalizeHostDirectory(real), "a link spelling resolves to its target");
+      assert.equal(hostDirectoryRelative(real, join(link, "sub")), "sub", "a linked spelling still matches the real directory");
+    }
+    if (process.platform === "win32") {
+      assert.equal(hostDirectoryRelative(real.toUpperCase(), join(real, "sub")), "sub", "Windows compares directories case-insensitively");
+    } else {
+      assert.equal(hostDirectoryRelative(real.toUpperCase(), join(real, "sub")), null, "POSIX keeps directories case-sensitive");
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("remoteWorkspacePromptText names the root, the tools and the local caveat", () => {
   const text = remoteWorkspacePromptText({
     workspacePath: "/Users/me/work/app",
@@ -102,6 +144,25 @@ test("remoteWorkspacePromptText names the root, the tools and the local caveat",
   assert.match(text, /Do not use them/);
   assert.equal(remoteWorkspacePromptText(undefined), "");
   assert.equal(remoteWorkspacePromptText({ workspacePath: "/x" }), "");
+});
+
+test("the prompt corrects itself for a session on another execution host", () => {
+  const text = remoteWorkspacePromptText({
+    workspacePath: "/Users/me/work/app",
+    remotePath: "/srv/app",
+    resourceName: "web-prod",
+    username: "deploy",
+    host: "10.0.0.5",
+    port: 22,
+    // A member of the bound workspace that works outside its directories:
+    // there is no subdirectory to join, and the remote root is the base.
+    relative: null,
+    execHostId: "exec-1"
+  });
+  assert.match(text, /exec-1/, "the correction names the execution host");
+  assert.match(text, /does not apply here/, "the correction says the binding does not apply");
+  assert.doesNotMatch(text, /operator's machine/, "the correction never claims the native tools run on the operator's machine");
+  assert.doesNotMatch(text, /\/srv\/app\/null/, "a missing relative part never leaks into the path");
 });
 
 test("RemoteWorkspaceStore saves, lists, resolves the deepest binding and removes", async () => {
@@ -155,9 +216,45 @@ test("every persisted record parses back through the boot schema", async () => {
   await store.save({ workspacePath: "/work/app", profileId: "11111111-1111-4111-8111-111111111111", remotePath: "/srv/app/" });
   await store.save({ workspacePath: "/work/other", profileId: "22222222-2222-4222-8222-222222222222", remotePath: "/srv/other", autoConnect: true });
 
-  assert.equal(remoteWorkspaceDomainSpec.version, 1);
+  assert.equal(remoteWorkspaceDomainSpec.version, 2);
+  assert.deepEqual(remoteWorkspaceDomainSpec.compatibleVersions, [1], "version 1 rows stay readable");
   for (const [, record] of table.entries()) {
     const parsed = remoteWorkspaceRecordSchema.safeParse(record);
     assert.equal(parsed.success, true, `boot revalidation must accept ${JSON.stringify(record)}: ${JSON.stringify(parsed.error?.issues)}`);
   }
+});
+
+test("the store keys a binding by the workspace id and re-keys a legacy row", async () => {
+  const store = new RemoteWorkspaceStore(memoryTable());
+  const profileId = "11111111-1111-4111-8111-111111111111";
+  const legacy = await store.save({ workspacePath: "/work/app", profileId, remotePath: "/srv/app" });
+  assert.equal(remoteWorkspaceBindingKey(legacy), "/work/app", "a record without an id is keyed by its directory");
+
+  const migrated = await store.save({ workspaceId: "w1", workspacePath: "/work/app", profileId, remotePath: "/srv/app" });
+  assert.equal(remoteWorkspaceBindingKey(migrated), "w1", "a record with an id is keyed by it");
+  assert.equal(store.list().length, 1, "the re-key does not duplicate the row");
+  assert.equal(store.get("/work/app"), undefined, "the old path-keyed row is gone");
+  assert.equal(store.getById("w1").remotePath, "/srv/app");
+  assert.equal(store.getById("w1").createdAt, legacy.createdAt, "the re-key keeps the original creation time");
+  assert.equal(await store.remove({ workspaceId: "w1" }), true, "a binding can be removed by its id");
+  assert.equal(store.getById("w1"), undefined);
+});
+
+test("the store refuses a binding without a directory to display", async () => {
+  const store = new RemoteWorkspaceStore(memoryTable());
+  await assert.rejects(
+    store.save({ workspaceId: "w1", profileId: "11111111-1111-4111-8111-111111111111", remotePath: "/srv/app" }),
+    /workspacePath/
+  );
+});
+
+test("a version 1 record (no workspace id) still parses back", () => {
+  const parsed = remoteWorkspaceRecordSchema.safeParse({
+    workspacePath: "/work/app",
+    profileId: "11111111-1111-4111-8111-111111111111",
+    remotePath: "/srv/app",
+    createdAt: "2027-01-01T00:00:00.000Z",
+    updatedAt: "2027-01-01T00:00:00.000Z"
+  });
+  assert.equal(parsed.success, true, "a version 1 row stays readable by the version 2 schema");
 });

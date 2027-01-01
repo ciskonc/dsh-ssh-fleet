@@ -6,11 +6,14 @@
  * DSH already canonicalized, so every core facility keeps working untouched:
  * `read`/`write`/`edit` keep addressing the local filesystem, `glob`/`grep`
  * keep spawning the packaged local ripgrep, and the native bash tool keeps
- * running on the operator's machine. What the binding buys is (a) a model-
- * visible declaration that names the remote root and the tools that actually
- * reach it, and (b) workspace-relative path resolution plus an implicit
- * connection for this plugin's own SFTP tools — "file work lands on the remote
- * by default" without pretending the local filesystem is the remote one.
+ * running on the operator's machine. (On DSH 0.4 a session that selected a
+ * non-local execution host runs its file tools on THAT host instead — see
+ * {@link remoteWorkspacePromptText}; the binding does not apply to it.) What
+ * the binding buys is (a) a model-visible declaration that names the remote
+ * root and the tools that actually reach it, and (b) workspace-relative path
+ * resolution plus an implicit connection for this plugin's own SFTP tools —
+ * "file work lands on the remote by default" without pretending the local
+ * filesystem is the remote one.
  *
  * Remote paths are POSIX regardless of the host platform, so every remote path
  * helper here uses `node:path`'s posix API; only the local side uses the host
@@ -103,12 +106,15 @@ export function canonicalizeHostDirectory(input) {
 /**
  * Split a canonical absolute path into segments for prefix comparison.
  * Drive roots and POSIX roots collapse to their segments; the empty and
- * `.` segments carry no meaning.
+ * `.` segments carry no meaning. The separator follows the platform: on
+ * POSIX a backslash is an ordinary character in a directory name, so it
+ * must not split the path there.
  * @param {string} canonical - canonical absolute path.
  * @returns {string[]} path segments.
  */
 function pathSegments(canonical) {
-  return String(canonical).split(/[\\/]+/).filter((segment) => segment !== "" && segment !== ".");
+  const separator = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+  return String(canonical).split(separator).filter((segment) => segment !== "" && segment !== ".");
 }
 
 /**
@@ -125,7 +131,12 @@ export function hostDirectoryRelative(root, candidate) {
   if (typeof root !== "string" || typeof candidate !== "string" || root === "" || candidate === "") return null;
   const rootSegments = pathSegments(canonicalizeHostDirectory(root));
   const candidateSegments = pathSegments(canonicalizeHostDirectory(candidate));
-  if (rootSegments.length === 0 || candidateSegments.length < rootSegments.length) return null;
+  // The POSIX root ("/") has no segments of its own and holds every
+  // directory; on Windows a root always carries at least its drive segment.
+  if (rootSegments.length === 0) {
+    return process.platform === "win32" ? null : candidateSegments.join("/");
+  }
+  if (candidateSegments.length < rootSegments.length) return null;
   const insensitive = process.platform === "win32";
   for (let index = 0; index < rootSegments.length; index += 1) {
     const rootPart = insensitive ? rootSegments[index].toLowerCase() : rootSegments[index];
@@ -268,11 +279,15 @@ export function remoteWorkspacePromptText(fact) {
     // The session's tool calls run on a non-local execution host: the fleet
     // binding must not mislead the model into thinking native tools are local
     // or that sftp_* would reach a different server than the exec host owns.
+    // Under DSH 0.4 the file tools of such a call address the EXECUTION
+    // HOST's filesystem, and the fleet's own tools stay unbound: their path
+    // and connection pass through untouched, with no workspace root to
+    // confine them to. Every line below states that fact.
     const lines = [
       `Remote workspace (dsh-ssh-fleet): the working directory ${JSON.stringify(workspacePath)} is a workspace identity only.`,
-      `- This session's tool calls run on execution host ${JSON.stringify(fact.execHostId)}, not on the local host. The fleet binding under ${JSON.stringify(remotePath)} on ${resourceName} (${username}@${host}:${port}) does not apply here; do file work with the execution host's own tools, and keep ssh_exec / sftp_* addressing that host as usual.`,
-      `- The native read/write/edit/glob/grep tools address the local filesystem, not the execution host or this remote root. Do not report "file not found" from them as a missing file.`,
-      `- Writes under ${JSON.stringify(remotePath)} stay confined to that root; sftp_delete moves files to ~/.dsh-trash on the server and stays recoverable.`
+      `- This session's tool calls run on execution host ${JSON.stringify(fact.execHostId)}, a machine that is not the local one. The fleet binding under ${JSON.stringify(remotePath)} on ${resourceName} (${username}@${host}:${port}) does not apply here: this session stays unbound, and a binding that exists is left in place, not removed by it.`,
+      `- The native read/write/edit/glob/grep tools address the files of the execution host ${JSON.stringify(fact.execHostId)} — not the local filesystem, and not ${JSON.stringify(remotePath)}. Do not report "file not found" from them as a missing file on ${host}.`,
+      `- The fleet sftp_* tools are not bound here: they take the path and the connection as the caller gives them, without a workspace-root confinement under ${JSON.stringify(remotePath)}. Keep ssh_exec / sftp_* addressing the host the caller names.`
     ];
     return lines.join("\n");
   }
@@ -302,9 +317,21 @@ export class RemoteWorkspaceStore {
    * @returns {object[]} stored records, as written.
    */
   list() {
-    return [...this.table.entries()]
-      .map(([, record]) => ({ ...record }))
+    return this.listEntries()
+      .map((row) => row.record)
       .sort((left, right) => String(remoteWorkspaceBindingKey(left) ?? "").localeCompare(String(remoteWorkspaceBindingKey(right) ?? "")));
+  }
+
+  /**
+   * Every binding with the row key it is stored under. The key is the row's
+   * identity: the stable workspace id, or the canonical host directory of a
+   * legacy record. Read-only snapshot, never live rows.
+   * @returns {{key: string, record: object}[]} rows, ordered by key.
+   */
+  listEntries() {
+    return [...this.table.entries()]
+      .map(([key, record]) => ({ key, record: { ...record } }))
+      .sort((left, right) => String(left.key).localeCompare(String(right.key)));
   }
 
   /**
@@ -351,6 +378,9 @@ export class RemoteWorkspaceStore {
    * @param {object} input - validated request fields.
    * @param {string} [input.workspaceId] - stable DSH 0.4 workspace id (row key).
    * @param {string} [input.workspacePath] - main host directory at save time.
+   * @param {string} [input.replacesKey] - another row key this save retires:
+   *   the legacy path-keyed row of the same workspace. Its creation time
+   *   carries over when the row being written is new.
    * @returns {Promise<object>} the stored record.
    */
   async save(input) {
@@ -363,7 +393,15 @@ export class RemoteWorkspaceStore {
       throw new Error("remote workspace binding needs a workspacePath");
     }
     const now = new Date().toISOString();
-    const previous = this.table.get(key) ?? (typeof input.workspacePath === "string" && input.workspacePath !== key ? this.table.get(input.workspacePath) : undefined);
+    // The row this save replaces: the same workspace under another key (the
+    // legacy path-keyed row). Its creation time carries into the new row, so
+    // re-keying a binding never restarts its age.
+    const replaced = typeof input.replacesKey === "string" && input.replacesKey !== "" && input.replacesKey !== key
+      ? this.table.get(input.replacesKey)
+      : undefined;
+    const previous = this.table.get(key)
+      ?? replaced
+      ?? (typeof input.workspacePath === "string" && input.workspacePath !== key ? this.table.get(input.workspacePath) : undefined);
     const record = {
       ...(typeof input.workspaceId === "string" && input.workspaceId !== "" ? { workspaceId: input.workspaceId } : {}),
       ...(typeof input.workspacePath === "string" && input.workspacePath !== "" ? { workspacePath: input.workspacePath } : {}),
@@ -378,13 +416,75 @@ export class RemoteWorkspaceStore {
     if (typeof input.workspacePath === "string" && input.workspacePath !== key && this.table.get(input.workspacePath) !== undefined) {
       await this.table.delete(input.workspacePath);
     }
+    // The row this save explicitly replaces goes too, so one workspace never
+    // holds two bindings.
+    if (replaced !== undefined) await this.table.delete(input.replacesKey);
     return record;
+  }
+
+  /**
+   * Move one workspace's legacy binding onto its stable workspace id.
+   *
+   * A move, never a write: when a row already exists under that id it WINS
+   * — its data and its creation time stay untouched — and every legacy row
+   * of that workspace is retired by its OWN key. When no id row exists yet,
+   * the legacy data is carried over and keeps its original creation time.
+   * Either way the workspace ends up with exactly one row: a re-bound
+   * workspace is never silently reverted by a stale row, and an unbound one
+   * never comes back from the dead.
+   *
+   * @param {string} workspaceId - the stable DSH 0.4 workspace id (the new row key).
+   * @param {string} workspacePath - the workspace's main directory right now.
+   * @param {{key: string, record: object}[]} legacyRows - the legacy rows that
+   *   claim this workspace, as `{ key, record }` pairs.
+   * @returns {Promise<object|undefined>} the id-keyed record after the move.
+   */
+  async migrateToWorkspaceId(workspaceId, workspacePath, legacyRows) {
+    if (typeof workspaceId !== "string" || workspaceId === "") return undefined;
+    const rows = (Array.isArray(legacyRows) ? legacyRows : [])
+      .filter((row) => typeof row?.key === "string" && row.key !== "");
+    if (rows.length === 0) return this.getById(workspaceId);
+    let record = this.getById(workspaceId);
+    if (record === undefined) {
+      // The row keyed by the workspace's current main directory speaks for
+      // the workspace today; any other spelling is a stale snapshot of it.
+      const winner = rows.find((row) => row.key === workspacePath)
+        ?? rows.find((row) => row.record?.workspacePath === workspacePath)
+        ?? rows[0];
+      const legacy = winner?.record ?? {};
+      // A row the boot schema would reject stays where it is: the migration
+      // must not abort the domain over one broken row.
+      if (typeof legacy.profileId !== "string" || legacy.profileId === ""
+        || typeof legacy.remotePath !== "string" || legacy.remotePath === "") return undefined;
+      const now = new Date().toISOString();
+      record = {
+        workspaceId,
+        workspacePath: typeof workspacePath === "string" && workspacePath !== "" ? workspacePath : legacy.workspacePath,
+        profileId: legacy.profileId,
+        remotePath: legacy.remotePath,
+        autoConnect: legacy.autoConnect === true,
+        // The move is not an edit: the binding keeps the time it was made at.
+        createdAt: legacy.createdAt ?? now,
+        updatedAt: legacy.updatedAt ?? now
+      };
+      await this.table.put(workspaceId, record);
+    }
+    for (const row of rows) {
+      if (row.key === workspaceId) continue;
+      if (this.table.get(row.key) !== undefined) await this.table.delete(row.key);
+    }
+    return { ...record };
   }
 
   /**
    * Drop one binding. Unknown keys are an idempotent no-op. Accepts a row
    * key, a bare `workspacePath`, or a binding-like object carrying either
    * `workspaceId` or `workspacePath` (id wins when both are present).
+   *
+   * A request that names the workspace by its DIRECTORY also reaches a row
+   * the redesign re-keyed to the workspace id: the shape an old client
+   * sends. Every row that stores that directory goes, so no leftover row can
+   * bring the binding back.
    * @param {string|object} input - row key or binding identity fields.
    * @returns {Promise<boolean>} whether a row was removed.
    */
@@ -397,8 +497,41 @@ export class RemoteWorkspaceStore {
       else if (typeof input.workspacePath === "string" && this.table.get(input.workspacePath) !== undefined) key = input.workspacePath;
       else key = input.workspaceId ?? input.workspacePath;
     }
-    if (typeof key !== "string" || this.table.get(key) === undefined) return false;
+    if (typeof key !== "string" || this.table.get(key) === undefined) {
+      const directory = typeof input === "string"
+        ? input
+        : (input !== null && typeof input === "object" && typeof input.workspacePath === "string" ? input.workspacePath : undefined);
+      const keys = directory === undefined ? [] : this.keysForStoredPath(directory);
+      if (keys.length === 0) return false;
+      for (const stored of keys) await this.table.delete(stored);
+      return true;
+    }
     await this.table.delete(key);
     return true;
+  }
+
+  /**
+   * The row keys of every binding that stores `directory` as its workspace
+   * directory. The id row stores the main directory it was saved for, so a
+   * request naming that directory reaches a row that is keyed by the
+   * workspace id.
+   * @param {string} directory - host directory.
+   * @returns {string[]} row keys, in key order.
+   */
+  keysForStoredPath(directory) {
+    if (typeof directory !== "string" || directory === "") return [];
+    const exact = [];
+    const loose = [];
+    const canonical = canonicalizeHostDirectory(directory);
+    for (const row of this.listEntries()) {
+      const stored = row.record?.workspacePath;
+      if (typeof stored !== "string" || stored === "") continue;
+      if (stored === directory) {
+        exact.push(row.key);
+        continue;
+      }
+      if (canonicalizeHostDirectory(stored) === canonical) loose.push(row.key);
+    }
+    return exact.length > 0 ? exact : loose;
   }
 }

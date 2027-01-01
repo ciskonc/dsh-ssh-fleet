@@ -1876,6 +1876,76 @@ export default class SshOpsService extends TypertRemoteService {
   }
 
   /**
+   * Move legacy path-keyed bindings onto their stable workspace id.
+   *
+   * A legacy row names a DIRECTORY; a 0.4 workspace has an id and may own
+   * several directories, so a directory-keyed row cannot follow a workspace
+   * whose main directory moved. Re-keying it keeps the binding attached to
+   * the workspace it was made for.
+   *
+   * The move never overwrites a binding the operator already owns: a row
+   * that exists under the workspace id WINS (its data and its creation time
+   * stay untouched) and the legacy rows are retired by their OWN key. When
+   * no id row exists, the legacy data is carried over with its original
+   * creation time. Either way the workspace ends up with exactly one row,
+   * so a re-bind is not silently reverted by a stale row and an unbind is
+   * not silently undone by the next list.
+   *
+   * @param {object} registry - DSH's workspace registry.
+   * @returns {Promise<void>} resolves when every legacy row was handled.
+   */
+  async migrateLegacyRemoteWorkspaces(registry) {
+    if (this.remoteWorkspaces === null || registry === undefined || registry === null) return;
+    const legacyRows = this.remoteWorkspaces.listEntries().filter((row) => {
+      const id = row.record?.workspaceId;
+      return typeof id !== "string" || id === "";
+    });
+    if (legacyRows.length === 0) return;
+    // Group the legacy rows by the workspace they name: one workspace keeps
+    // one binding, so its rows converge onto a single id row.
+    const groups = new Map();
+    for (const row of legacyRows) {
+      const path = row.record?.workspacePath;
+      if (typeof path !== "string" || path === "") continue;
+      let workspace;
+      try { workspace = await resolveWorkspaceByDirectory(registry, path); } catch { continue; }
+      const id = workspaceIdOf(workspace);
+      if (id === undefined) continue;
+      const group = groups.get(id);
+      if (group === undefined) groups.set(id, [row]);
+      else group.push(row);
+    }
+    for (const [id, rows] of groups) {
+      let workspace;
+      try { workspace = registry.get?.(id); } catch { workspace = undefined; }
+      const main = workspace !== undefined ? workspaceMainDirectory(workspace, registry) : undefined;
+      await this.remoteWorkspaces.migrateToWorkspaceId(id, main ?? rows[0].record.workspacePath, rows);
+    }
+  }
+
+  /**
+   * The row key of the legacy path-keyed binding of one workspace, if the
+   * store still holds one. A save that re-keys the workspace retires that
+   * row, so one workspace never shows two bindings.
+   * @param {string} workspaceId - stable DSH 0.4 workspace id.
+   * @param {object} registry - DSH's workspace registry.
+   * @returns {Promise<string|undefined>} the row key to retire.
+   */
+  async legacyRemoteWorkspaceKey(workspaceId, registry) {
+    if (typeof workspaceId !== "string" || workspaceId === "") return undefined;
+    for (const row of this.remoteWorkspaces.listEntries()) {
+      const id = row.record?.workspaceId;
+      if (typeof id === "string" && id !== "") continue;
+      const path = row.record?.workspacePath;
+      if (typeof path !== "string" || path === "") continue;
+      let workspace;
+      try { workspace = await resolveWorkspaceByDirectory(registry, path); } catch { continue; }
+      if (workspaceIdOf(workspace) === workspaceId) return row.key;
+    }
+    return undefined;
+  }
+
+  /**
    * Bindings the operator may edit, plus the workspace and resource choices to
    * bind them to. Workspace candidates come from DSH's own registry, so the
    * browser never guesses a canonical path.
@@ -1885,6 +1955,9 @@ export default class SshOpsService extends TypertRemoteService {
     try {
       let registry;
       try { registry = this.ctx.get("workspaceRegistry"); } catch { registry = undefined; }
+      // Legacy rows are re-keyed onto their workspace id before the panel
+      // reads the store, so one workspace is never listed twice.
+      if (registry !== undefined) await this.migrateLegacyRemoteWorkspaces(registry);
       // W2: only a live connection counts as connected here.
       const connectedProfileIds = new Set([...this.connections.values()]
         .filter((connection) => connection.dead !== true && connection.closing !== true)
@@ -1893,27 +1966,8 @@ export default class SshOpsService extends TypertRemoteService {
       for (const record of this.remoteWorkspaces.list()) {
         const profile = this.requireProfileTable().get(record.profileId);
         let workspacePath = record.workspacePath ?? "";
-        let workspaceId = typeof record.workspaceId === "string" && record.workspaceId !== "" ? record.workspaceId : undefined;
-        // Lazy migration: a legacy path-keyed record that resolves to a
-        // 0.4 workspace is re-keyed by id, so future main-directory moves
-        // and resource reorders cannot orphan it. Dual-mode matching makes
-        // this invisible to sessions either way.
-        if (workspaceId === undefined && workspacePath !== "" && registry !== undefined) {
-          try {
-            const workspace = await resolveWorkspaceByDirectory(registry, workspacePath);
-            if (workspace !== undefined && typeof workspace.id === "string" && workspace.id !== "") {
-              const migrated = await this.remoteWorkspaces.save({
-                workspaceId: workspace.id,
-                workspacePath: workspaceMainDirectory(workspace, registry) ?? workspacePath,
-                profileId: record.profileId,
-                remotePath: record.remotePath,
-                autoConnect: record.autoConnect === true
-              });
-              workspaceId = migrated.workspaceId;
-              workspacePath = migrated.workspacePath ?? workspacePath;
-            }
-          } catch {}
-        } else if (workspaceId !== undefined && registry !== undefined) {
+        const workspaceId = typeof record.workspaceId === "string" && record.workspaceId !== "" ? record.workspaceId : undefined;
+        if (workspaceId !== undefined && registry !== undefined) {
           // Refresh the human-readable main directory from the registry;
           // the stored snapshot may be stale after a move or reorder.
           try {
@@ -2004,9 +2058,14 @@ export default class SshOpsService extends TypertRemoteService {
       } catch (error) {
         return { ok: false, error: fail(REMOTE_WORKSPACE_OUTSIDE, error.message) };
       }
+      // One workspace holds one binding: a save that re-keys it retires the
+      // legacy path-keyed row it replaces, and that row's creation time
+      // carries over into the new one.
+      const replacesKey = workspaceId !== undefined ? await this.legacyRemoteWorkspaceKey(workspaceId, registry) : undefined;
       const record = await this.remoteWorkspaces.save({
         ...(workspaceId !== undefined ? { workspaceId } : {}),
         ...(typeof targetDirectory === "string" && targetDirectory !== "" ? { workspacePath: targetDirectory } : {}),
+        ...(replacesKey !== undefined ? { replacesKey } : {}),
         profileId: request.profileId,
         remotePath,
         autoConnect: request.autoConnect === true
@@ -2034,11 +2093,49 @@ export default class SshOpsService extends TypertRemoteService {
   async remoteWorkspaceDelete(request) {
     if (this.remoteWorkspaces === null) return { ok: false, error: fail("storage-not-ready", t("远程工作区存储尚未就绪")) };
     try {
-      const removed = await this.remoteWorkspaces.remove(request);
+      let registry;
+      try { registry = this.ctx.get("workspaceRegistry"); } catch { registry = undefined; }
+      // A workspace can still carry a legacy path-keyed row next to its id
+      // row. Converge the rows first: removing only the id row would let the
+      // leftover migrate back and the binding would come back from the dead.
+      if (registry !== undefined) await this.migrateLegacyRemoteWorkspaces(registry);
+      const removed = await this.removeRemoteWorkspaceBinding(request, registry);
       return { ok: true, value: { removed } };
     } catch (error) {
       return { ok: false, error: fail("remote-workspace-delete-failed", error.message) };
     }
+  }
+
+  /**
+   * Remove the binding one request names.
+   *
+   * The request names a workspace either by its id or by the directory it
+   * lives in (the shape an old client sends). A directory is resolved
+   * through the registry to the workspace id, so an old client can unbind a
+   * binding the redesign re-keyed; the id row and every row that stores that
+   * directory go together, so no leftover row brings the binding back.
+   * @param {object} request - delete request.
+   * @param {object|undefined} registry - DSH's workspace registry.
+   * @returns {Promise<boolean>} whether a row was removed.
+   */
+  async removeRemoteWorkspaceBinding(request, registry) {
+    const id = typeof request?.workspaceId === "string" && request.workspaceId !== "" ? request.workspaceId : undefined;
+    if (id !== undefined && this.remoteWorkspaces.getById(id) !== undefined) {
+      return this.remoteWorkspaces.remove({ workspaceId: id });
+    }
+    const directory = typeof request?.workspacePath === "string" && request.workspacePath !== "" ? request.workspacePath : undefined;
+    if (directory === undefined) return this.remoteWorkspaces.remove(request);
+    // The workspace was re-keyed: resolve the directory to its id.
+    if (registry !== undefined) {
+      let workspace;
+      try { workspace = await resolveWorkspaceByDirectory(registry, directory); } catch { workspace = undefined; }
+      const workspaceId = workspaceIdOf(workspace);
+      if (workspaceId !== undefined && this.remoteWorkspaces.getById(workspaceId) !== undefined) {
+        return this.remoteWorkspaces.remove({ workspaceId });
+      }
+    }
+    // A row keyed by the directory itself, or one that only stores it.
+    return this.remoteWorkspaces.remove({ workspacePath: directory });
   }
 
   // ── Remote methods ─────────────────────────────────────────────────────────

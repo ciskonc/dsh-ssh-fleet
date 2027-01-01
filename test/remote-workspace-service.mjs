@@ -24,11 +24,24 @@ function memoryTable() {
   return { get: (k) => rows.get(k), put: async (k, v) => { rows.set(k, v); }, delete: async (k) => { rows.delete(k); }, entries: () => rows.entries() };
 }
 
+/** A table that counts writes, so a test can see a repeated write. */
+function countingTable() {
+  const rows = new Map();
+  const calls = { put: 0, delete: 0 };
+  return {
+    calls,
+    get: (k) => rows.get(k),
+    put: async (k, v) => { calls.put += 1; rows.set(k, v); },
+    delete: async (k) => { calls.delete += 1; rows.delete(k); },
+    entries: () => rows.entries()
+  };
+}
+
 function connection(id, profileId, overrides = {}) {
   return { connectionId: id, profileId, host: "10.0.0.5", port: 22, username: "deploy", dead: false, closing: false, connecting: false, sessions: new Set(["s1"]), ...overrides };
 }
 
-function makeService({ agentAutoConnect = true, connections = [] } = {}) {
+function makeService({ agentAutoConnect = true, connections = [], table } = {}) {
   const service = Object.create(SshOpsService.prototype);
   service.connections = new Map(connections);
   service.activeConnectionId = null;
@@ -39,7 +52,7 @@ function makeService({ agentAutoConnect = true, connections = [] } = {}) {
     get: (id) => PROFILES.find((profile) => profile.profileId === id),
     entries: () => PROFILES.map((profile) => [profile.profileId, profile])[Symbol.iterator]()
   };
-  service.remoteWorkspaces = new RemoteWorkspaceStore(memoryTable());
+  service.remoteWorkspaces = new RemoteWorkspaceStore(table ?? memoryTable());
   service.remoteRealpaths = new Map([["/srv/app", "/srv/app"]]);
   service.requireSftp = async () => ({
     ok: true,
@@ -613,6 +626,128 @@ function withDirectory(service, fallback) {
   assert.equal(listed.value.bindings[0].workspaceId, "w1", "a legacy record is re-keyed by the workspace id");
   assert.equal(service.remoteWorkspaces.getById("w1")?.remotePath, "/srv/app", "the binding survives the re-key");
   assert.equal(service.remoteWorkspaces.get("/Users/me/work/app"), undefined, "the old path-keyed row is gone");
+}
+
+// ── a legacy row whose path is no longer the main directory ──────────────
+{
+  // The workspace owns two directories; the main one is what the id row
+  // stores, the other one is where the legacy record was written.
+  const environments = new Map([["e1", { id: "e1", resources: [
+    { kind: "dir", path: "/Users/me/work/app" },
+    { kind: "dir", path: "/Users/me/work/old-app" }
+  ] }]]);
+  const workspaces = [{ id: "w1", defaultEnvironmentId: "e1", title: "app" }];
+  const service = withRegistry(makeService(), registry04(workspaces, environments), "/Users/me/work/app");
+  const legacy = await service.remoteWorkspaces.save({ workspacePath: "/Users/me/work/old-app", profileId: PROFILE_ID, remotePath: "/srv/app" });
+  assert.equal(service.remoteWorkspaces.getById("w1"), undefined);
+
+  const listed = await service.remoteWorkspaceList();
+  assert.equal(listed.value.bindings.length, 1, "the workspace is listed once");
+  assert.equal(listed.value.bindings[0].workspaceId, "w1", "the legacy record is re-keyed by the workspace id");
+  assert.equal(service.remoteWorkspaces.list().length, 1, "the store holds one row for the workspace");
+  assert.equal(service.remoteWorkspaces.get("/Users/me/work/old-app"), undefined, "the legacy row is retired by its own key");
+  const migrated = service.remoteWorkspaces.getById("w1");
+  assert.equal(migrated.createdAt, legacy.createdAt, "the move keeps the original creation time");
+  assert.equal(migrated.remotePath, "/srv/app", "the binding survives the move");
+}
+
+// ── a stale legacy row never overwrites the binding that owns the id ─────
+{
+  const environments = new Map([["e1", { id: "e1", resources: [
+    { kind: "dir", path: "/Users/me/work/app" },
+    { kind: "dir", path: "/Users/me/work/old-app" }
+  ] }]]);
+  const workspaces = [{ id: "w1", defaultEnvironmentId: "e1", title: "app" }];
+  const service = withRegistry(makeService(), registry04(workspaces, environments), "/Users/me/work/app");
+  const bound = await service.remoteWorkspaces.save({ workspaceId: "w1", workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/new" });
+  await service.remoteWorkspaces.save({ workspacePath: "/Users/me/work/old-app", profileId: OTHER_ID, remotePath: "/srv/old" });
+
+  const listed = await service.remoteWorkspaceList();
+  assert.equal(listed.value.bindings.length, 1, "one workspace is listed once");
+  assert.equal(listed.value.bindings[0].remotePath, "/srv/new", "the stale row does not revert the binding");
+  assert.equal(listed.value.bindings[0].profileId, PROFILE_ID, "the stale row does not change the bound resource");
+  assert.equal(service.remoteWorkspaces.list().length, 1, "the stale row is retired");
+  assert.equal(service.remoteWorkspaces.getById("w1").createdAt, bound.createdAt, "the id row keeps its own creation time");
+}
+
+// ── a re-bound workspace keeps its new binding ───────────────────────────
+{
+  const environments = new Map([["e1", { id: "e1", resources: [
+    { kind: "dir", path: "/Users/me/work/app" },
+    { kind: "dir", path: "/Users/me/work/old-app" }
+  ] }]]);
+  const workspaces = [{ id: "w1", defaultEnvironmentId: "e1", title: "app" }];
+  const service = withRegistry(makeService(), registry04(workspaces, environments), "/Users/me/work/app");
+  await service.remoteWorkspaces.save({ workspaceId: "w1", workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/first" });
+  const rebound = await service.remoteWorkspaceSave({ workspaceId: "w1", workspacePath: "/Users/me/work/app", profileId: OTHER_ID, remotePath: "/srv/second" });
+  assert.equal(rebound.ok, true, "the workspace is re-bound on another resource");
+  // An old client writes a stale path-keyed row for the same workspace.
+  await service.remoteWorkspaces.save({ workspacePath: "/Users/me/work/old-app", profileId: PROFILE_ID, remotePath: "/srv/old" });
+
+  const listed = await service.remoteWorkspaceList();
+  assert.equal(listed.value.bindings.length, 1, "the workspace is listed once");
+  assert.equal(listed.value.bindings[0].remotePath, "/srv/second", "the stale row does not revert the re-bind");
+  assert.equal(listed.value.bindings[0].profileId, OTHER_ID, "the re-bound resource survives");
+  assert.equal(service.remoteWorkspaces.list().length, 1, "the stale row is retired by the list");
+}
+
+// ── an unbound workspace does not come back ──────────────────────────────
+{
+  const environments = new Map([["e1", { id: "e1", resources: [
+    { kind: "dir", path: "/Users/me/work/app" },
+    { kind: "dir", path: "/Users/me/work/old-app" }
+  ] }]]);
+  const workspaces = [{ id: "w1", defaultEnvironmentId: "e1", title: "app" }];
+  const service = withRegistry(makeService(), registry04(workspaces, environments), "/Users/me/work/app");
+  await service.remoteWorkspaces.save({ workspaceId: "w1", workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/app" });
+  await service.remoteWorkspaces.save({ workspacePath: "/Users/me/work/old-app", profileId: PROFILE_ID, remotePath: "/srv/old" });
+
+  const removed = await service.remoteWorkspaceDelete({ workspaceId: "w1", workspacePath: "/Users/me/work/app" });
+  assert.equal(removed.ok, true);
+  assert.equal(removed.value.removed, true, "the binding is unbound");
+  const listed = await service.remoteWorkspaceList();
+  assert.equal(listed.value.bindings.length, 0, "the binding does not come back from the dead");
+  assert.equal(service.remoteWorkspaces.list().length, 0, "no row is left behind");
+}
+
+// ── an old client's path-only request unbinds a re-keyed row ─────────────
+{
+  const environments = new Map([["e1", { id: "e1", resources: [{ kind: "dir", path: "/Users/me/work/app" }] }]]);
+  const workspaces = [{ id: "w1", defaultEnvironmentId: "e1", title: "app" }];
+  const service = withRegistry(makeService(), registry04(workspaces, environments), "/Users/me/work/app");
+  await service.remoteWorkspaceSave({ workspaceId: "w1", workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/app" });
+  assert.equal(service.remoteWorkspaces.get("/Users/me/work/app"), undefined, "the row is keyed by the workspace id");
+
+  const removed = await service.remoteWorkspaceDelete({ workspacePath: "/Users/me/work/app" });
+  assert.equal(removed.ok, true);
+  assert.equal(removed.value.removed, true, "the path-only request of an old client still unbinds");
+  assert.equal(service.remoteWorkspaces.getById("w1"), undefined, "the id row is gone");
+}
+
+// ── listing twice does not write twice ──────────────────────────────────
+{
+  const table = countingTable();
+  const environments = new Map([["e1", { id: "e1", resources: [
+    { kind: "dir", path: "/Users/me/work/app" },
+    { kind: "dir", path: "/Users/me/work/old-app" }
+  ] }]]);
+  const workspaces = [{ id: "w1", defaultEnvironmentId: "e1", title: "app" }];
+  const service = withRegistry(makeService({ table }), registry04(workspaces, environments), "/Users/me/work/app");
+  await service.remoteWorkspaces.save({ workspacePath: "/Users/me/work/old-app", profileId: PROFILE_ID, remotePath: "/srv/app" });
+  const before = table.calls.put;
+
+  const first = await service.remoteWorkspaceList();
+  const afterFirst = table.calls.put;
+  assert.equal(afterFirst - before, 1, "the migration writes the id row exactly once");
+  assert.equal(first.value.bindings.length, 1);
+  assert.equal(first.value.bindings[0].workspaceId, "w1");
+  const createdAt = service.remoteWorkspaces.getById("w1").createdAt;
+
+  const second = await service.remoteWorkspaceList();
+  assert.equal(table.calls.put - afterFirst, 0, "a second list writes nothing");
+  assert.equal(second.value.bindings.length, 1, "the workspace is still listed once");
+  assert.equal(service.remoteWorkspaces.list().length, 1, "no duplicate row");
+  assert.equal(service.remoteWorkspaces.getById("w1").createdAt, createdAt, "the row keeps its creation time");
 }
 
 // ── a record that resolves to no workspace keeps working ─────────────────

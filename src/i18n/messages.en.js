@@ -1149,11 +1149,16 @@ export const en = {
   // ── v0.7.7 orthogonal state model: tab-state legend + server-tab ARIA ──
   "标签状态图例": "Tab state legend",
   "归属：蓝 = 本对话建立，灰（带 ↗ 角标）= 其他对话建立，无标记 = 无主": "Ownership: blue = this conversation, grey (with ↗ badge) = another conversation, none = unowned",
-  "激活：底部横线 = 你正在查看的标签": "Selected: the bottom line marks the tab you are viewing",
+  "激活：底部粗横线 = 你正在查看的标签，整条标签可点击选中": "Selected: the thick bottom line marks the tab you are viewing; click anywhere on the tab to select it",
   "活跃：顶部横线 = Agent 正在操作此连接（需宿主 ≥0.7.6）": "Active: the top line means an agent is operating this connection (host ≥0.7.6)",
   "跨栏：虚线边 = 其他对话的连接，不可在本栏断开；可点击在此栏打开、可设默认、中键仅隐藏": "Cross-pane: the dashed edge is another conversation's connection; it cannot be disconnected from this pane, but you can open it here, set it as default, or middle-click to hide",
   "服务器标签": "Server tabs",
   "，Agent 正在操作": ", an agent is operating",
+  // ── v0.9.1: tab marks made unambiguous (whole tab clickable, one selection
+  // rule for every tone, and the panel's own one-line key to the two marks) ──
+  "，正在查看": ", the one you are viewing",
+  "底色＝归属：蓝＝本对话建立，灰＝其他对话建立；下划线＝你正在查看的这一条（下方显示它的终端）": "Fill = ownership: blue = opened by this conversation, grey = opened by another; the underline = the tab you are viewing (its terminal is shown below)",
+  "蓝底＝本对话建立 · 下划线＝正在查看这一条": "Blue fill = opened by this conversation · underline = the tab you are viewing",
   // ── v0.8.0 step 3a: ownership transfer / keep / reclaim ──
   "转交连接拥有权": "Transfer connection ownership",
   "选择要接收该连接拥有权的对话。转交后该对话成为连接的拥有者；若它正在借用此连接，其借用许可将自动并入拥有权。无主连接（操作者自建）也可以转交。": "Choose the conversation that receives this connection's ownership. After the transfer it becomes the owner; if it is currently borrowing this connection, the borrow grant is folded into the ownership. Unowned (operator-created) connections can be transferred too.",

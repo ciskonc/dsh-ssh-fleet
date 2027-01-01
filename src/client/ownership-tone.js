@@ -58,30 +58,71 @@ const OWN_BG = blue(600, "#2563eb");
  *     none  — the NEUTRAL line below (v0.7.7: a per-theme variable, was
  *             hard-coded #ffffff — invisible on the light theme at 1.13:1).
  * The two marks stack: own + active = blue fill AND top line; other + active
- * = grey fill AND top line. The selected tab keeps the native active rule
- * (bottom underline) plus a faint brightening, on top of whichever fill.
+ * = grey fill AND top line. The selected tab keeps the active rule (the
+ * bottom underline) plus a faint brightening, on top of whichever fill.
  *
  * v0.7.7 (orthogonal state model): ownership→fill, selection→bottom rule,
  * agent-active→top line and membership→edge style each own exactly one
  * primary channel; every indicator's contrast against its physical neighbour
  * is asserted in test/ownership-tone.mjs (WCAG 1.4.11, ≥3:1 non-text).
+ *
+ * v0.9.1 (selection rule): the bottom underline stopped being a per-tone
+ * colour. It used to be re-written on an "own" tab (a pale blue, see the old
+ * `line` key), so the SELECTED tab looked like a plain highlight and the two
+ * axes were hard to tell apart. Now ONE rule marks the selected tab on every
+ * tab — the selection axis has exactly one appearance, and the ownership
+ * axis keeps the fill alone. The `line` key is gone with it; the colour
+ * lives in SELECTION_LINE below.
+ *
+ * v0.9.1 (the recede): an UNSELECTED own tab wears `dimBg` — its deep blue
+ * stepped back toward the panel, so the selected tab's blue reads brighter
+ * than the others. The ink and the badge are NOT dimmed, so every text
+ * contrast is unchanged or better. "other" has no counterpart: its grey fill
+ * is quiet already, and in the light theme the white ink on that grey has no
+ * headroom (4.83:1) — any veil worth the name would drop it under 4.5:1.
  */
 export const OWNER_THEME = Object.freeze({
   dark: {
-    own: { bg: OWN_BG, fg: "#ffffff", line: blue(300, "#93c5fd"), border: OWN_BG, badgeBg: "#ffffff", badgeFg: OWN_BG, activeLine: "#ffffff" },
+    // v0.9.1: dimBg = the own fill as it reads while the tab is NOT the
+    // selected one — the deep blue stepped back 10% toward the panel, so the
+    // selected tab's blue reads brighter than the others. The ink and the
+    // badge are untouched: only the loud fill moves, so no text contrast
+    // changes for the worse (the white ink even gains: 5.17:1 → 5.86:1).
+    own: { bg: OWN_BG, dimBg: "#225bd6", fg: "#ffffff", border: OWN_BG, badgeBg: "#ffffff", badgeFg: OWN_BG, activeLine: "#ffffff" },
     // v0.7.7 grey-500 set (was #374151/#d1d5db/#4b5563/#4b5563/#d1d5db/#93c5fd;
     // the old fill stood only 1.79:1 off the dark panel). Plan §4.1/§5.3.
     other: { bg: "#6b7280", fg: "#ffffff", border: "#9ca3af", badgeBg: "#f3f4f6", badgeFg: "#374151", activeLine: "#ffffff" },
     panel: { bg: "#101418", tab: "#1a1f26" }
   },
   light: {
-    own: { bg: OWN_BG, fg: "#ffffff", line: blue(800, "#1e40af"), border: OWN_BG, badgeBg: "#ffffff", badgeFg: OWN_BG, activeLine: "#ffffff" },
+    // v0.9.1: the same recede in the light theme, 7% toward the panel — the
+    // white ink on the own blue has less headroom here (5.17:1), so the step
+    // is smaller: 4.60:1 on the ink, 4.33:1 off the panel.
+    own: { bg: OWN_BG, dimBg: "#336dec", fg: "#ffffff", border: OWN_BG, badgeBg: "#ffffff", badgeFg: OWN_BG, activeLine: "#ffffff" },
     // v0.7.7 grey-500 set (was #e5e7eb/#1f2937/#d1d5db/#d1d5db/#374151/#111827;
     // the old fill stood only 1.17:1 off the light panel). Plan §4.1/§5.3.
     other: { bg: "#6b7280", fg: "#ffffff", border: "#4b5563", badgeBg: "#f3f4f6", badgeFg: "#374151", activeLine: "#111827" },
     panel: { bg: "#f7f8fa", tab: "#eef1f5" }
   }
 });
+
+/**
+ * v0.9.1: the SELECTION rule — the bright line under the tab the operator is
+ * looking at. One colour for every tab, on purpose: the selection axis must
+ * look the same whether the tab is own (blue), other (grey) or neutral, so
+ * "which one am I looking at" never has to be read off a per-tone hue.
+ *
+ * The rule is painted OVER the tab's own background — the fill it may sit on
+ * is the own blue, the other grey or the panel colour — so the colour has to
+ * clear ≥3:1 against ALL THREE, not just against the panel:
+ *   dark theme  — white: 5.20:1 off the own blue, 4.83:1 off the other grey,
+ *                 16.56:1 off the panel.
+ *   light theme — #111827: 3.43:1 off the own blue, 3.67:1 off the other
+ *                 grey, 16.69:1 off the light panel.
+ * (all asserted in test/ownership-tone.mjs). Written to the document as
+ * `--dsh-ssh-fleet-select-line` by applyWorkspaceTheme.
+ */
+export const SELECTION_LINE = Object.freeze({ dark: "#ffffff", light: "#111827" });
 
 /**
  * v0.7.7 neutral top line: the 2px active line a NO-TONE tab draws (PANEL_CSS
@@ -95,10 +136,14 @@ export const NEUTRAL_LINE = Object.freeze({ dark: "#ffffff", light: "#2563eb" })
 
 /**
  * Keys of the `own` entry; the panel reads exactly these as CSS variables.
- * `other` names the subset it carries (everything but `line`, whose bottom
- * rule stays the native accent when an "other" tab is selected).
+ * `other` names the subset it carries. Neither tone carries a bottom-rule
+ * colour since v0.9.1 — the selection rule is tone-independent (see
+ * SELECTION_LINE), so the fill is the only thing a tone paints.
+ * `dimBg` is the own tone's fill as it reads while the tab is NOT selected
+ * (the recede); `other` has no counterpart on purpose — see the note on the
+ * `other` entry.
  */
-export const TONE_KEYS = Object.freeze(["bg", "fg", "line", "border", "badgeBg", "badgeFg", "activeLine"]);
+export const TONE_KEYS = Object.freeze(["bg", "dimBg", "fg", "border", "badgeBg", "badgeFg", "activeLine"]);
 
 /** The literal `#rrggbb` a `var(--…, #hex)` value falls back to. */
 export function fallbackHex(value) {

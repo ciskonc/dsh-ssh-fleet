@@ -222,7 +222,9 @@ try {
       const { row } = await mount({ conn: base, tone: "own", ownerAction: "jump" });
       assert.ok(row.classList.contains("dsh-ssh-fleet-tab") && row.classList.contains("dsh-ssh-fleet-tab-own"), "own tab carries the own class");
       assert.equal(row.getAttribute("data-dsh-ssh-fleet-owner-tone"), "own");
-      assert.match(styleText(row), /--dsh-ssh-fleet-own-bg/, "the fill is the theme variable, never a literal");
+      // v0.9.1: an unselected own tab wears the stepped-back blue — both are
+      // theme variables, never a literal.
+      assert.match(styleText(row), /background: var\(--dsh-ssh-fleet-own-(?:dim-)?bg\)/, "the fill is the theme variable, never a literal");
       const badge = row.querySelector("[data-dsh-ssh-fleet-agent-owner='agent-00000001']");
       assert.equal(badge.tagName, "SPAN", "the own badge stays an image — its conversation is the one being looked at");
       assert.equal(badge.getAttribute("role"), "img");
@@ -314,18 +316,21 @@ try {
       const { row } = await mount({ conn: base, tone: "own", ownerAction: "jump", isActive: true });
       assert.ok(row.classList.contains("dsh-ssh-fleet-tab-active"));
       assert.match(styleText(row), /--dsh-ssh-fleet-own-bg/, "the active own tab keeps its deep-blue fill");
-      assert.match(styleText(row), /--dsh-ssh-fleet-own-line/, "and swaps only the active rule");
+      // v0.9.1: the rule is no longer re-written per tone — the selected tab
+      // paints the ONE selection rule, whatever the fill does.
+      assert.match(styleText(row), /border-bottom-color: var\(--dsh-ssh-fleet-select-line/i, "and paints the one selection rule");
+      assert.doesNotMatch(styleText(row), /--dsh-ssh-fleet-own-line/, "the old per-tone rule colour is gone (it made the selected own tab look like a plain highlight)");
       assert.doesNotMatch(styleText(row), /background: var\(--dsh-ssh-fleet-bg,/, "the panel-coloured active fill does not leak through");
       await act(async () => root.unmount());
     }
     // a selected other tab (v0.7.6): the grey fill survives selection, the
-    // native accent rule stays (no other-line override) plus a faint brighten
+    // same selection rule as everywhere else plus a faint brighten
     {
       const { row } = await mount({ conn: { ...base, connectionId: "conn-other", owner: "agent-00000002", ownerRootKey: "session-bbbb0002" }, tone: "other", ownerAction: "jump", isActive: true });
       assert.ok(row.classList.contains("dsh-ssh-fleet-tab-active"));
       assert.match(styleText(row), /--dsh-ssh-fleet-other-bg/, "a selected other tab keeps its grey fill");
       assert.match(styleText(row), /--dsh-ssh-fleet-other-fg/, "and its grey ink");
-      assert.match(styleText(row), /border-bottom: 2px solid (?:#2d6cdf|rgb\(45, 108, 223\))/i, "and keeps the native accent rule (no other-line override)");
+      assert.match(styleText(row), /border-bottom-color: var\(--dsh-ssh-fleet-select-line/i, "and paints the very same selection rule as the own tab (one rule, every tone)");
       assert.match(styleText(row), /box-shadow: inset/i, "the selected state adds the faint brightening");
       const badge = row.querySelector("[data-dsh-ssh-fleet-agent-owner='agent-00000002']");
       assert.equal(badge.getAttribute("data-dsh-ssh-fleet-owner-badge"), null, "the hollow marker is gone");
@@ -505,6 +510,9 @@ try {
     // opened, defaulted and jumped to).
     assert.match(legend.textContent, /不可在本栏断开/);
     assert.doesNotMatch(legend.textContent, /只读/, "the legend never calls foreign tabs read-only");
+    // v0.9.1: the selection row names the thick rule and the whole-tab click
+    assert.match(legend.textContent, /激活：底部粗横线/, "the selection row names the rule as it is drawn now");
+    assert.match(legend.textContent, /整条标签可点击选中/, "and says the whole tab can be clicked to select it");
     await act(async () => root.unmount());
   }
 
@@ -672,7 +680,181 @@ try {
     assert.doesNotMatch(panelSource, /from "react-dom"/, "no react-dom import: the menu is positioned in the panel root, not portalled");
   }
 
-  console.log("panel render: OwnershipCard, DefaultTargetPickerDialog (de-textualised), ServerTabRow own/other/four-state/active, middle-click, v0.7.7 ARIA/corner-mark/serverTabAgent, tab-state legend, v0.8.1 actions menu all passed");
+  // ── 9. v0.9.1: the WHOLE tab selects it ────────────────────────────────────
+  // The operator could only change the selection by hitting the server NAME,
+  // so clicking the amber borrower badge or own's robot glyph did nothing and
+  // read as "the selection is broken". Now the whole tab selects it, while the
+  // resident controls keep their own behaviour and never become a selection.
+  {
+    const ME = "session-aaaa0001-0000-4000-8000-000000000001";
+    const conn = {
+      connectionId: "click-1", username: "root", host: "10.0.0.7", port: 22, name: "click-tab",
+      owner: "agent-00000001", ownerKey: ME, ownerRootKey: ME,
+      borrowers: [{ agentKey: "agent-borrow01", label: "检查一下 74", title: "检查一下 74" }]
+    };
+    const mountRow = async (props) => {
+      const calls = { select: [], owner: [], actionsOpen: [], close: [] };
+      await act(async () => {
+        root = createRoot(document.getElementById("root"));
+        root.render(React.createElement(ServerTabRow, {
+          onSelect: (id) => calls.select.push(id),
+          onOwnerClick: (c) => calls.owner.push(c),
+          onActionsOpen: (c) => calls.actionsOpen.push(c.connectionId),
+          onClose: (id) => calls.close.push(id),
+          ...props
+        }));
+      });
+      return { calls, row: document.querySelector("[data-dsh-ssh-fleet-server-tab]") };
+    };
+    // the empty space around the name
+    {
+      const { calls, row } = await mountRow({ conn, tone: "own", ownerAction: "jump" });
+      await act(async () => row.click());
+      assert.deepEqual(calls.select, ["click-1"], "clicking the tab itself selects it");
+      await act(async () => root.unmount());
+    }
+    // the name button — ONE call, not two: the click bubbles to the row
+    {
+      const { calls, row } = await mountRow({ conn, tone: "own", ownerAction: "jump" });
+      await act(async () => row.querySelector("button").click());
+      assert.deepEqual(calls.select, ["click-1"], "the name selects the tab exactly once (the button does not call onSelect itself any more)");
+      await act(async () => root.unmount());
+    }
+    // the amber borrower badge
+    {
+      const { calls, row } = await mountRow({ conn, tone: "own", ownerAction: "jump" });
+      const badge = row.querySelector("[data-dsh-ssh-fleet-borrowers]");
+      assert.ok(badge, "the tab carries the amber borrower badge");
+      await act(async () => badge.click());
+      assert.deepEqual(calls.select, ["click-1"], "the amber badge selects the tab as well");
+      await act(async () => root.unmount());
+    }
+    // own's robot glyph (an image, not a button) selects too
+    {
+      const { calls, row } = await mountRow({ conn, tone: "own", ownerAction: "jump" });
+      const glyph = row.querySelector("[data-dsh-ssh-fleet-agent-owner]");
+      assert.equal(glyph.tagName, "SPAN", "own's glyph is still an image");
+      await act(async () => glyph.click());
+      assert.deepEqual(calls.select, ["click-1"], "own's robot glyph selects the tab");
+      await act(async () => root.unmount());
+    }
+    // the ⋯ key: its own behaviour, never a selection
+    {
+      const { calls, row } = await mountRow({ conn, tone: "own", ownerAction: "jump" });
+      await act(async () => row.querySelector("[data-dsh-ssh-fleet-more='true']").click());
+      assert.deepEqual(calls.actionsOpen, ["click-1"], "the ⋯ key still opens the actions menu");
+      assert.deepEqual(calls.select, [], "and never selects the tab");
+      await act(async () => root.unmount());
+    }
+    // the ×: it closes, and it does not select
+    {
+      const { calls, row } = await mountRow({ conn, tone: "own", ownerAction: "jump" });
+      const close = [...row.querySelectorAll("button")].find((button) => button.textContent === "×");
+      assert.ok(close, "the tab carries its × key");
+      await act(async () => close.click());
+      assert.deepEqual(calls.close, ["click-1"], "the × still closes the tab");
+      assert.deepEqual(calls.select, [], "and never selects it");
+      await act(async () => root.unmount());
+    }
+    // the "other" robot badge: it jumps to the owning conversation, never a selection
+    {
+      const { calls, row } = await mountRow({ conn: { ...conn, owner: "agent-00000002", ownerRootKey: "session-bbbb0002" }, tone: "other", ownerAction: "jump" });
+      await act(async () => row.querySelector("[data-dsh-ssh-fleet-agent-owner]").click());
+      assert.equal(calls.owner.length, 1, "the other robot badge still hands the row to the jump handler");
+      assert.deepEqual(calls.select, [], "and never selects the tab");
+      await act(async () => root.unmount());
+    }
+    // a read-only tab: clicking it opens it in this pane (that is when it
+    // becomes a member) — the whole-tab click must not change that.
+    {
+      const { calls, row } = await mountRow({ conn: { ...conn, connectionId: "click-foreign" }, tone: "other", ownerAction: "jump", foreign: true });
+      await act(async () => row.click());
+      assert.deepEqual(calls.select, ["click-foreign"], "a read-only tab opens in this pane when clicked");
+      await act(async () => root.unmount());
+    }
+  }
+
+  // ── 10. v0.9.1: one selection rule, the recede, and the key to both ───────
+  // The operator could not tell the two marks apart: a deep-blue fill says
+  // "this conversation's connection", a line under the tab says "you are
+  // looking at this one" — and on an own tab the line was re-written in a
+  // pale blue, so it looked like a plain highlight. What must hold now:
+  //   - the SELECTED tab paints ONE rule (the same on every tone), 3px, in
+  //     its own reserved slot (so switching the selection moves nothing);
+  //   - an UNSELECTED tab keeps that slot empty and wears the stepped-back
+  //     blue (the recede), while the selected one keeps the full-strength
+  //     blue — the ink and the badges are never dimmed;
+  //   - the tooltip says what both marks mean, and the selected tab says so
+  //     in its accessible name.
+  {
+    const ME = "session-aaaa0001-0000-4000-8000-000000000001";
+    const base = { connectionId: "rule-1", username: "root", host: "10.0.0.8", port: 22, name: "rule-tab", owner: "agent-00000001", ownerKey: ME, ownerRootKey: ME };
+    const mountRow = async (props) => {
+      await act(async () => {
+        root = createRoot(document.getElementById("root"));
+        root.render(React.createElement(ServerTabRow, { ...props }));
+      });
+      return document.querySelector("[data-dsh-ssh-fleet-server-tab]");
+    };
+    const styleText = (el) => el.getAttribute("style") ?? "";
+
+    // selected: the one rule, the full-strength blue
+    let row = await mountRow({ conn: base, tone: "own", ownerAction: "jump", isActive: true });
+    let style = styleText(row);
+    assert.match(style, /border-bottom-width: 3px/i, "the rule's 3px slot is reserved on every tab (switching the selection moves nothing)");
+    assert.match(style, /border-bottom-style: solid/i, "and the band is a solid rule");
+    assert.match(style, /border-bottom-color: var\(--dsh-ssh-fleet-select-line/i, "the selected tab paints the selection rule");
+    assert.match(style, /--dsh-ssh-fleet-own-bg/, "the selected own tab wears the full-strength blue");
+    assert.doesNotMatch(style, /--dsh-ssh-fleet-own-dim-bg/, "not the stepped-back one");
+    assert.match(row.getAttribute("aria-label"), /，正在查看/, "the selected tab says so in its accessible name");
+    await act(async () => root.unmount());
+    // unselected: the slot stays empty and the own fill steps back
+    row = await mountRow({ conn: base, tone: "own", ownerAction: "jump", isActive: false });
+    style = styleText(row);
+    assert.match(style, /border-bottom-color: transparent/i, "an unselected tab keeps the rule slot empty");
+    assert.match(style, /--dsh-ssh-fleet-own-dim-bg/, "an unselected own tab wears the stepped-back blue");
+    assert.doesNotMatch(style, /background: var\(--dsh-ssh-fleet-own-bg\)/i, "the full-strength blue is the selected tab's alone");
+    assert.doesNotMatch(row.getAttribute("aria-label"), /正在查看/, "an unselected tab does not claim to be the one being viewed");
+    await act(async () => root.unmount());
+    // a no-tone tab: the recede does not apply (it has no own blue to step back)
+    row = await mountRow({ conn: { ...base, owner: undefined }, tone: null, isActive: false });
+    assert.doesNotMatch(styleText(row), /--dsh-ssh-fleet-own-dim-bg/, "a neutral tab is not dimmed — it has no own fill to step back");
+    await act(async () => root.unmount());
+
+    // the tooltip keeps everything it always showed and adds what the marks mean
+    row = await mountRow({ conn: base, tone: "own", ownerAction: "jump" });
+    const title = row.getAttribute("title") ?? "";
+    assert.match(title, /root@10\.0\.0\.8:22/, "the tooltip still shows the endpoint");
+    assert.match(title, /底色＝归属/, "and now says what the fill means");
+    assert.match(title, /下划线＝你正在查看的这一条/, "and what the rule means");
+    await act(async () => root.unmount());
+    // the name button carries the same compound tooltip
+    row = await mountRow({ conn: { ...base, connectionId: "rule-2", restrictedHost: true, foreign: true }, tone: "other", ownerAction: "jump", foreign: true });
+    const labelTitle = row.querySelector("button").getAttribute("title") ?? "";
+    assert.match(labelTitle, /单会话主机/, "the single-session flag is still in the tooltip");
+    assert.match(labelTitle, /未在此栏打开/, "and the not-in-this-pane note");
+    assert.match(labelTitle, /下划线＝你正在查看的这一条/, "plus the mark explanation");
+    await act(async () => root.unmount());
+
+    // the one-line key to the two marks, mounted on its own
+    const { TabMarkHint } = createRequire(import.meta.url)(bundle);
+    await act(async () => {
+      root = createRoot(document.getElementById("root"));
+      root.render(React.createElement(TabMarkHint));
+    });
+    const hint = document.querySelector("[data-dsh-ssh-fleet-tab-hint]");
+    assert.ok(hint, "the panel carries its one-line key to the two marks");
+    assert.match(hint.textContent, /蓝底＝本对话建立/, "it says what the blue fill means");
+    assert.match(hint.textContent, /下划线＝正在查看这一条/, "and what the rule means");
+    await act(async () => root.unmount());
+
+    // the wiring lives in the panel body — pin it at the source
+    const panelSource = readFileSync(new URL("../src/client/SshPanel.jsx", import.meta.url), "utf8");
+    assert.match(panelSource, /<BorrowCard api=\{api\} viewedConnectionId=\{resolvedActiveConnectionId\} \/>/, "the borrow bar is told which connection is being looked at");
+    assert.match(panelSource, /hasOwnToneTab && <TabMarkHint \/>/, "the mark key is shown when this conversation owns a connection");
+  }
+
+  console.log("panel render: OwnershipCard, DefaultTargetPickerDialog (de-textualised), ServerTabRow own/other/four-state/active, middle-click, v0.7.7 ARIA/corner-mark/serverTabAgent, tab-state legend, v0.8.1 actions menu, v0.9.1 whole-tab click + one selection rule + the recede + the mark key all passed");
 } finally {
   if (root) await act(async () => root.unmount());
   dom.window.close();

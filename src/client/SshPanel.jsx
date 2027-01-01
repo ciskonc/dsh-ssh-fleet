@@ -33,7 +33,8 @@ import { createTerminalPool } from "./terminal-pool.js";
 import { createTerminalThemeWatcher } from "./terminal-theme.js";
 import { clampFontSize, createWheelZoom, loadTerminalFontSize, saveTerminalFontSize } from "./terminal-zoom.js";
 import { pickDefaultTarget } from "./default-target.js";
-import { NEUTRAL_LINE, ownershipTone, ownershipThemeVariables } from "./ownership-tone.js";
+import { NEUTRAL_LINE, SELECTION_LINE, ownershipTone, ownershipThemeVariables } from "./ownership-tone.js";
+import { visibleBorrowPermissions } from "./borrow-visibility.js";
 import { TIER_ORDER, execPolicyLabel, execPolicyLooseningDetail } from "./exec-policy-ui.js";
 import {
   DEFAULT_VIEW_ID,
@@ -270,6 +271,10 @@ function applyWorkspaceTheme(theme) {
   // v0.7.7: the neutral top line (a no-tone tab's agent-active rule) rides the
   // same switch too, per theme so it always stands off the neutral tab fill.
   document.documentElement.style.setProperty("--dsh-ssh-fleet-neutral-line", NEUTRAL_LINE[light ? "light" : "dark"]);
+  // v0.9.1: the SELECTION rule (the bright line under the tab being looked
+  // at) rides the same switch: one colour for every tab, per theme, so the
+  // selection axis never has to be read off a per-tone hue.
+  document.documentElement.style.setProperty("--dsh-ssh-fleet-select-line", SELECTION_LINE[light ? "light" : "dark"]);
 }
 
 /** One xterm view bound to one host session via long-poll reads / stream push. */
@@ -1014,12 +1019,23 @@ async function refreshConnections(api) {
  * decision (decision 2: 同意=授权，授予绑定本次同意的指纹；拒绝唤醒调用方并给
  * 出诚实的拒绝), and live permissions stay visible with a gentle-revocation
  * button (在途操作执行完才收，新操作立即被拒). An empty book renders nothing.
+ *
+ * v0.9.1: the card split in two. The PENDING requests stay panel-wide — they
+ * have no badge on any tab (nothing is borrowed yet), so hiding them would
+ * leave nobody to approve them. The LIVE permissions (active / revoking) are
+ * drawn for the connection the operator is looking at ONLY: the yellow bar
+ * used to list every borrow in the panel, so the same fact was shown twice
+ * (once as the amber badge on the tab, once as the bar) and the bar did not
+ * move with the selection. The other borrowed connections keep their amber
+ * badge; the bar follows the selection and carries the 收回 button for the
+ * connection whose terminal is on screen.
  */
-function BorrowCard({ api }) {
+function BorrowCard({ api, viewedConnectionId = null }) {
   const ui = useSshUi();
   const [busyKey, setBusyKey] = useState(null);
   const pending = ui.borrowPending ?? [];
-  const permissions = (ui.borrowPermissions ?? []).filter((entry) => entry.status === "active" || entry.status === "revoking");
+  // 生效许可按当前连接过滤（revoking 保留它的样式与收回按钮）。
+  const permissions = visibleBorrowPermissions(ui.borrowPermissions, viewedConnectionId);
   const refresh = async () => {
     try {
       const book = await api.borrowList();
@@ -1037,6 +1053,7 @@ function BorrowCard({ api }) {
     await refresh();
     setBusyKey(null);
   };
+  // 待批申请全局可见；黄条只跟当前连接走 —— 两者都没有才不渲染。
   if (pending.length === 0 && permissions.length === 0) return null;
   const shortConn = (id) => `#${String(id ?? "").slice(-8)}`;
   return (
@@ -1118,6 +1135,20 @@ function BorrowCard({ api }) {
           </div>
         );
       })}
+    </div>
+  );
+}
+
+/**
+ * v0.9.1: the one-line key to the two tab marks, shown in the panel itself
+ * (the settings page carries the full legend — a page away, and the confusion
+ * happened right here). A named export so it can be mounted on its own in the
+ * render test, like TabStateLegend in the settings surface.
+ */
+export function TabMarkHint() {
+  return (
+    <div style={panelStyles.tabMarkHint} data-dsh-ssh-fleet-tab-hint="true">
+      {t("蓝底＝本对话建立 · 下划线＝正在查看这一条")}
     </div>
   );
 }
@@ -1489,6 +1520,12 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
   // read-only set is (our own view snapshot would not move).
   useSyncExternalStore(subscribePaneSessions, paneForeignRevision);
   const foreignConnections = foreignPaneConnections(ui.connections, viewId);
+
+  // v0.9.1: does this conversation own any connection the operator can see?
+  // That is exactly when the two marks (blue fill = ownership, rule = the tab
+  // being looked at) sit side by side and can be mixed up — so that is when
+  // the panel shows the one-line key to them.
+  const hasOwnToneTab = ui.connections.some((conn) => ownershipTone(conn, chatSessionId) === "own");
 
   useEffect(() => {
     reconcileViews(ui.connections);
@@ -1916,9 +1953,17 @@ export function SshPanel({ api, credentials, viewId = DEFAULT_VIEW_ID, viewSigna
 
       {ui.error && <div style={panelStyles.error}>{ui.error}</div>}
 
+      {/* v0.9.1: the key to the two marks, right where the confusion happened
+          (the settings page carries the full legend, a page away). Shown only
+          when this conversation owns a visible connection — that is when the
+          blue fill and the selection rule sit side by side. */}
+      {hasOwnToneTab && <TabMarkHint />}
+
       <OwnershipCard api={api} />
 
-      <BorrowCard api={api} />
+      {/* v0.9.1: the borrow bar follows the selection — it shows the live
+          permissions of the connection being looked at (see BorrowCard). */}
+      <BorrowCard api={api} viewedConnectionId={resolvedActiveConnectionId} />
 
       {defaultTargetPicker !== null && (
         <DefaultTargetPickerDialog
@@ -2442,10 +2487,12 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
   const borrowerRevoking = borrowers.some((entry) => entry.revoking);
   const queue = conn.queue ?? null;
   // Tone styles come AFTER the active style so own's colour survives
-  // selection; only the active rule (the underline) changes with it. "other"
-  // has no active override: selected, it keeps the native accent rule.
+  // selection. v0.9.1: a tone no longer paints the selection rule either —
+  // the rule is one colour for every tab (see SELECTION_LINE).
   const toneStyle = tone === "own" ? panelStyles.serverTabOwn : tone === "other" ? panelStyles.serverTabOther : null;
-  const toneActiveStyle = tone === "own" ? panelStyles.serverTabOwnActive : tone === "other" ? panelStyles.serverTabOtherActive : null;
+  // v0.9.1: "own" has no active override any more — the selection rule is one
+  // colour for every tab, so a tone only ever paints the fill.
+  const toneActiveStyle = tone === "other" ? panelStyles.serverTabOtherActive : null;
   const badgeStyle = tone === "own" ? panelStyles.agentBadgeOwn : tone === "other" ? panelStyles.agentBadgeOther : null;
   // v0.7.6 top line: the connection row carries `agentActive` (host-computed
   // in-flight / borrowed / owner-running signal, see connectionAgentActive).
@@ -2474,6 +2521,13 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
     : (conn.ownerTitle
       ? t(`由对话「${conn.ownerTitle}」建立，是其默认连接。`)
       : t(`由 Agent（${conn.owner}）建立，是其默认连接。`));
+  // v0.9.1: what the two marks MEAN, in one sentence the operator can read
+  // without the source. The fill says who owns the connection, the rule says
+  // which one is on screen — the two were easy to mix up.
+  const markHint = t("底色＝归属：蓝＝本对话建立，灰＝其他对话建立；下划线＝你正在查看的这一条（下方显示它的终端）");
+  // The tooltip keeps everything it always showed (endpoint, agent-built,
+  // single-session host, not-in-this-pane) and adds the mark explanation.
+  const tabTitle = `${conn.username}@${conn.host}:${conn.port}${ownedByAgent ? t("（由 Agent 建立）") : ""}${conn.restrictedHost ? t("（单会话主机）") : ""}${foreign ? t("（未在此栏打开；点击在此栏查看）") : ""} · ${markHint}`;
   return (
     <div
       className={`dsh-ssh-fleet-tab${tone ? ` dsh-ssh-fleet-tab-${tone}` : ""}${foreign ? " dsh-ssh-fleet-tab-foreign" : ""}${isActive ? " dsh-ssh-fleet-tab-active" : ""}${agentActive ? " dsh-ssh-fleet-tab-active-line" : ""}`}
@@ -2484,7 +2538,7 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
       role="tab"
       aria-selected={isActive ? "true" : "false"}
       aria-controls={isActive ? serverTabPanelId(conn.connectionId) : undefined}
-      aria-label={`${conn.name || `${conn.username}@${conn.host}`}${agentActive ? t("，Agent 正在操作") : ""}`}
+      aria-label={`${conn.name || `${conn.username}@${conn.host}`}${isActive ? t("，正在查看") : ""}${agentActive ? t("，Agent 正在操作") : ""}`}
       // `server-tab`, not `tab`: the conversation strip's injected SSH button
       // already owns `data-dsh-ssh-fleet-tab="true"` (index.jsx).
       data-dsh-ssh-fleet-server-tab={conn.connectionId}
@@ -2500,13 +2554,24 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
         event.preventDefault();
         onAuxClose?.(conn.connectionId);
       }}
-      style={{ ...panelStyles.serverTab, ...(isActive ? panelStyles.serverTabActive : {}), ...(ownedByAgent && tone === null ? panelStyles.serverTabAgent : {}), ...(toneStyle ?? {}), ...(isActive ? toneActiveStyle ?? {} : {}), ...(foreign ? panelStyles.serverTabForeign : {}) }}
+      // v0.9.1: the WHOLE tab selects it — the name, the empty space, the
+      // amber borrower badge and own's robot glyph all do the same thing now.
+      // The resident controls keep their own behaviour and never turn into a
+      // selection: the ⋯ key and the "other" robot badge already stop the
+      // propagation, the × does it now, and the name button simply lets the
+      // click bubble up to here (one call path, not two).
+      onClick={(event) => {
+        // Only the primary button selects — a middle click closes (onAuxClick).
+        if (event.button !== 0) return;
+        onSelect?.(conn.connectionId);
+      }}
+      title={tabTitle}
+      style={{ ...panelStyles.serverTab, ...(isActive ? panelStyles.serverTabActive : {}), ...(ownedByAgent && tone === null ? panelStyles.serverTabAgent : {}), ...(toneStyle ?? {}), ...(isActive ? toneActiveStyle ?? {} : {}), ...(foreign ? panelStyles.serverTabForeign : {}), ...(isActive ? panelStyles.serverTabSelectedRule : panelStyles.serverTabUnselectedRule), ...(!isActive && tone === "own" ? panelStyles.serverTabOwnDim : {}) }}
     >
       <button
         type="button"
         style={panelStyles.serverTabLabel}
-        onClick={() => onSelect?.(conn.connectionId)}
-        title={`${conn.username}@${conn.host}:${conn.port}${ownedByAgent ? t("（由 Agent 建立）") : ""}${conn.restrictedHost ? t("（单会话主机）") : ""}${foreign ? t("（未在此栏打开；点击在此栏查看）") : ""}`}
+        title={tabTitle}
       >
         {conn.name || `${conn.username}@${conn.host}`}
       </button>
@@ -2603,7 +2668,9 @@ export function ServerTabRow({ conn, isActive, tone = null, ownerAction = "note"
         <button
           type="button"
           style={panelStyles.serverTabClose}
-          onClick={() => onClose?.(conn.connectionId)}
+          // v0.9.1: the whole tab is clickable now — the × must not turn a
+          // close into a selection, so it stops the click here.
+          onClick={(event) => { event.stopPropagation(); onClose?.(conn.connectionId); }}
           title={t("关闭此栏标签（两栏都关闭后断开服务器）")}
           aria-label={t(`关闭此栏的 ${conn.name || conn.host} 标签`)}
         >
@@ -2661,23 +2728,44 @@ const panelStyles = {
     maxHeight: 120,
     overflowY: "auto"
   },
+  /**
+   * v0.9.1: the one-line key to the two tab marks (blue fill = this
+   * conversation's connection, the rule = the tab being looked at). Quiet by
+   * design: 11px muted text on the panel, no border of its own.
+   */
+  tabMarkHint: {
+    flex: "none",
+    padding: "3px 8px 4px",
+    fontSize: 11,
+    lineHeight: "14px",
+    color: "var(--dsh-ssh-fleet-muted, #8b93a1)",
+    background: "transparent"
+  },
   serverTab: {
     display: "flex",
     alignItems: "center",
     gap: 2,
     border: "1px solid var(--dsh-ssh-fleet-border, #3a414b)",
-    borderBottom: "none",
+    // v0.9.1: the selection rule gets its own 3px band on EVERY tab (only the
+    // selected one paints it), so switching the selection moves nothing. The
+    // band is drawn last in the style merge, so no tone colour can re-tint it.
+    // Written as longhands, not a shorthand: a later border-bottom-color
+    // would otherwise reset the shorthand's width in the DOM's style object.
+    borderBottomWidth: "3px",
+    borderBottomStyle: "solid",
+    borderBottomColor: "transparent",
     borderRadius: "6px 6px 0 0",
     background: "var(--dsh-ssh-fleet-tab, #1a1f26)",
     color: "var(--dsh-ssh-fleet-muted, #8b93a1)",
     overflow: "hidden",
     flex: "none",
-    maxWidth: 224
+    maxWidth: 224,
+    // v0.9.1: the whole tab is clickable — say so with the pointer.
+    cursor: "pointer"
   },
   serverTabActive: {
     background: "var(--dsh-ssh-fleet-bg, #101418)",
-    color: "var(--dsh-ssh-fleet-text, #d7dbe2)",
-    borderBottom: "2px solid #2d6cdf"
+    color: "var(--dsh-ssh-fleet-text, #d7dbe2)"
   },
   /**
    * The connection the agent's connection-less tool calls resolve to.
@@ -2723,8 +2811,13 @@ const panelStyles = {
     borderColor: "var(--dsh-ssh-fleet-own-border)",
     boxShadow: "none"
   },
-  serverTabOwnActive: {
-    borderBottomColor: "var(--dsh-ssh-fleet-own-line)"
+  /**
+   * v0.9.1: an UNSELECTED own tab wears the stepped-back blue, so the
+   * selected tab's blue reads brighter than the others. The ink and the badge
+   * are untouched (see ownership-tone.js for the arithmetic).
+   */
+  serverTabOwnDim: {
+    background: "var(--dsh-ssh-fleet-own-dim-bg)"
   },
   /**
    * v0.7.6: "other" is now a GREY fill (the operator's final semantics) with
@@ -2741,6 +2834,21 @@ const panelStyles = {
   /** Selected "other": keep the native accent underline, add the faint brightening. */
   serverTabOtherActive: {
     boxShadow: "inset 0 0 0 100px rgba(255, 255, 255, 0.06)"
+  },
+  /**
+   * v0.9.1: the SELECTION rule. One colour for every tab (a tone only paints
+   * the fill), 3px instead of 2px, and a high-contrast value per theme — see
+   * SELECTION_LINE in ownership-tone.js for why it cannot be a pale blue any
+   * more: the rule is painted OVER the tab's own fill (own blue / other grey
+   * / panel colour), so it has to clear all three.
+   */
+  serverTabSelectedRule: {
+    borderBottomColor: "var(--dsh-ssh-fleet-select-line, #ffffff)"
+  },
+  /** v0.9.1: an unselected tab keeps the slot empty — the rule is the ONLY
+   * thing that says "you are looking at this one". */
+  serverTabUnselectedRule: {
+    borderBottomColor: "transparent"
   },
   /** A read-only tab (not in this pane): dashed edge, same colours. */
   serverTabForeign: {

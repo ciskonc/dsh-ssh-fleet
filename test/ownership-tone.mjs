@@ -32,11 +32,21 @@
  * - the variable table names exactly what the panel reads, kebab-cased, and
  *   the panel references each name — in BOTH directions (a stale var() on
  *   either side must break here).
+ *
+ * v0.9.1 (the selection rule and the recede):
+ * - the bottom underline is ONE colour for every tab (SELECTION_LINE) — the
+ *   per-tone rewrite is gone, so "which tab am I looking at" never has to be
+ *   read off a per-tone hue. It is painted over the tab's own background, so
+ *   it clears 3:1 against the own blue, the other grey AND the panel;
+ * - an UNSELECTED own tab wears `dimBg`, its deep blue stepped back toward
+ *   the panel, so the selected tab's blue reads brighter. The ink is NOT
+ *   dimmed: the label on the stepped-back blue keeps ≥4.5:1 and the fill
+ *   keeps ≥3:1 off the panel.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { NEUTRAL_LINE, OWNER_THEME, TONE_KEYS, fallbackHex, ownershipThemeVariables, ownershipTone } from "../src/client/ownership-tone.js";
+import { NEUTRAL_LINE, OWNER_THEME, SELECTION_LINE, TONE_KEYS, fallbackHex, ownershipThemeVariables, ownershipTone } from "../src/client/ownership-tone.js";
 
 const ME = "session-aaaa0001-0000-4000-8000-000000000001";
 const OTHER = "session-bbbb0002-0000-4000-8000-000000000002";
@@ -82,9 +92,15 @@ test("T2: both themes clear the contrast thresholds for fill, ink and top line",
     assert.ok(contrast(own.fg, own.bg) >= 4.5, `${theme}/own: tab ink ${own.fg} on ${own.bg} = ${ratio(own.fg, own.bg)} (≥ 4.5)`);
     assert.ok(contrast(own.badgeFg, own.badgeBg) >= 4.5, `${theme}/own: solid badge ink on badge = ${ratio(own.badgeFg, own.badgeBg)} (≥ 4.5)`);
     assert.ok(contrast(own.badgeBg, own.bg) >= 3, `${theme}/own: badge ${own.badgeBg} stands off the tab ${own.bg} = ${ratio(own.badgeBg, own.bg)} (≥ 3)`);
-    assert.ok(contrast(own.line, panel) >= 3, `${theme}/own: active rule ${own.line} against the panel = ${ratio(own.line, panel)} (≥ 3)`);
     assert.ok(contrast(own.bg, panel) >= 3, `${theme}/own: the fill stands off the panel ${panel} = ${ratio(own.bg, panel)} (≥ 3)`);
     assert.ok(contrast(own.bg, tab) >= 3, `${theme}: own ${own.bg} against the native tab ${tab} = ${ratio(own.bg, tab)} (≥ 3)`);
+    // v0.9.1: the recede — an UNSELECTED own tab wears dimBg (its deep blue
+    // stepped back toward the panel). The ink is NOT dimmed, so the label on
+    // the stepped-back blue must stay comfortably readable, and the fill must
+    // still stand off the panel as a boundary.
+    assert.notEqual(own.dimBg, own.bg, `${theme}/own: the recede is a real step back (${own.dimBg} vs ${own.bg})`);
+    assert.ok(contrast(own.fg, own.dimBg) >= 4.5, `${theme}/own: the ink on the stepped-back blue = ${ratio(own.fg, own.dimBg)} (≥ 4.5)`);
+    assert.ok(contrast(own.dimBg, panel) >= 3, `${theme}/own: the stepped-back blue ${own.dimBg} still stands off the panel ${panel} = ${ratio(own.dimBg, panel)} (≥ 3)`);
     // own's top line is BRIGHT and stays clear on the blue fill (the line is
     // drawn on the tab, so the fill — not the panel — is what it must stand off).
     assert.ok(contrast(own.activeLine, own.bg) >= 3, `${theme}/own: top line ${own.activeLine} on the blue fill ${own.bg} = ${ratio(own.activeLine, own.bg)} (≥ 3)`);
@@ -104,6 +120,14 @@ test("T2: both themes clear the contrast thresholds for fill, ink and top line",
     // other's top line: white on the dark theme, dark (#111827) on the light —
     // clear on the grey-500 fill it is drawn on.
     assert.ok(contrast(other.activeLine, other.bg) >= 3, `${theme}/other: top line ${other.activeLine} on the grey fill ${other.bg} = ${ratio(other.activeLine, other.bg)} (≥ 3)`);
+    // v0.9.1: ONE selection rule for every tab — the pale per-tone rewrite is
+    // gone. The rule is painted OVER the tab's own background, so it has to
+    // clear 3:1 against all three surfaces it can land on: the own blue, the
+    // other grey and the panel.
+    const select = SELECTION_LINE[theme];
+    assert.ok(contrast(select, panel) >= 3, `${theme}: the selection rule ${select} against the panel ${panel} = ${ratio(select, panel)} (≥ 3)`);
+    assert.ok(contrast(select, own.bg) >= 3, `${theme}: the selection rule ${select} on the own blue ${own.bg} = ${ratio(select, own.bg)} (≥ 3)`);
+    assert.ok(contrast(select, other.bg) >= 3, `${theme}: the selection rule ${select} on the other grey ${other.bg} = ${ratio(select, other.bg)} (≥ 3)`);
   }
 });
 
@@ -185,4 +209,17 @@ test("T4: v0.7.7 neutral top line, serverTabAgent frame and the other corner mar
     const other = resolve(OWNER_THEME[theme].other);
     assert.ok(contrast(other.badgeFg, other.badgeBg) >= 4.5, `${theme}/other: the ↗ corner mark ${other.badgeFg} stands off the badge ${other.badgeBg} = ${ratio(other.badgeFg, other.badgeBg)} (≥ 4.5)`);
   }
+  // v0.9.1: the SELECTION rule rides the theme switch exactly like the
+  // neutral top line — one value per theme, written to the document and read
+  // by the panel. Lock both directions so neither side can drift.
+  for (const theme of ["dark", "light"]) {
+    assert.match(SELECTION_LINE[theme], /^#[0-9a-f]{6}$/, `${theme}: SELECTION_LINE is a literal hex`);
+  }
+  assert.notEqual(SELECTION_LINE.dark, SELECTION_LINE.light, "the selection rule is per theme (white on dark, near-black on light)");
+  assert.ok(panelSource.includes("var(--dsh-ssh-fleet-select-line"), "the panel reads the selection-rule variable");
+  assert.ok(panelSource.includes('--dsh-ssh-fleet-select-line", SELECTION_LINE'), "applyWorkspaceTheme writes the selection rule from SELECTION_LINE");
+  // v0.9.1: the recede is a tone colour, not a runtime hack — the table
+  // carries the stepped-back blue and the panel only reads it.
+  assert.ok(panelSource.includes("var(--dsh-ssh-fleet-own-dim-bg"), "the panel reads the stepped-back own fill");
+  assert.ok(ownershipThemeVariables("light").map(([name]) => name).includes("--dsh-ssh-fleet-own-dim-bg"), "and the table writes it");
 });

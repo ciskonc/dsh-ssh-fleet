@@ -633,8 +633,11 @@ export function TabStateLegend() {
           <span>{t("归属：蓝 = 本对话建立，灰（带 ↗ 角标）= 其他对话建立，无标记 = 无主")}</span>
         </div>
         <div style={row} data-dsh-ssh-fleet-legend-axis="selection">
-          <span style={{ ...miniTab, borderBottom: "2px solid #2d6cdf" }} />
-          <span>{t("激活：底部横线 = 你正在查看的标签")}</span>
+          {/* v0.9.1: the rule is 3px and one colour for every tone (see
+              SELECTION_LINE in ownership-tone.js) — the legend draws the same
+              band, not the old 2px accent line. */}
+          <span style={{ ...miniTab, borderBottom: "3px solid var(--dsh-ssh-fleet-select-line, #ffffff)" }} />
+          <span>{t("激活：底部粗横线 = 你正在查看的标签，整条标签可点击选中")}</span>
         </div>
         <div style={row} data-dsh-ssh-fleet-legend-axis="agent-active">
           <span style={miniTab}>

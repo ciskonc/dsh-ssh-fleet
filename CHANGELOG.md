@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.8.3 - 2027-01-01
+
+- **DSH 0.4 兼容：远程工作区绑定修复**（必需最小兼容修复）：DSH 0.4.0 的 `Workspace` 接口不再有 `path` 字段（workspace 存储域 v3），目录移入环境记录。旧代码 `remoteWorkspaceList` 取 `workspace.path`、`remoteWorkspaceSave` 以 `w.path` 建 known 集合——0.4 下 `known={undefined}`，任何合法路径都被判「未注册」：管理 UI 下拉空值、新增绑定保存被拒。本版新增模块级导出 `workspaceHostPath(workspace, registry)`：旧宿主非空字符串 `path` 优先（旧宿主行为不变），否则回退 `registry.environments.mainDirectory(workspace.defaultEnvironmentId)`（整链可选 + try/catch，取不到返回 undefined）；list 跳过解析不出的条目、title 回退 `workspace.title ?? path`；save 的 known 集合同链构建并过滤 undefined，既有 `known.size > 0` 守卫保留。纯宿主侧改动，线协议零改动。
+
+- **DSH 0.4.0-rc.1/rc.2 实测与适配口径（如实声明）**：本修复由 DSH 0.4.0-rc.1（本机安装与现网 3080 运行版本）的源码/类型实测证据与 mock 宿主形态单测支撑——`test/remote-workspace-service.mjs` 新增 4 个测试块（0.4 形态 list/save/拒未注册路径、旧宿主 `path` 优先、`mainDirectory` throw 与无 `environments` 时安全跳过），独立沙箱先红后绿（修复前 9 pass/1 fail → 修复后相关单测 10/10）。旧版 0.8.2 已在隔离 Docker 的 DSH 0.4.0-rc.2 实例做装载+激活验证（51 个工具注册、storage 写入、client 200）。**0.8.3 本身未做真实 0.4 宿主上的集成/浏览器验证**：多目录 environment、符号链接拼写、改主目录后行为、exec-host 语义均未实测，列为已知限制。
+
+- **测试**：上述修复新增 4 个测试块（+92 行，纯增）；全量 **702/702**；lint 0、leak-scan clean（297 files）、build OK、host:admission PASS、i18n clean（1109 keys）。本版同时收录 PR #34 的 W1–W4 已决策改进（见下面两条，2026-12-26 已合并入 main，随本版首发）。
 
 - **W4 复核收尾（披露补齐 + 收回后不残留默认指针）**：① 复用他人在普通主机上获批后，借用卡补齐**双向**披露——对方不仅可读取该连接终端的历史输出与后续输出，**也可在该连接的交互终端上输入内容**（写入会进入对方正在使用的终端）；卡片同时标明这是「请求复用连接」（复用请求没有命令摘要，卡片不再显示空的命令摘要而是直说意图）；受限主机的原卡行为不变。② 同一 Agent 先有普通 exec 借用待批、随后改用 `choice:"reuse"` 复用同一连接时，**同一张卡**就地补上共享终端风险标记（不新开第二张卡、不改授权语义）。③ **借用许可被收回后不再残留默认指针**：此前复用获批会把默认指向他人连接，收回后该 Agent 每次默认调用都撞 borrow-required；现在收回到期/自动过期/连接失效等所有路径都会清掉**借用者自己**指向该连接的默认指针（拥有者与其他人的默认不受影响；本来就指向无主连接、或自有连接的默认不动），清理后再调用回到「没有默认连接」的引导。
 

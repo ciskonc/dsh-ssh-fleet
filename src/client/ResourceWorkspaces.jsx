@@ -22,7 +22,7 @@ export function ResourceWorkspaces({ api, profileId, projectPath }) {
   const [workspaces, setWorkspaces] = useState([]);
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
-  const [form, setForm] = useState({ workspacePath: "", remotePath: "", autoConnect: true });
+  const [form, setForm] = useState({ workspaceId: "", workspacePath: "", remotePath: "", autoConnect: true });
 
   const load = async () => {
     try {
@@ -44,17 +44,18 @@ export function ResourceWorkspaces({ api, profileId, projectPath }) {
   }, [profileId]);
 
   const save = async () => {
-    if (!profileId || !form.workspacePath || !form.remotePath.trim()) return;
+    if (!profileId || (!form.workspaceId && !form.workspacePath) || !form.remotePath.trim()) return;
     setBusy(true);
     setError(null);
     try {
       await api.remoteWorkspaceSave({
+        ...(form.workspaceId ? { workspaceId: form.workspaceId } : {}),
         workspacePath: form.workspacePath,
         profileId,
         remotePath: form.remotePath.trim(),
         autoConnect: form.autoConnect
       });
-      setForm({ workspacePath: "", remotePath: "", autoConnect: true });
+      setForm({ workspaceId: "", workspacePath: "", remotePath: "", autoConnect: true });
       await load();
     } catch (cause) {
       setError(cause?.message ?? String(cause));
@@ -63,11 +64,13 @@ export function ResourceWorkspaces({ api, profileId, projectPath }) {
     }
   };
 
-  const unbind = async (workspacePath) => {
+  const unbind = async (binding) => {
     setBusy(true);
     setError(null);
     try {
-      await api.remoteWorkspaceDelete(workspacePath);
+      await api.remoteWorkspaceDelete(binding.workspaceId
+        ? { workspaceId: binding.workspaceId, workspacePath: binding.workspacePath }
+        : binding.workspacePath);
       await load();
     } catch (cause) {
       setError(cause?.message ?? String(cause));
@@ -76,8 +79,14 @@ export function ResourceWorkspaces({ api, profileId, projectPath }) {
     }
   };
 
-  const titleOf = (path) => workspaces.find((workspace) => workspace.path === path)?.title ?? path;
-  const boundPaths = new Set((bindings ?? []).map((binding) => binding.workspacePath));
+  const titleOf = (binding) => {
+    const workspace = (binding?.workspaceId && workspaces.find((item) => item.id === binding.workspaceId))
+      || workspaces.find((item) => item.path === binding?.workspacePath);
+    return workspace?.title ?? binding?.workspacePath ?? "";
+  };
+  const bindingKeyOf = (binding) => binding.workspaceId ?? binding.workspacePath;
+  const boundKeys = new Set((bindings ?? []).map(bindingKeyOf));
+  const bindingByKey = new Map(allBindings.map((binding) => [bindingKeyOf(binding), binding]));
   const bindingByPath = new Map(allBindings.map((binding) => [binding.workspacePath, binding]));
   // Only offered when it would actually change the field.
   const projectSuggestion = typeof projectPath === "string" ? projectPath.trim() : "";
@@ -95,24 +104,27 @@ export function ResourceWorkspaces({ api, profileId, projectPath }) {
       {bindings === null ? (
         <div style={styles.empty}>{t("加载中…")}</div>
       ) : bindings.map((binding) => (
-        <div key={binding.workspacePath} style={styles.row}>
+        <div key={bindingKeyOf(binding)} style={styles.row}>
           <div style={styles.rowBody}>
             <div style={styles.rowTitle}>
               <span style={styles.rowPath}>{binding.remotePath}</span>
               {binding.autoConnect && <span style={styles.chip}>{t("自动连接")}</span>}
               {binding.connected && <span style={{ ...styles.chip, color: "#3fb950", borderColor: "#2c6b45" }}>{t("已连接")}</span>}
             </div>
-            <div style={styles.rowId} title={binding.workspacePath}>{titleOf(binding.workspacePath)}</div>
+            <div style={styles.rowId} title={binding.workspacePath}>{titleOf(binding)}</div>
           </div>
-          <button type="button" onClick={() => setForm({ workspacePath: binding.workspacePath, remotePath: binding.remotePath, autoConnect: binding.autoConnect })} disabled={busy} style={styles.btn}>{t("修改")}</button>
-          <button type="button" onClick={() => unbind(binding.workspacePath)} disabled={busy} style={styles.btnDanger}>{t("解除")}</button>
+          <button type="button" onClick={() => setForm({ workspaceId: binding.workspaceId ?? "", workspacePath: binding.workspacePath, remotePath: binding.remotePath, autoConnect: binding.autoConnect })} disabled={busy} style={styles.btn}>{t("修改")}</button>
+          <button type="button" onClick={() => unbind(binding)} disabled={busy} style={styles.btnDanger}>{t("解除")}</button>
         </div>
       ))}
 
       <div style={styles.formRow}>
         <select
-          value={form.workspacePath}
-          onChange={(event) => setForm({ ...form, workspacePath: event.target.value })}
+          value={form.workspaceId || form.workspacePath}
+          onChange={(event) => {
+            const selected = workspaces.find((workspace) => (workspace.id ?? workspace.path) === event.target.value);
+            setForm({ ...form, workspaceId: selected?.id ?? "", workspacePath: selected?.path ?? "" });
+          }}
           style={styles.input}
           aria-label={t("选择 DSH 工作区")}
           title={t("选择 DSH 工作区")}
@@ -120,12 +132,17 @@ export function ResourceWorkspaces({ api, profileId, projectPath }) {
           <option value="">{t("选择工作区…")}</option>
           {workspaces.map((workspace) => (
             <option
-              key={workspace.path}
-              value={workspace.path}
+              key={workspace.id ?? workspace.path}
+              value={workspace.id ?? workspace.path}
             >
-              {bindingByPath.has(workspace.path) && !boundPaths.has(workspace.path)
-                ? `${workspace.title ?? workspace.path} — ${t(`已绑定到其他 SSH 资源：${bindingByPath.get(workspace.path).profileName || bindingByPath.get(workspace.path).profileId}`)}`
-                : workspace.title ? `${workspace.title} — ${workspace.path}` : workspace.path}
+              {(() => {
+                const bound = (workspace.id && bindingByKey.get(workspace.id)) || bindingByPath.get(workspace.path);
+                const extra = Array.isArray(workspace.directories) && workspace.directories.length > 1
+                  ? ` · ${t(`另有 ${workspace.directories.length - 1} 个目录`)}` : "";
+                return bound && !boundKeys.has(bindingKeyOf(bound))
+                  ? `${workspace.title ?? workspace.path} — ${t(`已绑定到其他 SSH 资源：${bound.profileName || bound.profileId}`)}${extra}`
+                  : workspace.title ? `${workspace.title} — ${workspace.path}${extra}` : `${workspace.path}${extra}`;
+              })()}
             </option>
           ))}
         </select>
@@ -139,7 +156,7 @@ export function ResourceWorkspaces({ api, profileId, projectPath }) {
         <button
           type="button"
           onClick={save}
-          disabled={busy || !form.workspacePath || !form.remotePath.trim()}
+          disabled={busy || (!form.workspaceId && !form.workspacePath) || !form.remotePath.trim()}
           style={styles.btnPrimary}
         >
           {busy ? t("保存中…") : t("绑定")}

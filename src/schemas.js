@@ -609,9 +609,11 @@ export const profileListResultSchema = resultSchema(
 // ── remote workspaces (issue #38) ───────────────────────────────────────────
 //
 // A workspace stays a host directory; only its *file work* is redirected to a
-// saved SSH resource. `workspacePath` is the canonical directory DSH stores for
-// the Workspace, so it doubles as the row identity.
+// saved SSH resource. The row identity is the stable workspace `id` when the
+// host knows one; `workspacePath` carries the main directory for readers
+// that only know directories.
 export const remoteWorkspaceBindingSchema = z.object({
+  workspaceId: z.string().min(1).optional(),
   workspacePath: z.string().min(1),
   remotePath: z.string().min(1),
   profileId: profileIdSchema,
@@ -628,7 +630,11 @@ export const remoteWorkspaceBindingSchema = z.object({
 
 export const remoteWorkspaceCandidateSchema = z.object({
   path: z.string().min(1),
-  title: z.string()
+  title: z.string(),
+  // Stable DSH 0.4 identity; absent on legacy hosts that only know `path`.
+  id: z.string().min(1).optional(),
+  // Every directory of the workspace's environment, main directory first.
+  directories: z.array(z.string().min(1)).optional()
 });
 
 export const remoteWorkspaceListRequestSchema = z.object({});
@@ -638,14 +644,26 @@ export const remoteWorkspaceListResultSchema = resultSchema(z.object({
 }));
 
 export const remoteWorkspaceSaveRequestSchema = z.object({
-  workspacePath: z.string().min(1),
+  workspaceId: z.string().min(1).optional(),
+  workspacePath: z.string().min(1).optional(),
   profileId: profileIdSchema,
   remotePath: z.string().min(1),
   autoConnect: z.boolean().optional()
+}).superRefine((value, context) => {
+  if (value.workspaceId === undefined && value.workspacePath === undefined) {
+    context.addIssue({ code: "custom", path: ["workspaceId"], message: "workspaceId or workspacePath is required" });
+  }
 });
 export const remoteWorkspaceSaveResultSchema = resultSchema(z.object({ binding: remoteWorkspaceBindingSchema }));
 
-export const remoteWorkspaceDeleteRequestSchema = z.object({ workspacePath: z.string().min(1) });
+export const remoteWorkspaceDeleteRequestSchema = z.object({
+  workspaceId: z.string().min(1).optional(),
+  workspacePath: z.string().min(1).optional()
+}).superRefine((value, context) => {
+  if (value.workspaceId === undefined && value.workspacePath === undefined) {
+    context.addIssue({ code: "custom", path: ["workspaceId"], message: "workspaceId or workspacePath is required" });
+  }
+});
 export const remoteWorkspaceDeleteResultSchema = resultSchema(z.object({ removed: z.boolean() }));
 
 export const profileDeleteRequestSchema = z.object({ profileId: profileIdSchema });

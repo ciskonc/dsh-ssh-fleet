@@ -865,6 +865,26 @@ export function normalizeTerminalEol(text) {
  */
 export const BORROW_REMINDER_SOURCE_KIND = "plugin:dsh-ssh-fleet";
 
+/**
+ * The host directory a DSH workspace stands for. Hosts up to 0.3 expose it
+ * as `workspace.path`; DSH 0.4 removed that field and moved the directory
+ * into the environment record, readable through
+ * `registry.environments.mainDirectory` with the workspace's
+ * `defaultEnvironmentId` (which throws when the record is gone). The legacy
+ * field keeps priority so old hosts behave exactly as before; undefined is
+ * returned when no directory can be resolved so callers skip the entry
+ * instead of listing or binding an empty path.
+ */
+export function workspaceHostPath(workspace, registry) {
+  if (typeof workspace?.path === "string" && workspace.path !== "") return workspace.path;
+  try {
+    const main = registry?.environments?.mainDirectory?.(workspace?.defaultEnvironmentId);
+    return typeof main === "string" && main !== "" ? main : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export default class SshOpsService extends TypertRemoteService {
   /**
    * Host-owned profiles and secrets never cross the agent tool boundary.
@@ -1703,10 +1723,15 @@ export default class SshOpsService extends TypertRemoteService {
         });
       }
       const registry = this.ctx.get("workspaceRegistry");
-      const workspaces = (registry?.list?.() ?? []).map((workspace) => ({
-        path: workspace.path,
-        title: workspace.title ?? workspace.path
-      }));
+      // DSH 0.4 removed Workspace.path: resolve each directory through the
+      // workspace default environment (workspaceHostPath) and skip entries
+      // whose directory cannot be resolved.
+      const workspaces = [];
+      for (const workspace of registry?.list?.() ?? []) {
+        const path = workspaceHostPath(workspace, registry);
+        if (path === undefined) continue;
+        workspaces.push({ path, title: workspace.title ?? path });
+      }
       return { ok: true, value: { bindings, workspaces } };
     } catch (error) {
       return { ok: false, error: fail("remote-workspace-list-failed", error.message) };
@@ -1724,7 +1749,9 @@ export default class SshOpsService extends TypertRemoteService {
       const profile = this.requireProfileTable().get(request.profileId);
       if (profile === undefined) return { ok: false, error: fail("no-profile", `SSH resource "${request.profileId}" does not exist`) };
       const registry = this.ctx.get("workspaceRegistry");
-      const known = new Set((registry?.list?.() ?? []).map((workspace) => workspace.path));
+      const known = new Set((registry?.list?.() ?? [])
+        .map((workspace) => workspaceHostPath(workspace, registry))
+        .filter((path) => path !== undefined));
       if (known.size > 0 && !known.has(request.workspacePath)) {
         return { ok: false, error: fail("no-workspace", `workspace "${request.workspacePath}" is not registered in DSH`) };
       }

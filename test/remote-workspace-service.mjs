@@ -345,4 +345,96 @@ function withDirectory(service, fallback) {
   assert.equal(makeService().remoteWorkspacePromptFor({}), "", "an unbound workspace adds nothing to the prompt");
 }
 
+// ── DSH 0.4 workspace shape: no path field, directory via the environment ──
+{
+  // 0.4 removed Workspace.path; the directory lives in the environment record.
+  const host04 = [
+    { id: "w1", defaultEnvironmentId: "e1", title: "app" },
+    { id: "w2", defaultEnvironmentId: "e2", title: "other" }
+  ];
+  const mainDirs = new Map([["e1", "/Users/me/work/app"], ["e2", "/Users/me/work/other"]]);
+  const service = withDirectory(makeService(), "/Users/me/work/app");
+  service.ctx.get = (name) => {
+    if (name === "workspaceRegistry") return {
+      list: () => host04,
+      environments: {
+        mainDirectory: (id) => {
+          const value = mainDirs.get(id);
+          if (value === undefined) throw new Error("EnvironmentUnknownError: no record has the id");
+          return value;
+        }
+      }
+    };
+    if (name === "workingDirectory") return { get: (session) => session?.header?.cwd ?? "/Users/me/work/app" };
+    return undefined;
+  };
+  const listed = await service.remoteWorkspaceList();
+  assert.equal(listed.ok, true);
+  assert.deepEqual(listed.value.workspaces, [
+    { path: "/Users/me/work/app", title: "app" },
+    { path: "/Users/me/work/other", title: "other" }
+  ], "0.4 workspaces are listed with the directory their environment resolves to");
+  assert.equal(remoteWorkspaceListResultSchema.safeParse(listed).success, true, "0.4 list satisfies the strict wire schema");
+
+  const saved = await service.remoteWorkspaceSave({ workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/app" });
+  assert.equal(saved.ok, true, "a path only the environment knows is accepted on save");
+  const rejected = await service.remoteWorkspaceSave({ workspacePath: "/tmp/elsewhere", profileId: PROFILE_ID, remotePath: "/srv/app" });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, "no-workspace", "a path no environment resolves is still refused");
+}
+
+{
+  // A legacy entity that carries BOTH path and defaultEnvironmentId keeps the
+  // legacy field: old hosts must behave exactly as before the fallback.
+  const mixed = [{ path: "/legacy/app", defaultEnvironmentId: "e1", title: "app" }];
+  const service = withDirectory(makeService(), "/Users/me/work/app");
+  service.ctx.get = (name) => {
+    if (name === "workspaceRegistry") return {
+      list: () => mixed,
+      environments: { mainDirectory: () => "/Users/me/work/app" }
+    };
+    if (name === "workingDirectory") return { get: () => "/Users/me/work/app" };
+    return undefined;
+  };
+  const listed = await service.remoteWorkspaceList();
+  assert.deepEqual(listed.value.workspaces, [{ path: "/legacy/app", title: "app" }], "the legacy path field wins over the environment");
+  const saved = await service.remoteWorkspaceSave({ workspacePath: "/legacy/app", profileId: PROFILE_ID, remotePath: "/srv/app" });
+  assert.equal(saved.ok, true, "save accepts the legacy path");
+  const other = await service.remoteWorkspaceSave({ workspacePath: "/Users/me/work/app", profileId: PROFILE_ID, remotePath: "/srv/app" });
+  assert.equal(other.ok, false, "the environment-only path of a legacy entity is NOT known");
+}
+
+{
+  // An entry whose directory cannot be resolved is skipped, never listed empty,
+  // and mainDirectory throwing (EnvironmentUnknownError) does not crash the RPC.
+  const broken = [
+    { id: "w1", defaultEnvironmentId: "e-gone", title: "broken" },
+    { id: "w2", title: "no-env-id" }
+  ];
+  const service = withDirectory(makeService(), "/Users/me/work/app");
+  service.ctx.get = (name) => {
+    if (name === "workspaceRegistry") return {
+      list: () => broken,
+      environments: { mainDirectory: () => { throw new Error("EnvironmentUnknownError"); } }
+    };
+    if (name === "workingDirectory") return { get: () => "/Users/me/work/app" };
+    return undefined;
+  };
+  const listed = await service.remoteWorkspaceList();
+  assert.equal(listed.ok, true);
+  assert.deepEqual(listed.value.workspaces, [], "unresolvable entries are skipped instead of crashing or listing an empty path");
+}
+
+{
+  // A registry without the 0.4 environments service at all must not crash either.
+  const service = withDirectory(makeService(), "/Users/me/work/app");
+  service.ctx.get = (name) => {
+    if (name === "workspaceRegistry") return { list: () => [{ id: "w1", defaultEnvironmentId: "e1", title: "app" }] };
+    if (name === "workingDirectory") return { get: () => "/Users/me/work/app" };
+    return undefined;
+  };
+  const listed = await service.remoteWorkspaceList();
+  assert.equal(listed.ok, true);
+  assert.deepEqual(listed.value.workspaces, []);
+}
 console.log("remote workspace service: panel RPCs, path resolution and connection gating passed");
